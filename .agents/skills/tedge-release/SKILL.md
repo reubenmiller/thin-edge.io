@@ -199,5 +199,8 @@ Run after the phase-2 releases have finished, so the tests see the new versions.
 When every item is ticked or marked failed:
 
 - Post a summary comment on the tracking issue: what shipped (with links), what failed, what is waiting on review.
-- Close the issue only if nothing is left open and the user agrees.
+- Close the issue (`gh issue close N --reason completed`) once every project is released.
+  Pre-existing community-testing failures do not keep it open:
+  they are recorded in the issue and tracked as their own fixes in those repos.
+  Leave it open only while a release step is still unfinished (e.g. a PR awaiting review).
 - Give the user the same summary, with the issue link.
