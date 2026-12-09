@@ -1,10 +1,13 @@
 //! The subset of the nats-server configuration file format that the broker understands
 //!
-//! Only top-level `key: value` (or `key = value`) entries are read.
-//! Blocks such as `jetstream { ... }` and unknown keys are reported back
-//! so the caller can warn that they are ignored.
+//! Top-level `key: value` (or `key = value`) entries are read, plus
+//! `store_dir` and `sync_interval` inside a `jetstream { ... }` block.
+//! Other blocks and unknown keys are reported back so the caller can warn
+//! that they are ignored.
 
+use camino::Utf8PathBuf;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
@@ -14,6 +17,7 @@ pub(crate) struct BrokerConfig {
     pub listen: SocketAddr,
     pub server_name: String,
     pub max_payload: usize,
+    pub jetstream: Option<JetStreamConfig>,
     /// Keys and blocks in the file that are not supported
     pub ignored: Vec<String>,
 }
@@ -24,7 +28,27 @@ impl Default for BrokerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
+            jetstream: None,
             ignored: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JetStreamConfig {
+    pub store_dir: Utf8PathBuf,
+    /// `None` means `fsync` before acknowledging every publish
+    pub sync_interval: Option<Duration>,
+}
+
+impl Default for JetStreamConfig {
+    fn default() -> Self {
+        JetStreamConfig {
+            store_dir: std::env::temp_dir()
+                .join("tedge-broker")
+                .try_into()
+                .unwrap_or_else(|_| Utf8PathBuf::from("/tmp/tedge-broker")),
+            sync_interval: Some(Duration::from_secs(1)),
         }
     }
 }
@@ -50,6 +74,7 @@ impl std::str::FromStr for BrokerConfig {
         let mut host: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut depth = 0usize;
+        let mut in_jetstream = false;
 
         for (index, raw) in text.lines().enumerate() {
             let line_no = index + 1;
@@ -58,18 +83,36 @@ impl std::str::FromStr for BrokerConfig {
                 continue;
             }
             if depth > 0 {
+                if in_jetstream && depth == 1 && !line.starts_with('}') {
+                    config.read_jetstream_entries(line, line_no)?;
+                }
                 depth += line.matches('{').count();
                 depth = depth
                     .checked_sub(line.matches('}').count())
                     .ok_or(ConfigError::UnbalancedBraces)?;
+                in_jetstream &= depth > 0;
                 continue;
             }
             let (key, value) = split_key_value(line);
             if value.starts_with('{') {
-                config.ignored.push(key.to_string());
+                if key == "jetstream" {
+                    in_jetstream = true;
+                    config.jetstream.get_or_insert_with(Default::default);
+                    // Entries on the same line: `jetstream { store_dir: "/x" }`
+                    let inline = value
+                        .strip_prefix('{')
+                        .unwrap_or(value)
+                        .split('}')
+                        .next()
+                        .unwrap_or_default();
+                    config.read_jetstream_entries(inline, line_no)?;
+                } else {
+                    config.ignored.push(key.to_string());
+                }
                 depth = (line.matches('{').count())
                     .checked_sub(line.matches('}').count())
                     .ok_or(ConfigError::UnbalancedBraces)?;
+                in_jetstream &= depth > 0;
                 continue;
             }
             let value = value.trim_matches(|c| c == '"' || c == '\'');
@@ -79,6 +122,13 @@ impl std::str::FromStr for BrokerConfig {
                 value: value.to_string(),
             };
             match key {
+                "jetstream" => match value {
+                    "enabled" | "true" | "on" => {
+                        config.jetstream.get_or_insert_with(Default::default);
+                    }
+                    "disabled" | "false" | "off" => config.jetstream = None,
+                    _ => return Err(invalid()),
+                },
                 "listen" => {
                     let (h, p) = value.rsplit_once(':').ok_or_else(invalid)?;
                     host = Some(h.to_string());
@@ -109,6 +159,48 @@ impl std::str::FromStr for BrokerConfig {
     }
 }
 
+impl BrokerConfig {
+    /// Reads `key: value` entries of a `jetstream` block, separated by commas
+    fn read_jetstream_entries(&mut self, text: &str, line_no: usize) -> Result<(), ConfigError> {
+        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (key, value) = split_key_value(entry);
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            let js = self.jetstream.get_or_insert_with(Default::default);
+            match key {
+                "store_dir" => js.store_dir = value.into(),
+                "sync_interval" | "sync" => {
+                    js.sync_interval =
+                        parse_sync_interval(value).ok_or_else(|| ConfigError::InvalidValue {
+                            key: key.to_string(),
+                            line: line_no,
+                            value: value.to_string(),
+                        })?
+                }
+                _ => self.ignored.push(format!("jetstream.{key}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `always`, or a duration such as `500ms`, `2s` or `2m`
+fn parse_sync_interval(value: &str) -> Option<Option<Duration>> {
+    if value == "always" {
+        return Some(None);
+    }
+    let split = value.find(|c: char| !c.is_ascii_digit())?;
+    let (n, unit) = value.split_at(split);
+    let n: u64 = n.parse().ok()?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n * 60),
+        "h" => Duration::from_secs(n * 3600),
+        _ => return None,
+    };
+    Some(Some(d))
+}
+
 fn strip_comment(line: &str) -> &str {
     let end = [line.find('#'), line.find("//")]
         .into_iter()
@@ -135,12 +227,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn reads_listen_address_and_reports_unsupported_blocks() {
+    fn reads_listen_address_jetstream_and_reports_unsupported_blocks() {
         let text = r#"
             server_name: edge
             listen: 127.0.0.1:14222   # NATS clients
             jetstream {
               store_dir: "/tmp/js"
+              sync_interval: always
+              max_file_store: 1G
             }
             mqtt { listen: 127.0.0.1:1883 }
             max_payload = 65536
@@ -149,7 +243,53 @@ mod tests {
         assert_eq!(config.listen, "127.0.0.1:14222".parse().unwrap());
         assert_eq!(config.server_name, "edge");
         assert_eq!(config.max_payload, 65536);
-        assert_eq!(config.ignored, vec!["jetstream", "mqtt"]);
+        assert_eq!(
+            config.jetstream,
+            Some(JetStreamConfig {
+                store_dir: "/tmp/js".into(),
+                sync_interval: None,
+            })
+        );
+        assert_eq!(config.ignored, vec!["jetstream.max_file_store", "mqtt"]);
+    }
+
+    #[test]
+    fn reads_a_jetstream_block_written_on_one_line() {
+        let config: BrokerConfig = r#"jetstream { store_dir: "/data/js", sync_interval: 2s }"#
+            .parse()
+            .unwrap();
+        assert_eq!(
+            config.jetstream,
+            Some(JetStreamConfig {
+                store_dir: "/data/js".into(),
+                sync_interval: Some(Duration::from_secs(2)),
+            })
+        );
+    }
+
+    #[test]
+    fn jetstream_is_off_unless_configured() {
+        let config: BrokerConfig = "port: 5000".parse().unwrap();
+        assert_eq!(config.jetstream, None);
+        let config: BrokerConfig = "jetstream: enabled".parse().unwrap();
+        assert_eq!(
+            config.jetstream.map(|js| js.sync_interval),
+            Some(Some(Duration::from_secs(1)))
+        );
+    }
+
+    #[test]
+    fn reads_sync_intervals() {
+        assert_eq!(parse_sync_interval("always"), Some(None));
+        assert_eq!(
+            parse_sync_interval("250ms"),
+            Some(Some(Duration::from_millis(250)))
+        );
+        assert_eq!(
+            parse_sync_interval("2m"),
+            Some(Some(Duration::from_secs(120)))
+        );
+        assert_eq!(parse_sync_interval("soon"), None);
     }
 
     #[test]

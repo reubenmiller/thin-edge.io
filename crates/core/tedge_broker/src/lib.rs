@@ -1,10 +1,11 @@
 //! Experimental message broker speaking the NATS client protocol
 //!
-//! This is a feasibility spike: core NATS only (publish/subscribe, wildcards,
-//! queue groups, request/reply, headers, no-responders). No persistence,
-//! authentication, TLS or MQTT yet.
+//! This is a feasibility spike: core NATS (publish/subscribe, wildcards,
+//! queue groups, request/reply, headers, no-responders) and JetStream
+//! (streams, consumers, key/value). No authentication, TLS or MQTT yet.
 
 mod config;
+mod jetstream;
 mod protocol;
 mod server;
 pub mod store;
@@ -14,6 +15,7 @@ use anyhow::Context;
 use camino::Utf8PathBuf;
 use config::BrokerConfig;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tedge_config::cli::CommonArgs;
 use tedge_config::log_init;
 use tokio::net::TcpListener;
@@ -62,12 +64,30 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("Failed to listen on {}", config.listen))?;
     let shutdown = CancellationToken::new();
+    let js_config = config.jetstream.clone();
     let broker = server::Broker::new(config);
-    let serve = tokio::spawn(broker.serve(listener, shutdown.clone()));
+    let engine = match js_config {
+        Some(js_config) => {
+            let router: Arc<dyn jetstream::Router> = broker.clone();
+            let (js, thread) = jetstream::JetStream::start(js_config, router)
+                .context("Failed to start JetStream")?;
+            broker.set_jetstream(js);
+            Some(thread)
+        }
+        None => None,
+    };
+    let serve = tokio::spawn(broker.clone().serve(listener, shutdown.clone()));
 
     wait_for_termination().await?;
     shutdown.cancel();
     serve.await.context("Broker task failed")?;
+    if let (Some(js), Some(thread)) = (broker.jetstream(), engine) {
+        js.shutdown();
+        tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .context("JetStream shutdown failed")?
+            .map_err(|_| anyhow::anyhow!("JetStream engine panicked"))?;
+    }
     Ok(())
 }
 

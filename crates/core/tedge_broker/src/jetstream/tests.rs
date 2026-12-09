@@ -1,0 +1,375 @@
+use super::*;
+use crate::config::JetStreamConfig;
+use pretty_assertions::assert_eq;
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct RecordingRouter {
+    sent: Mutex<Vec<(String, Message)>>,
+    interest: Mutex<HashSet<String>>,
+}
+
+impl Router for RecordingRouter {
+    fn route(&self, to: &[u8], msg: Message) -> usize {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((String::from_utf8_lossy(to).into_owned(), msg));
+        1
+    }
+
+    fn has_interest(&self, subject: &[u8]) -> bool {
+        self.interest
+            .lock()
+            .unwrap()
+            .contains(String::from_utf8_lossy(subject).as_ref())
+    }
+}
+
+struct TestEngine {
+    _dir: tempfile::TempDir,
+    config: JetStreamConfig,
+    router: Arc<RecordingRouter>,
+    engine: Engine,
+}
+
+impl TestEngine {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = JetStreamConfig {
+            store_dir: Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap(),
+            sync_interval: None,
+        };
+        let router = Arc::new(RecordingRouter::default());
+        let engine = Engine::open(config.clone(), router.clone(), Arc::default()).unwrap();
+        TestEngine {
+            _dir: dir,
+            config,
+            router,
+            engine,
+        }
+    }
+
+    /// Stops the engine as a clean shutdown would and opens the store again
+    fn restart(&mut self) {
+        for stream in self.engine.streams.values_mut() {
+            stream.flush().unwrap();
+        }
+        self.engine =
+            Engine::open(self.config.clone(), self.router.clone(), Arc::default()).unwrap();
+    }
+
+    fn send(&mut self, subject: &str, reply: Option<&str>, headers: Option<&str>, payload: &str) {
+        self.engine.handle(Message {
+            subject: Bytes::from(subject.to_string()),
+            reply: reply.map(|r| Bytes::from(r.to_string())),
+            headers: headers.map(|h| Bytes::from(h.to_string())),
+            payload: Bytes::from(payload.to_string()),
+        });
+        self.engine.commit();
+    }
+
+    fn take(&self) -> Vec<(String, Message)> {
+        std::mem::take(&mut *self.router.sent.lock().unwrap())
+    }
+
+    /// Sends an API request and returns the JSON reply
+    fn request(&mut self, api: &str, payload: Value) -> Value {
+        self.take();
+        let body = if payload.is_null() {
+            String::new()
+        } else {
+            payload.to_string()
+        };
+        self.send(&format!("$JS.API.{api}"), Some("reply"), None, &body);
+        let sent = self.take();
+        let (_, msg) = sent.iter().find(|(to, _)| to == "reply").expect("a reply");
+        serde_json::from_slice(&msg.payload).unwrap()
+    }
+
+    fn publish(&mut self, subject: &str, headers: Option<&str>, payload: &str) -> Value {
+        self.take();
+        self.send(subject, Some("ack"), headers, payload);
+        let sent = self.take();
+        let (_, msg) = sent.iter().find(|(to, _)| to == "ack").expect("a pub ack");
+        serde_json::from_slice(&msg.payload).unwrap()
+    }
+
+    /// Pulls a batch and returns the delivered payloads and ack subjects
+    fn fetch(&mut self, stream: &str, consumer: &str, batch: u64) -> Vec<(String, String)> {
+        self.take();
+        self.send(
+            &format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"),
+            Some("inbox"),
+            None,
+            &json!({"batch": batch, "no_wait": true}).to_string(),
+        );
+        self.take()
+            .into_iter()
+            .filter(|(to, m)| to == "inbox" && m.reply.is_some())
+            .map(|(_, m)| {
+                (
+                    String::from_utf8_lossy(&m.payload).into_owned(),
+                    String::from_utf8_lossy(&m.reply.unwrap_or_default()).into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn create_stream(t: &mut TestEngine, config: Value) {
+    let name = config["name"].as_str().unwrap().to_string();
+    let reply = t.request(&format!("STREAM.CREATE.{name}"), config);
+    assert!(reply.get("error").is_none(), "{reply}");
+}
+
+fn create_consumer(t: &mut TestEngine, stream: &str, config: Value) -> Value {
+    let name = config["durable_name"].as_str().unwrap().to_string();
+    t.request(
+        &format!("CONSUMER.CREATE.{stream}.{name}"),
+        json!({"stream_name": stream, "config": config}),
+    )
+}
+
+#[test]
+fn publishes_are_acknowledged_with_their_sequence_and_deduplicated() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.>"]}));
+    let id = Some("NATS/1.0\r\nNats-Msg-Id: m-1\r\n\r\n");
+    assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 1}));
+    assert_eq!(
+        t.publish("s.a", id, "x"),
+        json!({"stream": "S", "seq": 1, "duplicate": true})
+    );
+    assert_eq!(
+        t.publish("s.b", None, "y"),
+        json!({"stream": "S", "seq": 2})
+    );
+    let info = t.request("STREAM.INFO.S", Value::Null);
+    assert_eq!(info["state"]["messages"], 2);
+    assert_eq!(
+        info["type"],
+        "io.nats.jetstream.api.v1.stream_info_response"
+    );
+}
+
+#[test]
+fn unknown_streams_and_overlapping_subjects_are_errors() {
+    let mut t = TestEngine::new();
+    assert_eq!(
+        t.request("STREAM.INFO.NOPE", Value::Null)["error"]["err_code"],
+        10059
+    );
+    create_stream(&mut t, json!({"name": "A", "subjects": ["dev.>"]}));
+    let reply = t.request(
+        "STREAM.CREATE.B",
+        json!({"name": "B", "subjects": ["dev.1"]}),
+    );
+    assert_eq!(reply["error"]["err_code"], 10065);
+}
+
+#[test]
+fn pull_consumer_delivers_with_ack_subjects_and_redelivers_unacked() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    for p in ["a", "b", "c"] {
+        t.publish("s", None, p);
+    }
+    let info = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "explicit", "ack_wait": 1}),
+    );
+    assert_eq!(info["num_pending"], 3);
+
+    let got = t.fetch("S", "w", 2);
+    assert_eq!(
+        got.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+    assert_eq!(
+        got[0].1,
+        "$JS.ACK.S.w.1.1.1.".to_string() + got[0].1.split('.').nth(7).unwrap() + ".2"
+    );
+    t.send(&got[0].1, None, None, "+ACK");
+
+    // "b" was not acked and its 1ns ack wait has passed.
+    let again = t.fetch("S", "w", 2);
+    assert_eq!(again[0].0, "b");
+    assert!(again[0].1.starts_with("$JS.ACK.S.w.2.2."), "{}", again[0].1);
+    assert_eq!(again[1].0, "c");
+
+    let info = t.request("CONSUMER.INFO.S.w", Value::Null);
+    assert_eq!(info["ack_floor"]["stream_seq"], 1);
+    assert_eq!(info["num_ack_pending"], 2);
+}
+
+#[test]
+fn an_empty_no_wait_pull_gets_404() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "explicit"}),
+    );
+    t.send(
+        "$JS.API.CONSUMER.MSG.NEXT.S.w",
+        Some("inbox"),
+        None,
+        r#"{"batch":1,"no_wait":true}"#,
+    );
+    let sent = t.take();
+    let headers = sent[0].1.headers.clone().unwrap();
+    assert!(headers.starts_with(b"NATS/1.0 404 No Messages\r\n"));
+}
+
+#[test]
+fn work_queue_removes_acknowledged_messages() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "WQ", "retention": "workqueue"}));
+    t.publish("WQ", None, "job");
+    create_consumer(
+        &mut t,
+        "WQ",
+        json!({"durable_name": "w", "ack_policy": "explicit"}),
+    );
+    let got = t.fetch("WQ", "w", 1);
+    t.send(&got[0].1, None, None, "");
+    assert_eq!(
+        t.request("STREAM.INFO.WQ", Value::Null)["state"]["messages"],
+        0
+    );
+}
+
+#[test]
+fn per_subject_history_and_expected_sequence_support_key_value_buckets() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "KV_cfg", "subjects": ["$KV.cfg.>"], "max_msgs_per_subject": 2, "allow_direct": true}),
+    );
+    for v in ["1", "2", "3"] {
+        t.publish("$KV.cfg.interval", None, v);
+    }
+    assert_eq!(
+        t.request("STREAM.INFO.KV_cfg", Value::Null)["state"]["messages"],
+        2
+    );
+
+    let stale = Some("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 2\r\n\r\n");
+    assert_eq!(
+        t.publish("$KV.cfg.interval", stale, "4")["error"]["err_code"],
+        10071
+    );
+    let current = Some("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 3\r\n\r\n");
+    assert_eq!(t.publish("$KV.cfg.interval", current, "4")["seq"], 4);
+
+    t.send(
+        "$JS.API.DIRECT.GET.KV_cfg.$KV.cfg.interval",
+        Some("r"),
+        None,
+        "",
+    );
+    let (_, msg) = t.take().pop().unwrap();
+    assert_eq!(msg.payload, Bytes::from("4"));
+    let headers = msg.headers.unwrap();
+    assert_eq!(api::header(&headers, "Nats-Sequence"), Some("4"));
+    assert_eq!(
+        api::header(&headers, "Nats-Expected-Last-Subject-Sequence"),
+        Some("3")
+    );
+
+    t.send(
+        "$JS.API.DIRECT.GET.KV_cfg.$KV.cfg.missing",
+        Some("r"),
+        None,
+        "",
+    );
+    let (_, msg) = t.take().pop().unwrap();
+    assert!(msg.headers.unwrap().starts_with(b"NATS/1.0 404"));
+}
+
+#[test]
+fn last_per_subject_delivers_the_newest_message_of_each_subject() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.*"]}));
+    for (subject, p) in [("s.a", "a1"), ("s.b", "b1"), ("s.a", "a2")] {
+        t.publish(subject, None, p);
+    }
+    let info = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "deliver_policy": "last_per_subject", "ack_policy": "none"}),
+    );
+    assert_eq!(info["num_pending"], 2);
+    let got: Vec<String> = t.fetch("S", "w", 5).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(got, vec!["b1", "a2"]);
+}
+
+#[test]
+fn push_consumer_delivers_while_someone_listens() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    t.publish("S", None, "1");
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "p", "deliver_subject": "out", "ack_policy": "none"}),
+    );
+    t.engine.tick();
+    assert_eq!(deliveries(&t.take(), "out"), Vec::<String>::new());
+
+    t.router.interest.lock().unwrap().insert("out".into());
+    t.engine.tick();
+    t.send("S", None, None, "2");
+    assert_eq!(deliveries(&t.take(), "out"), vec!["1", "2"]);
+}
+
+fn deliveries(sent: &[(String, Message)], to: &str) -> Vec<String> {
+    sent.iter()
+        .filter(|(t, m)| t == to && m.reply.is_some())
+        .map(|(_, m)| String::from_utf8_lossy(&m.payload).into_owned())
+        .collect()
+}
+
+#[test]
+fn streams_and_durable_consumer_positions_survive_a_restart() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "max_msgs": 100}));
+    for i in 0..5 {
+        t.publish("S", None, &i.to_string());
+    }
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "d", "ack_policy": "explicit"}),
+    );
+    for (_, ack) in t.fetch("S", "d", 2) {
+        t.send(&ack, None, None, "+ACK");
+    }
+    t.restart();
+
+    let info = t.request("STREAM.INFO.S", Value::Null);
+    assert_eq!(info["state"]["messages"], 5);
+    assert_eq!(info["config"]["max_msgs"], 100);
+    let consumer = t.request("CONSUMER.INFO.S.d", Value::Null);
+    assert_eq!(consumer["ack_floor"]["stream_seq"], 2);
+    let next: Vec<String> = t.fetch("S", "d", 1).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(next, vec!["2"]);
+}
+
+#[test]
+fn purging_one_subject_keeps_the_others() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.*"]}));
+    t.publish("s.a", None, "");
+    t.publish("s.b", None, "");
+    let reply = t.request("STREAM.PURGE.S", json!({"filter": "s.a"}));
+    assert_eq!(reply["purged"], 1);
+    assert_eq!(
+        t.request("STREAM.INFO.S", Value::Null)["state"]["messages"],
+        1
+    );
+}

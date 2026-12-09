@@ -31,7 +31,7 @@ pub(crate) enum ClientOp {
 }
 
 /// A message as published by a client, shared by every subscriber it is delivered to
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Message {
     pub subject: Bytes,
     pub reply: Option<Bytes>,
@@ -258,12 +258,14 @@ fn put_decimal(out: &mut BytesMut, n: usize) {
     out.put_slice(n.to_string().as_bytes());
 }
 
-/// Checks a subject that messages are published to: non-empty tokens, no wildcards
+/// Checks a subject that messages are published to: non-empty tokens
+///
+/// Like nats-server outside pedantic mode, wildcard characters are allowed:
+/// JetStream clients publish API requests such as
+/// `$JS.API.CONSUMER.CREATE.<stream>.<consumer>.<filter>` whose filter part
+/// may hold `*` or `>`.
 pub(crate) fn is_valid_publish_subject(subject: &[u8]) -> bool {
     is_valid_subject(subject)
-        && subject
-            .split(|b| *b == b'.')
-            .all(|t| t != b"*" && t != b">")
 }
 
 /// Checks a subscription subject: `*` matches one token, `>` the rest and must come last
@@ -380,8 +382,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wildcards_in_publish_subjects() {
-        let mut buf = BytesMut::from(&b"PUB a.* 0\r\n\r\n"[..]);
+    fn accepts_wildcard_characters_in_publish_subjects_like_nats_server() {
+        let mut buf = BytesMut::from(&b"PUB $JS.API.CONSUMER.CREATE.S.c.s.> 0\r\n\r\n"[..]);
+        assert!(matches!(
+            parser().parse(&mut buf),
+            Ok(Some(ClientOp::Pub(_)))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_tokens_in_publish_subjects() {
+        let mut buf = BytesMut::from(&b"PUB a..b 0\r\n\r\n"[..]);
         assert_eq!(parser().parse(&mut buf), Err(ProtocolError::InvalidSubject));
     }
 

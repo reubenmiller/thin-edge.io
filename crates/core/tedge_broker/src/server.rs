@@ -6,6 +6,8 @@
 //! pushing them into the bounded channel of each subscriber's connection task.
 
 use crate::config::BrokerConfig;
+use crate::jetstream::JetStream;
+use crate::jetstream::Router;
 use crate::protocol::encode_msg;
 use crate::protocol::ClientOp;
 use crate::protocol::ConnectOptions;
@@ -21,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::Duration;
 use tokio::io::AsyncRead;
@@ -48,11 +51,21 @@ const SHRINK_ABOVE: usize = 16 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_PINGS_OUT: u32 = 2;
 
+/// nats-server version reported to clients. Client libraries pick API
+/// variants by server version (nats.go needs 2.10 for consumers with several
+/// filter subjects), so the broker reports the version whose JetStream API
+/// it follows rather than its own.
+const COMPATIBLE_NATS_VERSION: &str = "2.11.0";
+
+/// Client id used for messages the broker itself sends
+const SERVER_CLIENT_ID: u64 = 0;
+
 pub(crate) struct Broker {
     config: BrokerConfig,
     server_id: String,
     subs: RwLock<Sublist<Subscription>>,
     next_client_id: AtomicU64,
+    jetstream: OnceLock<JetStream>,
 }
 
 pub(crate) struct Subscription {
@@ -84,7 +97,18 @@ impl Broker {
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
             subs: RwLock::new(Sublist::default()),
             next_client_id: AtomicU64::new(1),
+            jetstream: OnceLock::new(),
         })
+    }
+
+    pub fn set_jetstream(&self, jetstream: JetStream) {
+        if self.jetstream.set(jetstream).is_err() {
+            warn!("JetStream was already started");
+        }
+    }
+
+    pub fn jetstream(&self) -> Option<&JetStream> {
+        self.jetstream.get()
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
@@ -147,8 +171,30 @@ impl Broker {
     }
 
     fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool) {
-        let matches = self.subs.read().unwrap().matches(&msg.subject);
-        let msg = Arc::new(msg);
+        // JetStream answers API requests and acks, and stores messages on
+        // stream subjects; for no-responders it counts as a subscriber.
+        let mut claimed = false;
+        if let Some(js) = self.jetstream.get() {
+            if js.claims(&msg.subject) {
+                js.submit(msg.clone());
+                claimed = true;
+            }
+        }
+        let subject = msg.subject.clone();
+        let reply = msg.reply.clone();
+        let delivered = self.fan_out(&subject, Arc::new(msg), from) + usize::from(claimed);
+
+        if delivered == 0 && from_wants_no_responders {
+            if let Some(reply) = reply {
+                self.send_no_responders(reply, from);
+            }
+        }
+    }
+
+    /// Delivers `msg` to the subscribers of `route`, which is usually but not
+    /// always the message's own subject; returns how many got it
+    fn fan_out(&self, route: &[u8], msg: Arc<Message>, from: u64) -> usize {
+        let matches = self.subs.read().unwrap().matches(route);
         let mut delivered = 0usize;
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
 
@@ -173,12 +219,7 @@ impl Broker {
                 }
             }
         }
-
-        if delivered == 0 && from_wants_no_responders {
-            if let Some(reply) = &msg.reply {
-                self.send_no_responders(reply.clone(), from);
-            }
-        }
+        delivered
     }
 
     /// Tells a requester that nobody is subscribed to the request subject
@@ -230,8 +271,10 @@ impl Broker {
         let info = serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.config.server_name,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": COMPATIBLE_NATS_VERSION,
+            "tedge_version": env!("CARGO_PKG_VERSION"),
             "proto": 1,
+            "jetstream": self.jetstream.get().is_some(),
             "host": self.config.listen.ip().to_string(),
             "port": self.config.listen.port(),
             "headers": true,
@@ -239,6 +282,16 @@ impl Broker {
             "client_id": client_id,
         });
         format!("INFO {info}\r\n")
+    }
+}
+
+impl Router for Broker {
+    fn route(&self, to: &[u8], msg: Message) -> usize {
+        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID)
+    }
+
+    fn has_interest(&self, subject: &[u8]) -> bool {
+        !self.subs.read().unwrap().matches(subject).is_empty()
     }
 }
 

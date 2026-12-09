@@ -268,6 +268,17 @@ impl StreamStore {
         }
     }
 
+    /// Changes limits and sync policy, removing messages the new limits exclude
+    pub fn reconfigure(&mut self, config: StoreConfig) -> Result<(), StoreError> {
+        self.config = config;
+        self.apply_limits(now_nanos())
+    }
+
+    /// Whether data was written since the last sync
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Appends a message and returns its sequence number
     pub fn append(
         &mut self,
