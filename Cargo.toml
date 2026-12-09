@@ -41,6 +41,7 @@ c8y_mapper_ext = { path = "crates/extensions/c8y_mapper_ext" }
 certificate = { path = "crates/common/certificate" }
 clock = { path = "crates/common/clock" }
 collectd_ext = { path = "crates/extensions/collectd_ext" }
+crc32fast = "1.4"
 download = { path = "crates/common/download" }
 flockfile = { path = "crates/common/flockfile" }
 json-writer = { path = "crates/common/json_writer" }

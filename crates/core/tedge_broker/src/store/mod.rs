@@ -23,6 +23,7 @@ mod record;
 pub use consumer::ConsumerState;
 pub use consumer::ConsumerStateError;
 
+use bytes::Bytes;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use record::Decoded;
@@ -44,6 +45,11 @@ const HEAD_FILE: &str = "head.json";
 /// Indexes of segments other than the one being written that are kept in
 /// memory; reading past them loads the next one from disk
 const CACHED_SEGMENTS: usize = 2;
+/// Appends are collected in memory up to this size, then written with one call
+const WRITE_BUFFER: usize = 64 * 1024;
+/// Reads fetch at least this much, so replaying consecutive messages takes
+/// one read per block instead of one per message
+const READ_BLOCK: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPolicy {
@@ -83,9 +89,10 @@ pub struct StoredMessage {
     pub seq: u64,
     /// Nanoseconds since the Unix epoch
     pub timestamp: i64,
-    pub subject: Vec<u8>,
-    pub headers: Option<Vec<u8>>,
-    pub payload: Vec<u8>,
+    /// Slices of a shared read block; no copy per message
+    pub subject: Bytes,
+    pub headers: Option<Bytes>,
+    pub payload: Bytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,8 +182,50 @@ pub struct StreamStore {
     bytes: u64,
     /// First sequences of the non-active segments whose index is loaded
     cached: VecDeque<u64>,
+    /// Records appended to the active segment but not yet written to it
+    wbuf: Vec<u8>,
+    read_cache: Option<ReadCache>,
+    /// Data was written to the active segment since its last sync
     dirty: bool,
+    /// Closed segments written to since their last sync
+    unsynced: Vec<(Utf8PathBuf, File)>,
+    /// Segment files were created or removed since the directory's last sync
+    dir_dirty: bool,
     last_sync: Instant,
+}
+
+struct ReadCache {
+    /// Segment the block belongs to
+    first_seq: u64,
+    offset: u64,
+    data: Bytes,
+}
+
+/// Pending `fsync`s taken from a store, to run on another thread so the
+/// store's owner does not wait for the disk
+pub struct SyncWork {
+    files: Vec<(Utf8PathBuf, File)>,
+    dir: Option<Utf8PathBuf>,
+}
+
+impl SyncWork {
+    pub fn run(self) -> Result<(), StoreError> {
+        for (path, file) in self.files {
+            file.sync_data().ctx("sync", &path)?;
+        }
+        if let Some(dir) = self.dir {
+            sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StreamStore {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            warn!("Failed to write buffered messages on close: {e}");
+        }
+    }
 }
 
 impl StreamStore {
@@ -209,7 +258,11 @@ impl StreamStore {
             msgs: 0,
             bytes: 0,
             cached: VecDeque::new(),
+            wbuf: Vec::new(),
+            read_cache: None,
             dirty: false,
+            unsynced: Vec::new(),
+            dir_dirty: false,
             last_sync: Instant::now(),
         };
 
@@ -274,9 +327,52 @@ impl StreamStore {
         self.apply_limits(now_nanos())
     }
 
-    /// Whether data was written since the last sync
+    /// Whether anything was written since the last sync
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || !self.wbuf.is_empty() || !self.unsynced.is_empty() || self.dir_dirty
+    }
+
+    /// Writes buffered appends to the segment file (not necessarily to disk)
+    ///
+    /// Call it before acknowledging appended messages: buffered appends are
+    /// lost if the process dies.
+    pub fn flush(&mut self) -> Result<(), StoreError> {
+        if self.wbuf.is_empty() {
+            return Ok(());
+        }
+        let segment = self
+            .segments
+            .last()
+            .expect("buffered appends belong to the active segment");
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("buffered appends have a writer");
+        writer.write_all(&self.wbuf).ctx("write", &segment.path)?;
+        self.wbuf.clear();
+        if self.wbuf.capacity() > 4 * WRITE_BUFFER {
+            self.wbuf = Vec::new();
+        }
+        Ok(())
+    }
+
+    /// Takes what needs to be synced, so another thread can do it
+    pub fn take_sync_work(&mut self) -> Result<Option<SyncWork>, StoreError> {
+        self.flush()?;
+        let mut files = std::mem::take(&mut self.unsynced);
+        if self.dirty {
+            if let (Some(writer), Some(segment)) = (&self.writer, self.segments.last()) {
+                files.push((
+                    segment.path.clone(),
+                    writer.try_clone().ctx("open", &segment.path)?,
+                ));
+            }
+        }
+        let dir = self.dir_dirty.then(|| self.dir.clone());
+        self.dirty = false;
+        self.dir_dirty = false;
+        self.last_sync = Instant::now();
+        Ok((!files.is_empty() || dir.is_some()).then_some(SyncWork { files, dir }))
     }
 
     /// Appends a message and returns its sequence number
@@ -293,9 +389,9 @@ impl StreamStore {
             .segments
             .last_mut()
             .expect("roll_if_needed leaves an active segment");
-        let mut buf = Vec::with_capacity(subject.len() + payload.len() + 16);
+        let start = self.wbuf.len();
         record::encode(
-            &mut buf,
+            &mut self.wbuf,
             &Record::Message {
                 ts_delta: timestamp - segment.last_ts,
                 subject,
@@ -303,26 +399,25 @@ impl StreamStore {
                 payload,
             },
         );
-        let writer = self
-            .writer
-            .as_mut()
-            .expect("roll_if_needed opens the writer");
-        writer.write_all(&buf).ctx("write", &segment.path)?;
+        let len = self.wbuf.len() - start;
 
         let entry = IndexEntry {
             offset: u32::try_from(segment.len).expect("segments are far smaller than 4 GiB"),
-            len: buf.len() as u32,
+            len: len as u32,
             ts: timestamp,
         };
         if let Some(index) = segment.index.as_mut() {
             index.entries.push(entry);
         }
-        segment.len += buf.len() as u64;
+        segment.len += len as u64;
         segment.next_seq = seq + 1;
         segment.last_ts = timestamp;
         self.last_seq = seq;
         self.msgs += 1;
-        self.bytes += buf.len() as u64;
+        self.bytes += len as u64;
+        if self.wbuf.len() >= WRITE_BUFFER {
+            self.flush()?;
+        }
         self.after_write()?;
         self.apply_size_limits()?;
         Ok(seq)
@@ -337,14 +432,8 @@ impl StreamStore {
             return Ok(None);
         };
         let entry = self.entry(i, seq)?;
-        let segment = &self.segments[i];
-        let index = segment.index.as_ref().expect("entry() loads the index");
-        let mut buf = vec![0u8; entry.len as usize];
-        index
-            .file
-            .read_exact_at(&mut buf, u64::from(entry.offset))
-            .ctx("read", &segment.path)?;
-        match record::decode(&buf) {
+        let data = self.record_bytes(i, entry)?;
+        match record::decode(&data) {
             Decoded::Record(
                 Record::Message {
                     subject,
@@ -356,15 +445,79 @@ impl StreamStore {
             ) => Ok(Some(StoredMessage {
                 seq,
                 timestamp: entry.ts,
-                subject: subject.to_vec(),
-                headers: headers.map(<[u8]>::to_vec),
-                payload: payload.to_vec(),
+                subject: data.slice_ref(subject),
+                headers: headers.map(|h| data.slice_ref(h)),
+                payload: data.slice_ref(payload),
             })),
             _ => Err(StoreError::Corrupt {
-                path: segment.path.clone(),
+                path: self.segments[i].path.clone(),
                 offset: u64::from(entry.offset),
             }),
         }
+    }
+
+    /// The encoded record at `entry` of segment `i`
+    fn record_bytes(&mut self, i: usize, entry: IndexEntry) -> Result<Bytes, StoreError> {
+        let segment = &self.segments[i];
+        let start = u64::from(entry.offset);
+        let end = start + u64::from(entry.len);
+
+        // Not yet written: still in the write buffer of the active segment.
+        let active = i + 1 == self.segments.len();
+        let written = if active {
+            segment.len - self.wbuf.len() as u64
+        } else {
+            segment.len
+        };
+        if active && start >= written {
+            let from = (start - written) as usize;
+            return Ok(Bytes::copy_from_slice(
+                &self.wbuf[from..from + entry.len as usize],
+            ));
+        }
+
+        if let Some(cache) = &self.read_cache {
+            if cache.first_seq == segment.first_seq
+                && start >= cache.offset
+                && end <= cache.offset + cache.data.len() as u64
+            {
+                let from = (start - cache.offset) as usize;
+                return Ok(cache.data.slice(from..from + entry.len as usize));
+            }
+        }
+
+        let index = segment.index.as_ref().expect("entry() loads the index");
+        let want = (entry.len as usize)
+            .max(READ_BLOCK)
+            .min((written - start) as usize);
+        let mut buf = vec![0u8; want];
+        let mut filled = 0;
+        while filled < want {
+            match index
+                .file
+                .read_at(&mut buf[filled..], start + filled as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).ctx("read", &segment.path),
+            }
+        }
+        if filled < entry.len as usize {
+            return Err(StoreError::Corrupt {
+                path: segment.path.clone(),
+                offset: start,
+            });
+        }
+        buf.truncate(filled);
+        let data = Bytes::from(buf);
+        let record = data.slice(..entry.len as usize);
+        self.read_cache = Some(ReadCache {
+            first_seq: segment.first_seq,
+            offset: start,
+            data,
+        });
+        Ok(record)
     }
 
     /// Returns the first stored message with a sequence of at least `seq`
@@ -426,18 +579,13 @@ impl StreamStore {
             return Ok(false);
         }
         self.roll_if_needed(self.last_seq + 1)?;
-        let mut buf = Vec::with_capacity(16);
-        record::encode(&mut buf, &Record::Delete { seq });
+        let start = self.wbuf.len();
+        record::encode(&mut self.wbuf, &Record::Delete { seq });
         let segment = self
             .segments
             .last_mut()
             .expect("roll_if_needed leaves an active segment");
-        let writer = self
-            .writer
-            .as_mut()
-            .expect("roll_if_needed opens the writer");
-        writer.write_all(&buf).ctx("write", &segment.path)?;
-        segment.len += buf.len() as u64;
+        segment.len += (self.wbuf.len() - start) as u64;
         self.forget(seq)?;
         self.after_write()?;
         self.drop_consumed_segments()?;
@@ -454,7 +602,10 @@ impl StreamStore {
         };
         let json = serde_json::to_vec(&head).expect("Head serializes");
         tedge_utils::fs::atomically_write_file_sync(self.dir.join(HEAD_FILE), json.as_slice())?;
+        self.wbuf.clear();
         self.writer = None;
+        self.unsynced.clear();
+        self.read_cache = None;
         for segment in self.segments.drain(..) {
             std::fs::remove_file(&segment.path).ctx("remove", &segment.path)?;
         }
@@ -472,13 +623,11 @@ impl StreamStore {
         self.apply_limits(now)
     }
 
-    /// Writes buffered data to disk
+    /// Writes buffered data to disk and waits for it
     pub fn sync(&mut self) -> Result<(), StoreError> {
-        if let (Some(writer), Some(segment)) = (&self.writer, self.segments.last()) {
-            writer.sync_data().ctx("sync", &segment.path)?;
+        if let Some(work) = self.take_sync_work()? {
+            work.run()?;
         }
-        self.dirty = false;
-        self.last_sync = Instant::now();
         Ok(())
     }
 
@@ -510,10 +659,15 @@ impl StreamStore {
             }
             return Ok(());
         }
-        if self.dirty {
-            self.sync()?;
-        }
-        if let Some(previous) = self.segments.last_mut() {
+        // The closed segment is synced with the next sync, not now: waiting
+        // for the disk here would hold up every publish.
+        self.flush()?;
+        if let (Some(previous), Some(writer)) = (self.segments.last_mut(), self.writer.take()) {
+            previous.index = None;
+            if self.dirty {
+                self.unsynced.push((previous.path.clone(), writer));
+            }
+        } else if let Some(previous) = self.segments.last_mut() {
             previous.index = None;
         }
         let path = self.dir.join(format!("{next_seq:020}{SEGMENT_SUFFIX}"));
@@ -522,7 +676,7 @@ impl StreamStore {
             .append(true)
             .open(&path)
             .ctx("create", &path)?;
-        sync_dir(&self.dir)?;
+        self.dir_dirty = true;
         let reader = File::open(&path).ctx("open", &path)?;
         self.writer = Some(writer);
         self.segments.push(Segment {
@@ -618,15 +772,21 @@ impl StreamStore {
 
     /// Removes segment files whose messages are all gone, except the active one
     fn drop_consumed_segments(&mut self) -> Result<(), StoreError> {
-        let mut removed = false;
         while self.segments.len() > 1 && self.segments[0].next_seq <= self.first_seq {
             let segment = self.segments.remove(0);
             self.cached.retain(|s| *s != segment.first_seq);
+            self.unsynced.retain(|(path, _)| *path != segment.path);
+            if self
+                .read_cache
+                .as_ref()
+                .is_some_and(|c| c.first_seq == segment.first_seq)
+            {
+                self.read_cache = None;
+            }
             std::fs::remove_file(&segment.path).ctx("remove", &segment.path)?;
-            removed = true;
-        }
-        if removed {
-            sync_dir(&self.dir)?;
+            // A removal undone by a power cut is harmless: the limits that
+            // removed the segment are applied again on open.
+            self.dir_dirty = true;
         }
         Ok(())
     }

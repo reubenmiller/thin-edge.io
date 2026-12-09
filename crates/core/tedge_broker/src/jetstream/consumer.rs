@@ -198,7 +198,7 @@ impl Consumer {
                 }
             }
             "last_per_subject" => {
-                let mut last: HashMap<Vec<u8>, u64> = HashMap::new();
+                let mut last: HashMap<Bytes, u64> = HashMap::new();
                 let mut seq = state.first_seq;
                 while let Some(msg) = store.next_from(seq)? {
                     seq = msg.seq + 1;
@@ -426,10 +426,22 @@ impl Consumer {
             Source::Redelivery => self.num_pending(store),
             Source::Initial | Source::New => self.num_pending(store).saturating_sub(1),
         };
-        let ack = format!(
-            "$JS.ACK.{stream}.{}.{count}.{}.{dseq}.{}.{pending_after}",
-            self.name, msg.seq, msg.timestamp
-        );
+        // Built by hand: this runs for every delivered message.
+        let mut ack = String::with_capacity(stream.len() + self.name.len() + 80);
+        ack.push_str("$JS.ACK.");
+        ack.push_str(stream);
+        ack.push('.');
+        ack.push_str(&self.name);
+        for n in [
+            u64::from(count),
+            msg.seq,
+            dseq,
+            msg.timestamp.max(0) as u64,
+            pending_after,
+        ] {
+            ack.push('.');
+            push_decimal(&mut ack, n);
+        }
         let (headers, payload) = if self.config.headers_only {
             let mut h = b"NATS/1.0\r\n".to_vec();
             if let Some(orig) = &msg.headers {
@@ -438,13 +450,10 @@ impl Consumer {
             h.extend_from_slice(format!("Nats-Msg-Size: {}\r\n\r\n", msg.payload.len()).as_bytes());
             (Some(Bytes::from(h)), Bytes::new())
         } else {
-            (
-                msg.headers.clone().map(Bytes::from),
-                Bytes::from(msg.payload.clone()),
-            )
+            (msg.headers.clone(), msg.payload.clone())
         };
         let out = Message {
-            subject: Bytes::from(msg.subject.clone()),
+            subject: msg.subject.clone(),
             reply: Some(Bytes::from(ack)),
             headers,
             payload,
@@ -609,6 +618,22 @@ impl Consumer {
     }
 }
 
+fn push_decimal(out: &mut String, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for d in &digits[i..] {
+        out.push(char::from(*d));
+    }
+}
+
 fn status(reply: &Bytes, status: &str, pending: u64) -> Message {
     Message {
         subject: reply.clone(),
@@ -621,5 +646,20 @@ fn status(reply: &Bytes, status: &str, pending: u64) -> Message {
             ],
         )),
         payload: Bytes::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_decimal_numbers() {
+        let mut s = String::new();
+        for n in [0, 7, 10, 1_765_280_000_123_456_789, u64::MAX] {
+            s.clear();
+            push_decimal(&mut s, n);
+            assert_eq!(s, n.to_string());
+        }
     }
 }

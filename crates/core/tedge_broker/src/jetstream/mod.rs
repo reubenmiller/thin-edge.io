@@ -21,6 +21,7 @@ mod stream;
 
 use crate::config::JetStreamConfig;
 use crate::protocol::Message;
+use crate::store::SyncWork;
 use crate::sublist::Sublist;
 use api::header_lines;
 use api::rfc3339;
@@ -148,8 +149,11 @@ struct Engine {
     /// Entries in `subjects`, kept to remove them again
     subject_entries: HashMap<String, Vec<(Bytes, Arc<String>)>>,
     streams: BTreeMap<String, Stream>,
-    /// Replies held back until the publishes they acknowledge are synced
-    deferred: Vec<(Bytes, Value)>,
+    /// Replies held back until the publishes they acknowledge are written
+    /// (and, with `sync_interval: always`, synced)
+    deferred: Vec<(Bytes, Bytes)>,
+    /// Runs interval syncs, so the engine never waits for the disk
+    syncer: Option<mpsc::Sender<SyncWork>>,
     last_sync: Instant,
     last_tick: Instant,
     api_total: u64,
@@ -172,6 +176,7 @@ impl Engine {
             subject_entries: HashMap::new(),
             streams: BTreeMap::new(),
             deferred: Vec::new(),
+            syncer: None,
             last_sync: Instant::now(),
             last_tick: Instant::now(),
             api_total: 0,
@@ -186,6 +191,19 @@ impl Engine {
                 Ok(stream) => engine.add_stream(stream),
                 Err(e) => error!("Cannot open stream {}: {}", entry.path(), e.description),
             }
+        }
+        if engine.sync_interval.is_some() {
+            let (tx, rx) = mpsc::channel::<SyncWork>();
+            std::thread::Builder::new()
+                .name("jetstream-sync".into())
+                .spawn(move || {
+                    for work in rx {
+                        if let Err(e) = work.run() {
+                            error!("Failed to sync JetStream data: {e}");
+                        }
+                    }
+                })?;
+            engine.syncer = Some(tx);
         }
         info!(
             "JetStream enabled with {} stream(s) in {dir}",
@@ -257,6 +275,12 @@ impl Engine {
     /// Syncs if every publish must be on disk before it is acknowledged,
     /// then sends the held-back acks
     fn commit(&mut self) {
+        // Buffered appends are written once per batch; the acks go out after.
+        for stream in self.streams.values_mut() {
+            if let Err(e) = stream.store.flush() {
+                error!("Failed to write stream {}: {e}", stream.name);
+            }
+        }
         if self.deferred.is_empty() {
             return;
         }
@@ -264,10 +288,11 @@ impl Engine {
             self.sync_streams();
         }
         for (reply, body) in std::mem::take(&mut self.deferred) {
-            self.send_json(&reply, &body);
+            self.send_bytes(&reply, body);
         }
     }
 
+    /// Syncs every stream and waits for the disk
     fn sync_streams(&mut self) {
         for stream in self.streams.values_mut() {
             if stream.store.is_dirty() {
@@ -279,12 +304,31 @@ impl Engine {
         self.last_sync = Instant::now();
     }
 
+    /// Hands the pending syncs of every stream to the sync thread
+    fn sync_in_background(&mut self) {
+        let Some(syncer) = &self.syncer else {
+            return;
+        };
+        for stream in self.streams.values_mut() {
+            match stream.store.take_sync_work() {
+                Ok(Some(work)) => {
+                    if syncer.send(work).is_err() {
+                        error!("JetStream sync thread has stopped");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => error!("Failed to sync stream {}: {e}", stream.name),
+            }
+        }
+        self.last_sync = Instant::now();
+    }
+
     fn tick(&mut self) {
         if self
             .sync_interval
             .is_some_and(|every| self.last_sync.elapsed() >= every)
         {
-            self.sync_streams();
+            self.sync_in_background();
         }
         for stream in self.streams.values_mut() {
             if let Err(e) = stream.tick(self.router.as_ref()) {
@@ -322,12 +366,23 @@ impl Engine {
             }
             return;
         };
+        // Formatted by hand: this runs for every stored message.
         let body = match result {
-            Ok(ack) if ack.duplicate => {
-                json!({"stream": stream.name, "seq": ack.seq, "duplicate": true})
+            Ok(ack) => {
+                let duplicate = if ack.duplicate {
+                    ",\"duplicate\":true"
+                } else {
+                    ""
+                };
+                format!(
+                    "{{\"stream\":{},\"seq\":{}{duplicate}}}",
+                    stream.json_name, ack.seq
+                )
+                .into()
             }
-            Ok(ack) => json!({"stream": stream.name, "seq": ack.seq}),
-            Err(e) => e.to_json("pub_ack_response"),
+            Err(e) => serde_json::to_vec(&e.to_json("pub_ack_response"))
+                .unwrap_or_default()
+                .into(),
         };
         self.deferred.push((reply, body));
     }
@@ -450,14 +505,17 @@ impl Engine {
     }
 
     fn send_json(&self, reply: &Bytes, body: &Value) {
-        let payload = serde_json::to_vec(body).unwrap_or_default();
+        self.send_bytes(reply, serde_json::to_vec(body).unwrap_or_default().into());
+    }
+
+    fn send_bytes(&self, reply: &Bytes, payload: Bytes) {
         self.router.route(
             reply,
             Message {
                 subject: reply.clone(),
                 reply: None,
                 headers: None,
-                payload: Bytes::from(payload),
+                payload,
             },
         );
     }
@@ -664,7 +722,7 @@ impl Engine {
                     h.extend_from_slice(header_lines(orig));
                 }
                 h.extend_from_slice(b"\r\n");
-                (Bytes::from(h), Bytes::from(msg.payload))
+                (Bytes::from(h), msg.payload)
             }
             Err(e) if e.code == 404 => (status_headers("404 Message Not Found", &[]), Bytes::new()),
             Err(e) => (

@@ -5823,6 +5823,7 @@ dependencies = [
  "bytes",
  "camino",
  "clap",
+ "crc32fast",
  "fastrand",
  "pretty_assertions",
  "serde",

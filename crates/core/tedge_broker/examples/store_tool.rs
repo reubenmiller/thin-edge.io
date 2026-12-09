@@ -64,6 +64,8 @@ fn write(dir: Utf8PathBuf, sync: SyncPolicy) -> anyhow::Result<()> {
         let payload = format!("message {seq} {}", "x".repeat((seq % 200) as usize));
         let got = store.append(b"crash.test", None, payload.as_bytes(), now_nanos())?;
         assert_eq!(got, seq);
+        // Only report a message once it is written: appends are buffered.
+        store.flush()?;
         writeln!(out, "{seq}")?;
         out.flush()?;
     }

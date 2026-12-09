@@ -42,6 +42,8 @@ struct SavedStream {
 
 pub(super) struct Stream {
     pub name: String,
+    /// `name` as a JSON string, for hand-formatted publish acks
+    pub json_name: String,
     pub config: StreamConfig,
     created: i64,
     dir: Utf8PathBuf,
@@ -73,6 +75,7 @@ impl Stream {
         )?;
         let store = StreamStore::open(&dir.join("msgs"), store_config(&config))?;
         Ok(Stream {
+            json_name: json_string(&config.name),
             name: config.name.clone(),
             config,
             created,
@@ -95,7 +98,7 @@ impl Stream {
         let mut seq = 0;
         while let Some(msg) = store.next_from(seq + 1)? {
             seq = msg.seq;
-            let subject = Bytes::from(msg.subject);
+            let subject = msg.subject;
             if saved.config.max_msgs_per_subject > 0 {
                 per_subject
                     .entry(subject.clone())
@@ -124,6 +127,7 @@ impl Stream {
         }
 
         Ok(Stream {
+            json_name: json_string(&saved.config.name),
             name: saved.config.name.clone(),
             config: saved.config,
             created: saved.created,
@@ -436,6 +440,10 @@ impl Stream {
             "ts": rfc3339(now_nanos()),
         }))
     }
+}
+
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 fn store_config(config: &StreamConfig) -> StoreConfig {

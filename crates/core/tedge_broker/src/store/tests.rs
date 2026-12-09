@@ -51,7 +51,7 @@ fn payloads(store: &mut StreamStore) -> Vec<String> {
     let mut seq = 0;
     while let Some(msg) = store.next_from(seq + 1).unwrap() {
         seq = msg.seq;
-        out.push(String::from_utf8(msg.payload).unwrap());
+        out.push(String::from_utf8(msg.payload.to_vec()).unwrap());
     }
     out
 }
@@ -67,7 +67,7 @@ fn messages_get_consecutive_sequences_and_read_back() {
         .unwrap();
 
     let msg = store.get(3).unwrap().unwrap();
-    assert_eq!(msg.subject, b"c");
+    assert_eq!(msg.subject, &b"c"[..]);
     assert_eq!(
         msg.headers.as_deref(),
         Some(&b"NATS/1.0\r\nK: v\r\n\r\n"[..])
@@ -269,7 +269,7 @@ fn finds_messages_by_time_and_last_by_subject() {
     assert_eq!(store.seq_at_time(5_000).unwrap(), None);
 
     let last_even = store.last_for_subject(b"even").unwrap().unwrap();
-    assert_eq!(last_even.payload, b"48");
+    assert_eq!(last_even.payload, &b"48"[..]);
     assert_eq!(store.last_for_subject(b"none").unwrap(), None);
 }
 
@@ -305,4 +305,35 @@ fn every_sync_policy_stores_the_same_messages() {
         drop(store);
         assert_eq!(payloads(&mut t.open(config)).len(), 20, "{sync:?}");
     }
+}
+
+#[test]
+fn appended_messages_can_be_read_before_they_are_written() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    append(&mut store, "s", "buffered");
+    let file = t.path.join(t.segment_files().pop().unwrap());
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+    assert_eq!(payloads(&mut store), vec!["buffered"]);
+
+    store.flush().unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() > 0);
+}
+
+#[test]
+fn sync_work_covers_segments_closed_since_the_last_sync() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 0..40 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    let segments = t.segment_files().len();
+    assert!(segments > 3);
+    let work = store.take_sync_work().unwrap().unwrap();
+    // Every closed segment plus the active one, and the directory.
+    assert_eq!(work.files.len(), segments);
+    assert!(work.dir.is_some());
+    work.run().unwrap();
+    assert!(!store.is_dirty());
+    assert!(store.take_sync_work().unwrap().is_none());
 }

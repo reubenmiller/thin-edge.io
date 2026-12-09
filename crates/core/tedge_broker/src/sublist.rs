@@ -2,7 +2,53 @@
 
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::sync::Arc;
+
+/// Most tokens matched without allocating; longer subjects use the heap
+const STACK_TOKENS: usize = 16;
+
+/// FNV-1a with a per-process random seed
+///
+/// Subject tokens are short, and SipHash (the std default) was a fifth of the
+/// cost of routing a message. The random seed keeps clients from choosing
+/// colliding subjects in advance.
+#[derive(Clone, Copy)]
+struct TokenHasherBuilder {
+    seed: u64,
+}
+
+impl Default for TokenHasherBuilder {
+    fn default() -> Self {
+        TokenHasherBuilder {
+            seed: fastrand::u64(..),
+        }
+    }
+}
+
+impl BuildHasher for TokenHasherBuilder {
+    type Hasher = TokenHasher;
+
+    fn build_hasher(&self) -> TokenHasher {
+        TokenHasher(0xcbf2_9ce4_8422_2325 ^ self.seed)
+    }
+}
+
+struct TokenHasher(u64);
+
+impl Hasher for TokenHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 pub(crate) struct Sublist<T> {
     root: Level<T>,
@@ -10,7 +56,7 @@ pub(crate) struct Sublist<T> {
 }
 
 struct Level<T> {
-    literals: HashMap<Bytes, Node<T>>,
+    literals: HashMap<Bytes, Node<T>, TokenHasherBuilder>,
     /// `*`: matches exactly one token
     single: Option<Box<Node<T>>>,
     /// `>`: matches one or more trailing tokens
@@ -25,7 +71,7 @@ struct Node<T> {
 impl<T> Default for Level<T> {
     fn default() -> Self {
         Level {
-            literals: HashMap::new(),
+            literals: HashMap::default(),
             single: None,
             rest: None,
         }
@@ -84,9 +130,19 @@ impl<T> Sublist<T> {
 
     /// Returns every subscription whose subject matches the literal `subject`
     pub fn matches(&self, subject: &[u8]) -> Vec<Arc<T>> {
-        let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
         let mut out = Vec::new();
-        collect(&self.root, &tokens, &mut out);
+        let mut stack: [&[u8]; STACK_TOKENS] = [&[]; STACK_TOKENS];
+        let mut n = 0;
+        for token in subject.split(|b| *b == b'.') {
+            if n == STACK_TOKENS {
+                let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
+                collect(&self.root, &tokens, &mut out);
+                return out;
+            }
+            stack[n] = token;
+            n += 1;
+        }
+        collect(&self.root, &stack[..n], &mut out);
         out
     }
 
