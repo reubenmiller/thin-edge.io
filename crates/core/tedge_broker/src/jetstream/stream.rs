@@ -358,7 +358,7 @@ impl Stream {
     pub fn add_consumer(&mut self, config: ConsumerConfig) -> Result<&Consumer, ApiError> {
         let name = config.name.clone().unwrap_or_default();
         if let Some(existing) = self.consumers.get_mut(&name) {
-            existing.update(config);
+            existing.update(config, &mut self.store)?;
         } else {
             let max = self.config.max_consumers;
             if max > 0 && self.consumers.len() as i64 >= max {

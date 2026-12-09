@@ -477,6 +477,44 @@ fn consumer_filters_must_overlap_the_stream_subjects() {
 }
 
 #[test]
+fn consumer_updates_keep_the_start_and_ack_settings() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.*"]}));
+    for (subject, p) in [("s.a", "a1"), ("s.b", "b1"), ("s.a", "a2"), ("s.b", "b2")] {
+        t.publish(subject, None, p);
+    }
+    let config = json!({"durable_name": "c", "ack_policy": "none", "filter_subject": "s.a"});
+    create_consumer(&mut t, "S", config.clone());
+    let got: Vec<String> = t.fetch("S", "c", 2).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(got, vec!["a1", "a2"]);
+
+    for change in [
+        json!({"deliver_policy": "new"}),
+        json!({"deliver_policy": "by_start_sequence", "opt_start_seq": 1}),
+        json!({"ack_policy": "explicit"}),
+        json!({"deliver_subject": "out"}),
+    ] {
+        let mut changed = config.clone();
+        changed
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let reply = create_consumer(&mut t, "S", changed);
+        assert_eq!(reply["error"]["err_code"], 10012, "{change}: {reply}");
+    }
+
+    // A new filter is allowed, keeps the position and counts what it now matches.
+    let reply = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "c", "ack_policy": "none", "filter_subject": "s.b"}),
+    );
+    assert_eq!(reply["num_pending"], 1, "{reply}");
+    let got: Vec<String> = t.fetch("S", "c", 5).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(got, vec!["b2"]);
+}
+
+#[test]
 fn push_consumer_delivers_while_someone_listens() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S"}));

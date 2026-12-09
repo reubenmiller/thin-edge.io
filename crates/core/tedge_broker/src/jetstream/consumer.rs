@@ -168,10 +168,62 @@ impl Consumer {
     }
 
     /// Changes settings that can change on a live consumer; delivery position is kept
-    pub fn update(&mut self, config: ConsumerConfig) {
-        self.filters = config.filters();
+    ///
+    /// Like nats-server, refuses to change where the consumer starts, how it
+    /// is acknowledged, or whether it is a push or a pull consumer.
+    pub fn update(
+        &mut self,
+        config: ConsumerConfig,
+        store: &mut StreamStore,
+    ) -> Result<(), ApiError> {
+        let old = &self.config;
+        let fixed = [
+            (
+                old.deliver_policy != config.deliver_policy,
+                "deliver policy",
+            ),
+            (old.opt_start_seq != config.opt_start_seq, "start sequence"),
+            (old.opt_start_time != config.opt_start_time, "start time"),
+            (old.ack_policy != config.ack_policy, "ack policy"),
+        ];
+        if let Some((_, what)) = fixed.iter().find(|(changed, _)| *changed) {
+            return Err(ApiError::new(
+                500,
+                10012,
+                format!("{what} can not be updated"),
+            ));
+        }
+        match (&old.deliver_subject, &config.deliver_subject) {
+            (Some(_), None) => {
+                return Err(ApiError::new(
+                    500,
+                    10012,
+                    "can not update push consumer to pull based",
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(ApiError::new(
+                    500,
+                    10012,
+                    "can not update pull consumer to push based",
+                ))
+            }
+            _ => {}
+        }
+        let filters = config.filters();
         self.config = config;
         self.unsaved = true;
+        if filters != self.filters {
+            self.filters = filters;
+            let mut initial = std::mem::take(&mut self.initial);
+            for seq in initial.drain(..) {
+                if store.get(seq)?.is_some_and(|msg| self.wants(&msg.subject)) {
+                    self.initial.push_back(seq);
+                }
+            }
+            self.count_filtered_pending(store)?;
+        }
+        Ok(())
     }
 
     /// Positions a new consumer according to its deliver policy
