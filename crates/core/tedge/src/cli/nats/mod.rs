@@ -88,6 +88,11 @@ enum TEdgeNatsCli {
         /// Reply subject
         #[clap(long)]
         reply: Option<String>,
+        /// Wait for the JetStream stream to store the message, print the
+        /// stream and sequence number, and fail if the stream rejects it.
+        /// On whenever a Nats-* header is given without --reply
+        #[clap(long, alias = "js", conflicts_with = "reply")]
+        ack: bool,
         /// Decode the message from base64 before publishing
         #[clap(long)]
         base64: bool,
@@ -302,16 +307,33 @@ impl NatsCommand {
                 message,
                 headers,
                 reply,
+                ack,
                 base64,
                 repeat,
                 sleep,
             } => {
                 let payload = payload(message, *base64)?;
+                let wait_for_ack = *ack || (reply.is_none() && has_jetstream_header(headers));
                 let headers = headers_of(headers);
                 let count = repeat.unwrap_or(1).max(1);
                 for i in 0..count {
                     if i > 0 {
                         tokio::time::sleep(sleep.duration()).await;
+                    }
+                    if wait_for_ack {
+                        let ack = client
+                            .publish_jetstream(subject, headers.as_ref(), &payload, PUB_ACK_TIMEOUT)
+                            .await
+                            .with_context(|| format!("the message on {subject} was not stored"))?;
+                        if ack.duplicate {
+                            println!(
+                                "Duplicate of stream {} sequence {}: not stored again",
+                                ack.stream, ack.seq
+                            );
+                        } else {
+                            println!("Stored in stream {} at sequence {}", ack.stream, ack.seq);
+                        }
+                        continue;
                     }
                     client
                         .publish(subject, reply.as_deref(), headers.as_ref(), &payload)
@@ -457,6 +479,18 @@ impl NatsCommand {
     }
 }
 
+/// How long `tedge nats pub --ack` waits for the stream to store a message
+const PUB_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a header is one that JetStream acts on, such as Nats-Msg-Id or
+/// Nats-Expected-Last-Sequence
+fn has_jetstream_header(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        name.get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nats-"))
+    })
+}
+
 async fn read_secret(file: &Utf8PathBuf) -> anyhow::Result<String> {
     let secret = tokio::fs::read_to_string(file)
         .await
@@ -550,6 +584,16 @@ mod tests {
         );
         assert!(parse_header("no-colon").is_err());
         assert!(parse_header(": x").is_err());
+    }
+
+    #[test]
+    fn detects_jetstream_headers() {
+        let header = |name: &str| vec![(name.to_string(), "1".to_string())];
+        assert!(has_jetstream_header(&header("Nats-Msg-Id")));
+        assert!(has_jetstream_header(&header("nats-expected-last-sequence")));
+        assert!(!has_jetstream_header(&header("Content-Type")));
+        assert!(!has_jetstream_header(&header("Nats")));
+        assert!(!has_jetstream_header(&[]));
     }
 
     #[test]

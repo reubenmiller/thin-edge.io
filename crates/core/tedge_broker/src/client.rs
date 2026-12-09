@@ -193,6 +193,42 @@ pub struct ReceivedMessage {
     pub payload: Bytes,
 }
 
+/// What JetStream answered to a message published with [Client::publish_jetstream]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PubAck {
+    /// The stream that stored the message
+    pub stream: String,
+    /// The message's sequence number in the stream
+    pub seq: u64,
+    /// Whether the stream had stored a message with the same Nats-Msg-Id
+    /// already, and kept only that one
+    pub duplicate: bool,
+}
+
+impl PubAck {
+    /// Reads a JetStream publish acknowledgement; an error reply becomes
+    /// [ClientError::JetStream]
+    pub fn from_reply(payload: &[u8]) -> Result<PubAck, ClientError> {
+        let value: Value = serde_json::from_slice(payload)
+            .map_err(|e| ClientError::JetStream(format!("invalid publish acknowledgement: {e}")))?;
+        if let Some(error) = value.get("error") {
+            let description = error["description"].as_str().unwrap_or("unknown error");
+            return Err(ClientError::JetStream(description.to_string()));
+        }
+        match (value["stream"].as_str(), value["seq"].as_u64()) {
+            (Some(stream), Some(seq)) => Ok(PubAck {
+                stream: stream.to_string(),
+                seq,
+                duplicate: value["duplicate"].as_bool().unwrap_or(false),
+            }),
+            _ => Err(ClientError::JetStream(format!(
+                "invalid publish acknowledgement: {}",
+                String::from_utf8_lossy(payload)
+            ))),
+        }
+    }
+}
+
 /// A message replayed from a stream
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamMessage {
@@ -468,6 +504,25 @@ impl Client {
             return Err(ClientError::NoResponders(subject.to_string()));
         }
         Ok(reply)
+    }
+
+    /// Publishes a message to be stored by a JetStream stream, and waits for
+    /// the stream to acknowledge it; a rejection, such as a failed
+    /// Nats-Expected-* check, becomes [ClientError::JetStream]
+    pub async fn publish_jetstream(
+        &mut self,
+        subject: &str,
+        headers: Option<&Headers>,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<PubAck, ClientError> {
+        let reply = match self.request(subject, headers, payload, timeout).await {
+            Err(ClientError::NoResponders(_)) => {
+                return Err(ClientError::NoStream(subject.to_string()))
+            }
+            other => other?,
+        };
+        PubAck::from_reply(&reply.payload)
     }
 
     /// Sends a JetStream API request, such as `STREAM.INFO.<name>` (the part
@@ -1018,6 +1073,30 @@ HMSG c 3 22 24\r\nNATS/1.0 503\r\nA: 1\r\n\r\nhi\r\nPING\r\n-ERR 'Permissions Vi
         let v2 = ack_metadata("$JS.ACK.dom.hash.S.C.1.42.7.1700000000000000000.0.tok").unwrap();
         assert_eq!((v2.stream_seq, v2.pending), (42, 0));
         assert!(ack_metadata("_INBOX.x").is_none());
+    }
+
+    #[test]
+    fn reads_publish_acknowledgements() {
+        assert_eq!(
+            PubAck::from_reply(br#"{"stream":"S","seq":4}"#).unwrap(),
+            PubAck {
+                stream: "S".into(),
+                seq: 4,
+                duplicate: false
+            }
+        );
+        assert!(
+            PubAck::from_reply(br#"{"stream":"S","seq":4,"duplicate":true}"#)
+                .unwrap()
+                .duplicate
+        );
+        let error = PubAck::from_reply(
+            br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 3"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "JetStream: wrong last sequence: 3");
+        assert!(PubAck::from_reply(b"hello").is_err());
+        assert!(PubAck::from_reply(b"{}").is_err());
     }
 
     #[test]
