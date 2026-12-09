@@ -13,7 +13,6 @@ use tedge_broker::client::Client;
 use tedge_broker::client::ClientOptions;
 use tedge_broker::client::Headers;
 use tedge_broker::client::ReplayStart;
-use tedge_broker::client::DEFAULT_URL;
 use tedge_config::models::SecondsOrHumanTime;
 use tedge_config::TEdgeConfig;
 use time::format_description::well_known::Rfc3339;
@@ -31,33 +30,39 @@ pub struct TEdgeNatsOpt {
 }
 
 /// How to reach the NATS server
+///
+/// Each setting comes from its flag, then its environment variable, then
+/// tedge.toml (`broker.nats.client.*`).
 #[derive(clap::Args, Debug, Clone)]
 struct ConnectArgs {
     /// Server URL: nats://host:port, or tls://host:port for TLS
-    #[clap(long, short = 's', env = "NATS_URL", default_value = DEFAULT_URL, global = true)]
-    server: String,
+    /// [default: from broker.nats.client.host and broker.nats.client.port]
+    #[clap(long, short = 's', env = "NATS_URL", global = true)]
+    server: Option<String>,
 
-    /// User name
+    /// User name [default: broker.nats.client.auth.username]
     #[clap(long, env = "NATS_USER", global = true)]
     user: Option<String>,
 
-    /// Password of the user
+    /// Password of the user [default: read from broker.nats.client.auth.password_file]
     #[clap(long, env = "NATS_PASSWORD", hide_env_values = true, global = true)]
     password: Option<String>,
 
-    /// Authentication token
+    /// Authentication token [default: read from broker.nats.client.auth.token_file]
     #[clap(long, env = "NATS_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
 
     /// CA certificates (PEM) to verify the server's certificate; needed for TLS
+    /// [default: broker.nats.client.auth.ca_file]
     #[clap(long, global = true)]
     ca_file: Option<Utf8PathBuf>,
 
     /// Client certificate (PEM), for servers that verify clients
+    /// [default: broker.nats.client.auth.cert_file]
     #[clap(long, global = true, requires = "key_file")]
     cert_file: Option<Utf8PathBuf>,
 
-    /// Private key (PEM) of the client certificate
+    /// Private key (PEM) of the client certificate [default: broker.nats.client.auth.key_file]
     #[clap(long, global = true, requires = "cert_file")]
     key_file: Option<Utf8PathBuf>,
 
@@ -181,21 +186,54 @@ struct OutputArgs {
 impl BuildCommand for TEdgeNatsOpt {
     async fn build_command(
         self,
-        _config: &TEdgeConfig,
+        config: &TEdgeConfig,
     ) -> Result<Box<dyn Command>, crate::ConfigError> {
         let c = self.connect;
+        let nats = &config.broker.nats.client;
+        let path = |p: Option<&tedge_config::models::AbsolutePath>| -> Option<Utf8PathBuf> {
+            p.map(|p| p.clone().into())
+        };
+        // A certificate given on the command line replaces the configured pair.
+        let (cert_file, key_file) = match (c.cert_file, c.key_file) {
+            (Some(cert), Some(key)) => (Some(cert), Some(key)),
+            _ => (
+                path(nats.auth.cert_file.or_none()),
+                path(nats.auth.key_file.or_none()),
+            ),
+        };
+        let ca_file = c.ca_file.or_else(|| path(nats.auth.ca_file.or_none()));
+        let url = c.server.unwrap_or_else(|| {
+            let scheme = if ca_file.is_some() { "tls" } else { "nats" };
+            let host = &nats.host;
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            format!("{scheme}://{host}:{}", nats.port)
+        });
         let options = ClientOptions {
-            url: c.server,
-            user: c.user,
+            url,
+            user: c.user.or_else(|| nats.auth.username.or_none().cloned()),
             password: c.password,
             token: c.token,
-            ca_file: c.ca_file,
-            cert_file: c.cert_file,
-            key_file: c.key_file,
+            ca_file,
+            cert_file,
+            key_file,
             name: format!("tedge-nats-{}", std::process::id()),
             connect_timeout: c.connection_timeout.duration(),
         };
         Ok(NatsCommand {
+            password_file: options
+                .password
+                .is_none()
+                .then(|| path(nats.auth.password_file.or_none()))
+                .flatten(),
+            token_file: options
+                .token
+                .is_none()
+                .then(|| path(nats.auth.token_file.or_none()))
+                .flatten(),
             options,
             command: self.command,
         }
@@ -205,6 +243,9 @@ impl BuildCommand for TEdgeNatsOpt {
 
 struct NatsCommand {
     options: ClientOptions,
+    /// Read when connecting, if no password or token was given directly
+    password_file: Option<Utf8PathBuf>,
+    token_file: Option<Utf8PathBuf>,
     command: TEdgeNatsCli,
 }
 
@@ -230,7 +271,14 @@ impl Command for NatsCommand {
 
 impl NatsCommand {
     async fn run(&self) -> anyhow::Result<()> {
-        let mut client = Client::connect(&self.options).await?;
+        let mut options = self.options.clone();
+        if let Some(file) = &self.password_file {
+            options.password = Some(read_secret(file).await?);
+        }
+        if let Some(file) = &self.token_file {
+            options.token = Some(read_secret(file).await?);
+        }
+        let mut client = Client::connect(&options).await?;
         match &self.command {
             TEdgeNatsCli::Pub {
                 subject,
@@ -387,6 +435,13 @@ impl NatsCommand {
         }
         Ok(())
     }
+}
+
+async fn read_secret(file: &Utf8PathBuf) -> anyhow::Result<String> {
+    let secret = tokio::fs::read_to_string(file)
+        .await
+        .with_context(|| format!("cannot read {file}"))?;
+    Ok(secret.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn payload(message: &str, base64: bool) -> anyhow::Result<Vec<u8>> {

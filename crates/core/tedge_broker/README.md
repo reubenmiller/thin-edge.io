@@ -209,9 +209,19 @@ tedge nats replay 'te.device.child1.>' --since 1h --show-seq
 tedge nats replay 'te.device.child1.>' --follow
 ```
 
-The server is `nats://127.0.0.1:4222` unless `--server` or `NATS_URL` says
-otherwise (`tls://host:port` for TLS). `--user`/`--password`, `--token`, and
-`--ca-file` with `--cert-file`/`--key-file` give credentials.
+Like `tedge mqtt`, it reads `tedge.toml`, so with no options it reaches the
+local broker; each setting can also come from its flag or environment
+variable, which take precedence:
+
+| Setting | Default | Flag / variable |
+|---|---|---|
+| `broker.nats.client.host` | `mqtt.client.host` | `--server` / `NATS_URL` (whole URL) |
+| `broker.nats.client.port` | `broker.nats.bind.port` | |
+| `broker.nats.client.auth.username` | none | `--user` / `NATS_USER` |
+| `broker.nats.client.auth.password_file` | none | `--password` / `NATS_PASSWORD` |
+| `broker.nats.client.auth.token_file` | none | `--token` / `NATS_TOKEN` |
+| `broker.nats.client.auth.ca_file` | none, and setting it turns on TLS | `--ca-file` |
+| `broker.nats.client.auth.cert_file`, `key_file` | none | `--cert-file`, `--key-file` |
 
 `replay` finds the stream that stores the subject (or takes `--stream`),
 creates a temporary consumer filtered to the subject, pulls from it and

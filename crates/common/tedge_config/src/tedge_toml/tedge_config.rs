@@ -1406,6 +1406,43 @@ define_tedge_config! {
                 #[doku(as = "u16")]
                 port: NonZeroU16,
             },
+
+            client: {
+                /// The host that `tedge nats` connects to
+                #[tedge_config(example = "127.0.0.1", default(from_key = "mqtt.client.host"))]
+                host: String,
+
+                /// The port that `tedge nats` connects to
+                #[tedge_config(example = "4222", default(from_key = "broker.nats.bind.port"))]
+                #[doku(as = "u16")]
+                port: NonZeroU16,
+
+                auth: {
+                    /// CA certificates that `tedge nats` verifies the server with; setting it turns on TLS
+                    #[tedge_config(example = "/etc/tedge/device-certs/nats-ca.pem")]
+                    ca_file: AbsolutePath,
+
+                    /// Client certificate that `tedge nats` presents
+                    #[tedge_config(example = "/etc/tedge/device-certs/nats-client.pem")]
+                    cert_file: AbsolutePath,
+
+                    /// Private key of the client certificate
+                    #[tedge_config(example = "/etc/tedge/device-certs/nats-client.key")]
+                    key_file: AbsolutePath,
+
+                    /// User name that `tedge nats` connects with
+                    #[tedge_config(example = "device")]
+                    username: String,
+
+                    /// File holding the password of the user
+                    #[tedge_config(example = "/etc/tedge/.nats_password")]
+                    password_file: AbsolutePath,
+
+                    /// File holding a token that `tedge nats` connects with
+                    #[tedge_config(example = "/etc/tedge/.nats_token")]
+                    token_file: AbsolutePath,
+                },
+            },
         },
 
         state: {
