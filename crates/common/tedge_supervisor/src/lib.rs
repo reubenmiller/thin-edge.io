@@ -14,11 +14,17 @@
 //! co-hosted peers (rebuilding it under a bounded backoff), and drains everything
 //! cleanly on termination.
 //!
-//! A unit that finishes with [`RuntimeError::RestartRequired`] (self-update, or a
-//! configuration update to the component's own config) needs the *process* to be
-//! re-executed — a self-update only takes effect by running the new binary. In both
-//! modes the supervisor drains every unit and exits non-zero so the init system
-//! restarts the process.
+//! A unit that finishes with [`RuntimeError::RestartRequired`] (a service control
+//! restart of the agent, a configuration update to the component's own config, or a
+//! self-update) asks to be restarted. In multi-unit mode the supervisor rebuilds only
+//! that unit in-process (it resumes from its persisted state), unless the binary the
+//! process runs was replaced on disk: a self-update only takes effect by running the
+//! new binary, so the supervisor then drains every unit and exits non-zero for the
+//! init system to restart the process. In standalone mode it always exits that way.
+//!
+//! A unit that keeps crashing is rebuilt under an exponential backoff; once it
+//! exceeds its restart cap it is retried only every `max_backoff`, and SIGUSR1
+//! retries it at once.
 
 // Crash isolation depends on tokio catching a panicking actor task per-task, which
 // only happens with the unwinding panic runtime. Refuse to build the supervisor if
@@ -36,8 +42,11 @@ use futures::stream::FuturesUnordered;
 use futures::FutureExt;
 use futures::StreamExt;
 use std::collections::VecDeque;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 use tedge_actors::Runtime;
 use tedge_actors::RuntimeError;
 use tedge_actors::RuntimeHandle;
@@ -50,7 +59,8 @@ use tracing::warn;
 use tracing::Instrument;
 
 /// Kind of a supervised unit. Drives start ordering (agent before mappers) and
-/// which signals target it (SIGUSR1 restarts only mappers).
+/// which signals target it (SIGUSR1 restarts running mappers, and retries a unit of
+/// any kind that exceeded its restart cap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {
     Agent,
@@ -62,6 +72,8 @@ pub enum UnitKind {
 pub enum SupervisorMode {
     /// Multi-unit mode (`tedge run all`): crashed units are rebuilt in-process
     /// under a bounded backoff, and SIGUSR1 restarts all mapper units.
+    /// A unit requesting a restart is rebuilt in-process too, unless the binary was
+    /// updated on disk.
     MultiUnit,
     /// Standalone mode (`tedge-agent`, `tedge-mapper`): the first unit failure
     /// exits the process so the init system can restart it. SIGUSR1 is ignored
@@ -100,7 +112,8 @@ enum UnitStatus {
     Restarting,
     /// Crashed and waiting for its backoff timer before being rebuilt.
     BackingOff,
-    /// Exceeded the restart cap; left down without exiting the process.
+    /// Exceeded the restart cap: waiting `max_backoff` before being rebuilt again
+    /// (SIGUSR1 rebuilds it at once). The process stays up meanwhile.
     GaveUp,
     /// Finished and not to be restarted (clean exit, or supervisor shutdown).
     Stopped,
@@ -116,6 +129,8 @@ pub struct Unit {
     handle: Option<RuntimeHandle>,
     /// Timestamps of recent restarts, pruned to the policy window.
     restarts: VecDeque<Instant>,
+    /// Identifies the latest backoff timer; an older timer that fires is ignored.
+    backoff_generation: u64,
     /// Single-instance lock, held for the unit's whole lifetime (across restarts).
     _lock: Option<flockfile::Flockfile>,
 }
@@ -135,8 +150,53 @@ impl Unit {
             status: UnitStatus::Stopped,
             handle: None,
             restarts: VecDeque::new(),
+            backoff_generation: 0,
             _lock: lock,
         }
+    }
+}
+
+/// Identity of a file on disk, compared to tell whether it was replaced or modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// The executable the process was started from, used to tell a self-update (the
+/// binary was replaced on disk) from a plain restart request.
+struct RunningBinary {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+impl RunningBinary {
+    fn current() -> Option<Self> {
+        Self::at(std::env::current_exe().ok()?)
+    }
+
+    fn at(path: PathBuf) -> Option<Self> {
+        let identity = FileIdentity::of(&path)?;
+        Some(Self { path, identity })
+    }
+
+    /// Whether the file the process was started from was replaced, modified or removed.
+    fn was_updated(&self) -> bool {
+        FileIdentity::of(&self.path).as_ref() != Some(&self.identity)
     }
 }
 
@@ -152,7 +212,8 @@ enum Command {
     /// Graceful shutdown of all units (SIGINT/SIGTERM/SIGQUIT). A second one while
     /// already draining forces an immediate exit.
     ShutdownAll,
-    /// Restart all mapper units, leaving the agent running (SIGUSR1).
+    /// Restart all mapper units, leaving the agent running, and retry at once
+    /// every unit, of any kind, that exceeded its restart cap (SIGUSR1).
     RestartMappers,
     /// Re-read `system.toml` and apply the log levels live, without restarting
     /// any component (SIGHUP).
@@ -165,8 +226,9 @@ pub struct Supervisor {
     events_rx: mpsc::Receiver<UnitFinished>,
     commands_tx: mpsc::Sender<Command>,
     commands_rx: mpsc::Receiver<Command>,
-    /// Pending backoff timers; each yields the id of the unit to rebuild.
-    backoffs: FuturesUnordered<BoxFuture<'static, usize>>,
+    /// Pending backoff timers; each yields the id of the unit to rebuild and the
+    /// generation of the timer.
+    backoffs: FuturesUnordered<BoxFuture<'static, (usize, u64)>>,
     /// Number of units with a live runtime completion task.
     running: usize,
     shutting_down: bool,
@@ -179,6 +241,9 @@ pub struct Supervisor {
     mode: SupervisorMode,
     /// The failure the run loop exits with once every unit has drained.
     failure: Option<anyhow::Error>,
+    /// The executable the process runs; `None` if it cannot be identified, in which
+    /// case a restart request is always treated as a self-update.
+    binary: Option<RunningBinary>,
 }
 
 impl Supervisor {
@@ -201,6 +266,7 @@ impl Supervisor {
             log_reload: None,
             mode: SupervisorMode::MultiUnit,
             failure: None,
+            binary: RunningBinary::current(),
         }
     }
 
@@ -313,34 +379,56 @@ impl Supervisor {
             }
         }
 
-        if self.units[id].restarts.len() >= policy.max_restarts {
+        let attempt = self.units[id].restarts.len() as u32;
+        let backoff = if self.units[id].restarts.len() >= policy.max_restarts {
+            // Keep retrying, but only at the slowest pace, so a component hit by a
+            // longer transient fault comes back once the fault is gone.
             self.units[id].status = UnitStatus::GaveUp;
             error!(
                 component = %self.units[id].name,
-                "crashed {} times within {:?}; giving up (process stays up, other components keep running)",
-                policy.max_restarts, policy.window
+                "crashed more than {} times within {:?}; retrying every {:?} (send SIGUSR1 to retry now; other components keep running)",
+                policy.max_restarts, policy.window, policy.max_backoff
             );
-            return;
-        }
-
-        let attempt = self.units[id].restarts.len() as u32;
-        let backoff = policy
-            .initial_backoff
-            .saturating_mul(2u32.saturating_pow(attempt))
-            .min(policy.max_backoff);
+            policy.max_backoff
+        } else {
+            self.units[id].status = UnitStatus::BackingOff;
+            let backoff = policy
+                .initial_backoff
+                .saturating_mul(2u32.saturating_pow(attempt))
+                .min(policy.max_backoff);
+            info!(
+                component = %self.units[id].name,
+                "restarting in {:?} (attempt {})", backoff, attempt + 1
+            );
+            backoff
+        };
         self.units[id].restarts.push_back(now);
-        self.units[id].status = UnitStatus::BackingOff;
-        info!(
-            component = %self.units[id].name,
-            "restarting in {:?} (attempt {})", backoff, attempt + 1
-        );
+        self.units[id].backoff_generation += 1;
+        let generation = self.units[id].backoff_generation;
         self.backoffs.push(
             async move {
                 tokio::time::sleep(backoff).await;
-                id
+                (id, generation)
             }
             .boxed(),
         );
+    }
+
+    /// Rebuilds a unit once its backoff elapsed, unless the timer is stale: the unit
+    /// was rebuilt meanwhile (SIGUSR1) and possibly scheduled a newer timer.
+    async fn on_backoff_elapsed(&mut self, id: usize, generation: u64) {
+        let unit = &self.units[id];
+        if unit.backoff_generation == generation
+            && matches!(unit.status, UnitStatus::BackingOff | UnitStatus::GaveUp)
+        {
+            self.spawn_unit(id).await;
+        }
+    }
+
+    /// Whether the binary the process runs was replaced on disk since it started,
+    /// i.e. a restart request comes from a self-update and needs a new process.
+    fn binary_was_updated(&self) -> bool {
+        self.binary.as_ref().is_none_or(RunningBinary::was_updated)
     }
 
     async fn on_unit_finished(&mut self, finished: UnitFinished) {
@@ -363,12 +451,29 @@ impl Supervisor {
                     info!(component = %name, "exited cleanly; not restarting");
                     self.units[id].status = UnitStatus::Stopped;
                 }
-                // A self-update (or an update of the component's own configuration)
-                // only takes effect by re-executing the binary: rebuilding the unit
-                // in-process would keep running the old code, so exit and let the
-                // init system restart the process.
+                // A restart request with the binary unchanged (e.g. a service control
+                // restart of the agent, or an update of its own configuration) only
+                // needs a fresh unit: it resumes from its persisted state, so rebuild
+                // it in-process and leave its co-hosted peers running.
+                Err(RuntimeError::RestartRequired)
+                    if self.mode == SupervisorMode::MultiUnit && !self.binary_was_updated() =>
+                {
+                    info!(component = %name, "requested a restart; rebuilding it in-process");
+                    self.spawn_unit(id).await;
+                }
+                // A self-update only takes effect by re-executing the binary:
+                // rebuilding the unit in-process would keep running the old code, so
+                // exit and let the init system restart the process.
                 Err(err @ RuntimeError::RestartRequired) => {
-                    info!(component = %name, "requested a process restart; draining and exiting");
+                    if self.mode == SupervisorMode::MultiUnit {
+                        warn!(
+                            component = %name,
+                            "requested a restart after the tedge binary was updated; draining all components and exiting. \
+                             An init system must restart the process to run the new binary"
+                        );
+                    } else {
+                        info!(component = %name, "requested a process restart; draining and exiting");
+                    }
                     self.units[id].status = UnitStatus::Stopped;
                     self.exit_with(
                         anyhow::Error::from(err)
@@ -406,7 +511,9 @@ impl Supervisor {
                     }
                 }
                 UnitStatus::GaveUp => {
+                    info!(component = %self.units[id].name, "retrying now");
                     self.units[id].restarts.clear();
+                    self.units[id].backoff_generation += 1;
                     self.spawn_unit(id).await;
                 }
                 _ => {
@@ -436,9 +543,11 @@ impl Supervisor {
             info!("SIGUSR1: ignored (standalone process; restart via the service manager instead)");
             return;
         }
-        info!("SIGUSR1: restarting all mapper components");
-        self.restart_units(|unit| unit.kind == UnitKind::Mapper)
-            .await;
+        info!("SIGUSR1: restarting all mapper components and retrying any component that gave up");
+        self.restart_units(|unit| {
+            unit.kind == UnitKind::Mapper || unit.status == UnitStatus::GaveUp
+        })
+        .await;
     }
 
     async fn begin_shutdown(&mut self) {
@@ -466,10 +575,11 @@ impl Supervisor {
     ///
     /// Ends once every unit has stopped: after a drain (termination signal, restart
     /// request, or a failure with in-process crash recovery disabled), or when every
-    /// unit has exited cleanly of its own accord — a unit that gave up restarting
-    /// keeps the process (and its co-hosted peers) up instead.
+    /// unit has exited cleanly of its own accord — a unit over its restart cap keeps
+    /// being retried, and keeps the process (and its co-hosted peers) up.
     ///
-    /// Returns an error when a unit requested a process restart, or when a unit
+    /// Returns an error when a unit requested a restart after a self-update (or in
+    /// standalone mode), or when a unit
     /// failed while in-process crash recovery is disabled — the non-zero process
     /// exit is what hands recovery over to the init system.
     async fn run_loop(mut self) -> anyhow::Result<()> {
@@ -494,8 +604,8 @@ impl Supervisor {
                 Some(finished) = self.events_rx.recv() => {
                     self.on_unit_finished(finished).await;
                 }
-                Some(id) = self.backoffs.next() => {
-                    self.spawn_unit(id).await;
+                Some((id, generation)) = self.backoffs.next() => {
+                    self.on_backoff_elapsed(id, generation).await;
                 }
                 Some(command) = self.commands_rx.recv() => {
                     match command {
@@ -584,6 +694,35 @@ mod tests {
         }
         sup.schedule_restart_or_give_up(0);
         assert_eq!(sup.units[0].status, UnitStatus::GaveUp);
+        assert_eq!(
+            sup.backoffs.len(),
+            4,
+            "a unit over its restart cap must still be retried"
+        );
+    }
+
+    #[test]
+    fn a_replaced_or_modified_binary_is_detected_as_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tedge");
+        std::fs::write(&path, b"v1").unwrap();
+
+        let binary = RunningBinary::at(path.clone()).unwrap();
+        assert!(!binary.was_updated(), "an untouched binary is not updated");
+
+        // Replaced by a package manager: a new file renamed over the old one
+        let new = dir.path().join("tedge.new");
+        std::fs::write(&new, b"v1").unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(binary.was_updated(), "a replaced binary is updated");
+
+        let binary = RunningBinary::at(path.clone()).unwrap();
+        std::fs::write(&path, b"v2 longer").unwrap();
+        assert!(binary.was_updated(), "a rewritten binary is updated");
+
+        let binary = RunningBinary::at(path.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(binary.was_updated(), "a removed binary is updated");
     }
 
     #[test]
@@ -651,9 +790,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn repeated_crashes_back_off_and_eventually_give_up_without_exiting() {
+    async fn repeated_crashes_back_off_then_keep_retrying_at_max_backoff_without_exiting() {
         let builds = Arc::new(AtomicUsize::new(0));
-        let policy = test_policy(3);
+        let policy = give_up_policy(3, Duration::from_millis(300));
 
         let units = vec![make_unit(
             "mapper",
@@ -675,11 +814,75 @@ mod tests {
         assert_eq!(
             builds.load(Ordering::SeqCst),
             4,
-            "the unit must not be restarted after giving up"
+            "the unit must wait max_backoff before being retried after exceeding its cap"
         );
         assert!(
             !handle.is_finished(),
-            "the process must stay up after a unit gives up"
+            "the process must stay up after a unit exceeds its restart cap"
+        );
+        wait_until(
+            || builds.load(Ordering::SeqCst) >= 5,
+            "the unit to be retried at max_backoff",
+        )
+        .await;
+
+        commands.send(Command::ShutdownAll).await.unwrap();
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor should exit after shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sigusr1_retries_a_gave_up_agent_at_once_and_ignores_its_stale_timer() {
+        let agent_builds = Arc::new(AtomicUsize::new(0));
+        let mapper_builds = Arc::new(AtomicUsize::new(0));
+
+        let units = vec![
+            make_unit(
+                "agent",
+                UnitKind::Agent,
+                crash_first_builds_factory(agent_builds.clone(), 3),
+                give_up_policy(2, Duration::from_secs(2)),
+            ),
+            make_unit(
+                "mapper",
+                UnitKind::Mapper,
+                healthy_factory(mapper_builds.clone()),
+                test_policy(1000),
+            ),
+        ];
+        let supervisor = Supervisor::new(units);
+        let commands = supervisor.commands();
+        let handle = tokio::spawn(supervisor.run_loop());
+
+        wait_until(
+            || agent_builds.load(Ordering::SeqCst) >= 3,
+            "the agent to exceed its restart cap",
+        )
+        .await;
+        // Let the supervisor process the last crash
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(agent_builds.load(Ordering::SeqCst), 3);
+
+        commands.send(Command::RestartMappers).await.unwrap();
+        timeout(
+            Duration::from_secs(1),
+            wait_until(
+                || agent_builds.load(Ordering::SeqCst) >= 4,
+                "SIGUSR1 to retry the agent",
+            ),
+        )
+        .await
+        .expect("SIGUSR1 must retry a gave-up agent without waiting for max_backoff");
+
+        // The backoff timer scheduled before SIGUSR1 must not start a second agent
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            agent_builds.load(Ordering::SeqCst),
+            4,
+            "a stale backoff timer must not rebuild a unit that is running"
         );
 
         commands.send(Command::ShutdownAll).await.unwrap();
@@ -843,9 +1046,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_unit_that_fails_to_build_backs_off_and_eventually_gives_up() {
+    async fn a_unit_that_fails_to_build_backs_off_then_keeps_retrying_at_max_backoff() {
         let builds = Arc::new(AtomicUsize::new(0));
-        let policy = test_policy(3);
+        let policy = give_up_policy(3, Duration::from_millis(300));
 
         let units = vec![make_unit(
             "mapper",
@@ -867,12 +1070,17 @@ mod tests {
         assert_eq!(
             builds.load(Ordering::SeqCst),
             4,
-            "a unit that gave up must not be rebuilt"
+            "a unit over its restart cap must wait max_backoff before being rebuilt"
         );
         assert!(
             !handle.is_finished(),
             "a failed build must not take the process down"
         );
+        wait_until(
+            || builds.load(Ordering::SeqCst) >= 5,
+            "the unit to be rebuilt at max_backoff",
+        )
+        .await;
 
         commands.send(Command::ShutdownAll).await.unwrap();
         timeout(Duration::from_secs(5), handle)
@@ -1170,7 +1378,69 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_restart_request_drains_co_hosted_units_and_exits_the_process() {
+    async fn a_restart_request_rebuilds_only_that_unit_when_the_binary_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("tedge");
+        std::fs::write(&binary, b"v1").unwrap();
+
+        let agent_builds = Arc::new(AtomicUsize::new(0));
+        let mapper_builds = Arc::new(AtomicUsize::new(0));
+        let policy = test_policy(1000);
+
+        let units = vec![
+            make_unit(
+                "agent",
+                UnitKind::Agent,
+                restart_required_once_factory(agent_builds.clone()),
+                policy,
+            ),
+            make_unit(
+                "mapper",
+                UnitKind::Mapper,
+                healthy_factory(mapper_builds.clone()),
+                policy,
+            ),
+        ];
+        let mut supervisor = Supervisor::new(units);
+        supervisor.binary = RunningBinary::at(binary);
+        let commands = supervisor.commands();
+        let handle = tokio::spawn(supervisor.run_loop());
+
+        wait_until(
+            || agent_builds.load(Ordering::SeqCst) >= 2,
+            "the agent to be rebuilt in-process",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            agent_builds.load(Ordering::SeqCst),
+            2,
+            "the agent must be rebuilt once"
+        );
+        assert_eq!(
+            mapper_builds.load(Ordering::SeqCst),
+            1,
+            "the co-hosted unit must keep running"
+        );
+        assert!(
+            !handle.is_finished(),
+            "a restart request with an unchanged binary must not exit the process"
+        );
+
+        commands.send(Command::ShutdownAll).await.unwrap();
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor should exit after shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_request_after_a_self_update_drains_co_hosted_units_and_exits_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("tedge");
+        std::fs::write(&binary, b"v1").unwrap();
+
         let agent_builds = Arc::new(AtomicUsize::new(0));
         let mapper_builds = Arc::new(AtomicUsize::new(0));
         let policy = test_policy(1000);
@@ -1189,7 +1459,10 @@ mod tests {
                 policy,
             ),
         ];
-        let supervisor = Supervisor::new(units);
+        let mut supervisor = Supervisor::new(units);
+        supervisor.binary = RunningBinary::at(binary.clone());
+        // The self-update installs a new binary before the agent asks for a restart
+        std::fs::write(&binary, b"v2 longer").unwrap();
         let handle = tokio::spawn(supervisor.run_loop());
 
         let result = timeout(Duration::from_secs(5), handle)
@@ -1344,6 +1617,15 @@ mod tests {
         }
     }
 
+    fn give_up_policy(max_restarts: usize, max_backoff: Duration) -> RestartPolicy {
+        RestartPolicy {
+            initial_backoff: Duration::from_millis(2),
+            max_backoff,
+            max_restarts,
+            window: Duration::from_secs(60),
+        }
+    }
+
     fn make_unit(
         name: &str,
         kind: UnitKind,
@@ -1380,6 +1662,34 @@ mod tests {
             async {
                 let mut runtime = Runtime::new();
                 runtime.spawn(RestartRequiredActorBuilder).await?;
+                Ok(runtime)
+            }
+            .boxed()
+        })
+    }
+
+    fn restart_required_once_factory(builds: Arc<AtomicUsize>) -> RuntimeFactory {
+        Box::new(move || {
+            let first = builds.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                let mut runtime = Runtime::new();
+                if first {
+                    runtime.spawn(RestartRequiredActorBuilder).await?;
+                }
+                Ok(runtime)
+            }
+            .boxed()
+        })
+    }
+
+    fn crash_first_builds_factory(builds: Arc<AtomicUsize>, crashes: usize) -> RuntimeFactory {
+        Box::new(move || {
+            let crash = builds.fetch_add(1, Ordering::SeqCst) < crashes;
+            async move {
+                let mut runtime = Runtime::new();
+                if crash {
+                    runtime.spawn(CrashActorBuilder).await?;
+                }
                 Ok(runtime)
             }
             .boxed()

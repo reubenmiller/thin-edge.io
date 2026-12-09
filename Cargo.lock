@@ -6257,6 +6257,7 @@ dependencies = [
  "futures",
  "tedge_actors",
  "tedge_config",
+ "tempfile",
  "tokio",
  "tracing",
 ]
