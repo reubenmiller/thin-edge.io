@@ -2,10 +2,12 @@
 //!
 //! This is a feasibility spike: core NATS (publish/subscribe, wildcards,
 //! queue groups, request/reply, headers, no-responders) and JetStream
-//! (streams, consumers, key/value). No authentication, TLS or MQTT yet.
+//! (streams, consumers, key/value), and MQTT 3.1.1 on the same subjects.
+//! No authentication or TLS yet.
 
 mod config;
 mod jetstream;
+mod mqtt;
 mod protocol;
 mod server;
 pub mod store;
@@ -26,11 +28,11 @@ use tracing::warn;
 #[clap(
     name = "tedge-broker",
     version = clap::crate_version!(),
-    about = "Experimental message broker speaking the NATS client protocol"
+    about = "Experimental message broker speaking the NATS client protocol and MQTT 3.1.1"
 )]
 pub struct BrokerOpt {
-    /// nats-server style configuration file (only `listen`, `host`, `port`,
-    /// `server_name` and `max_payload` are read)
+    /// nats-server style configuration file (`listen`, `host`, `port`,
+    /// `server_name`, `max_payload`, and `jetstream` and `mqtt` blocks)
     #[clap(short = 'c', long = "config")]
     pub config: Option<Utf8PathBuf>,
 
@@ -63,6 +65,14 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("Failed to listen on {}", config.listen))?;
+    let mqtt_listener = match config.mqtt {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("Failed to listen for MQTT on {addr}"))?,
+        ),
+        None => None,
+    };
     let shutdown = CancellationToken::new();
     let js_config = config.jetstream.clone();
     let broker = server::Broker::new(config);
@@ -77,10 +87,27 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         None => None,
     };
     let serve = tokio::spawn(broker.clone().serve(listener, shutdown.clone()));
+    // With JetStream, MQTT state is saved next to the streams.
+    let mqtt_state = js_store_dir(&broker).map(|dir| dir.join("mqtt.dat"));
+    let mqtt_autosave = broker
+        .config
+        .jetstream
+        .as_ref()
+        .and_then(|js| js.sync_interval)
+        .unwrap_or(std::time::Duration::from_secs(1));
+    let mqtt = mqtt_listener.map(|listener| {
+        let mqtt = mqtt::Mqtt::new(broker.clone(), mqtt_state, mqtt_autosave);
+        let task = tokio::spawn(mqtt.clone().serve(listener, shutdown.clone()));
+        (mqtt, task)
+    });
 
     wait_for_termination().await?;
     shutdown.cancel();
     serve.await.context("Broker task failed")?;
+    if let Some((mqtt, task)) = mqtt {
+        task.await.context("MQTT task failed")?;
+        mqtt.shutdown().await;
+    }
     if let (Some(js), Some(thread)) = (broker.jetstream(), engine) {
         js.shutdown();
         tokio::task::spawn_blocking(move || thread.join())
@@ -89,6 +116,18 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("JetStream engine panicked"))?;
     }
     Ok(())
+}
+
+/// The JetStream store directory, created if needed
+fn js_store_dir(broker: &server::Broker) -> Option<Utf8PathBuf> {
+    let dir = broker.config.jetstream.as_ref()?.store_dir.clone();
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            warn!("Cannot create {dir}; MQTT state will not be saved: {e}");
+            None
+        }
+    }
 }
 
 async fn wait_for_termination() -> anyhow::Result<()> {

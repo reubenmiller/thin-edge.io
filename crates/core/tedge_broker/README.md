@@ -4,7 +4,7 @@ A message broker that speaks the [NATS client protocol](https://docs.nats.io/ref
 built into the `tedge` multi-call binary as `tedge-broker`.
 
 This is a feasibility spike for replacing mosquitto with a NATS-compatible broker
-that has JetStream persistence and replay, and later an MQTT bridge. It supports:
+that has JetStream persistence and replay, and MQTT for existing clients. It supports:
 
 - core NATS: `PUB`, `HPUB`, `SUB`, `UNSUB` (including auto-unsubscribe), `PING`/`PONG`,
   `*` and `>` wildcards, queue groups, request/reply, headers, no-responders
@@ -14,9 +14,36 @@ that has JetStream persistence and replay, and later an MQTT bridge. It supports
 - consumers: durable and ephemeral, pull and push, every deliver policy,
   `explicit`/`all`/`none` acks, redelivery after `ack_wait`, idle heartbeats
 - key/value buckets through the standard client libraries (they are built on the above)
+- MQTT 3.1.1 (and 3.1) on the same subjects: QoS 0, 1 and 2, retained messages,
+  wills, persistent sessions, keep alive, and session takeover by client id
 
-Not implemented: MQTT, authentication, TLS, monitoring, mirrors and sources,
+Not implemented: MQTT 5, authentication, TLS, websockets, monitoring, mirrors and sources,
 rollup headers, interest retention, flow control, object store, clustering.
+
+## MQTT
+
+MQTT clients and NATS clients see the same messages. The topic `te/device/main/m/env`
+is the subject `te.device.main.m.env`, mapped as nats-server does:
+
+| MQTT | NATS |
+|---|---|
+| level separator `/` | token separator `.` |
+| `.` inside a level | `//` |
+| empty level (`a//b`) | token `/` (`a./.b`) |
+| `+` and `#` | `*` and `>`; `a/#` subscribes to `a` and `a.>` |
+
+So a JetStream stream on `te.>` stores what MQTT clients publish on `te/#`.
+Messages from NATS clients reach MQTT subscribers at QoS 0.
+MQTT subscribers only see subjects that start with `$` (such as `$JS.API...`)
+if one of their filters starts with `$`.
+
+With JetStream configured, retained messages and persistent sessions
+(subscriptions and queued messages) are saved to `<store_dir>/mqtt.dat`, like
+mosquitto's `persistence`: rewritten when changed, at most once per
+`sync_interval`, and on shutdown. A crash loses at most that interval of
+changes. Each session queues up to 10,000 messages and keeps up to 20 QoS 1/2
+messages in flight; when the queue is full, new messages are dropped instead
+of disconnecting the client.
 
 Streams are stored under `store_dir` in `src/store/`'s format: append-only
 segment files with a CRC per record, and recovery that truncates a write cut
@@ -35,17 +62,24 @@ tedge run tedge-broker --listen 127.0.0.1:4222
 tedge run tedge-broker -c broker.conf
 ```
 
+The binary can also run as `tedge-broker` through a symlink to `tedge`.
+
 Any NATS client works against it, for example `nats sub '>'` and `nats pub te.demo hello` with the `nats` CLI.
 
 Configuration file keys that are read: `listen`, `host`, `port`, `server_name`,
-`max_payload`, and in a `jetstream { }` block `store_dir` and `sync_interval`
-(`always`, or a duration such as `1s`; default `1s`). Other keys are logged and ignored.
+`max_payload`, in a `jetstream { }` block `store_dir` and `sync_interval`
+(`always`, or a duration such as `1s`; default `1s`), and in an `mqtt { }` block
+`listen`, `host` and `port` (default port 1883). MQTT is off without an `mqtt` block.
+Other keys are logged and ignored.
 
 ```
 listen: 127.0.0.1:4222
 jetstream {
   store_dir: "/var/lib/tedge-broker"
   sync_interval: always
+}
+mqtt {
+  listen: 127.0.0.1:1883
 }
 ```
 
@@ -61,5 +95,9 @@ jetstream {
   to stream subjects. It handles everything queued, syncs once if
   `sync_interval: always`, and then sends all the publish acks: one fsync
   covers many publishes.
+- MQTT connections (`src/mqtt/`) use the same subscription index and
+  per-connection channels as NATS connections. A persistent session keeps its
+  subscriptions and its channel while the client is offline, so messages for
+  it queue up without any extra routing.
 - The broker reports nats-server version 2.11.0 in `INFO` because client
   libraries choose API variants by server version.

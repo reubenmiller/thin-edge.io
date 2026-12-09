@@ -1,7 +1,8 @@
 //! The subset of the nats-server configuration file format that the broker understands
 //!
 //! Top-level `key: value` (or `key = value`) entries are read, plus
-//! `store_dir` and `sync_interval` inside a `jetstream { ... }` block.
+//! `store_dir` and `sync_interval` inside a `jetstream { ... }` block and
+//! `listen`, `host` and `port` inside an `mqtt { ... }` block.
 //! Other blocks and unknown keys are reported back so the caller can warn
 //! that they are ignored.
 
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BrokerConfig {
@@ -18,6 +20,8 @@ pub(crate) struct BrokerConfig {
     pub server_name: String,
     pub max_payload: usize,
     pub jetstream: Option<JetStreamConfig>,
+    /// Address for MQTT clients; MQTT is off without an `mqtt` block
+    pub mqtt: Option<SocketAddr>,
     /// Keys and blocks in the file that are not supported
     pub ignored: Vec<String>,
 }
@@ -29,6 +33,7 @@ impl Default for BrokerConfig {
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
             jetstream: None,
+            mqtt: None,
             ignored: Vec::new(),
         }
     }
@@ -74,7 +79,9 @@ impl std::str::FromStr for BrokerConfig {
         let mut host: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut depth = 0usize;
-        let mut in_jetstream = false;
+        let mut block: Option<String> = None;
+        let mut mqtt_host: Option<String> = None;
+        let mut mqtt_port: Option<u16> = None;
 
         for (index, raw) in text.lines().enumerate() {
             let line_no = index + 1;
@@ -83,21 +90,34 @@ impl std::str::FromStr for BrokerConfig {
                 continue;
             }
             if depth > 0 {
-                if in_jetstream && depth == 1 && !line.starts_with('}') {
-                    config.read_jetstream_entries(line, line_no)?;
+                if depth == 1 && !line.starts_with('}') {
+                    if let Some(name) = &block {
+                        config.read_block_entries(
+                            name,
+                            line,
+                            line_no,
+                            &mut mqtt_host,
+                            &mut mqtt_port,
+                        )?;
+                    }
                 }
                 depth += line.matches('{').count();
                 depth = depth
                     .checked_sub(line.matches('}').count())
                     .ok_or(ConfigError::UnbalancedBraces)?;
-                in_jetstream &= depth > 0;
+                if depth == 0 {
+                    block = None;
+                }
                 continue;
             }
             let (key, value) = split_key_value(line);
             if value.starts_with('{') {
-                if key == "jetstream" {
-                    in_jetstream = true;
-                    config.jetstream.get_or_insert_with(Default::default);
+                if key == "jetstream" || key == "mqtt" {
+                    if key == "jetstream" {
+                        config.jetstream.get_or_insert_with(Default::default);
+                    } else {
+                        mqtt_port.get_or_insert(DEFAULT_MQTT_PORT);
+                    }
                     // Entries on the same line: `jetstream { store_dir: "/x" }`
                     let inline = value
                         .strip_prefix('{')
@@ -105,14 +125,23 @@ impl std::str::FromStr for BrokerConfig {
                         .split('}')
                         .next()
                         .unwrap_or_default();
-                    config.read_jetstream_entries(inline, line_no)?;
+                    config.read_block_entries(
+                        key,
+                        inline,
+                        line_no,
+                        &mut mqtt_host,
+                        &mut mqtt_port,
+                    )?;
+                    block = Some(key.to_string());
                 } else {
                     config.ignored.push(key.to_string());
                 }
                 depth = (line.matches('{').count())
                     .checked_sub(line.matches('}').count())
                     .ok_or(ConfigError::UnbalancedBraces)?;
-                in_jetstream &= depth > 0;
+                if depth == 0 {
+                    block = None;
+                }
                 continue;
             }
             let value = value.trim_matches(|c| c == '"' || c == '\'');
@@ -147,19 +176,70 @@ impl std::str::FromStr for BrokerConfig {
 
         let host = host.unwrap_or_else(|| config.listen.ip().to_string());
         let port = port.unwrap_or(config.listen.port());
-        config.listen =
-            format!("{host}:{port}")
-                .parse()
-                .map_err(|_| ConfigError::InvalidValue {
-                    key: "listen".to_string(),
-                    line: 0,
-                    value: format!("{host}:{port}"),
-                })?;
+        config.listen = socket_addr("listen", &host, port)?;
+        if let Some(mqtt_port) = mqtt_port {
+            let mqtt_host = mqtt_host.unwrap_or_else(|| host.clone());
+            config.mqtt = Some(socket_addr("mqtt.listen", &mqtt_host, mqtt_port)?);
+        }
         Ok(config)
     }
 }
 
+fn socket_addr(key: &str, host: &str, port: u16) -> Result<SocketAddr, ConfigError> {
+    format!("{host}:{port}")
+        .parse()
+        .map_err(|_| ConfigError::InvalidValue {
+            key: key.to_string(),
+            line: 0,
+            value: format!("{host}:{port}"),
+        })
+}
+
 impl BrokerConfig {
+    fn read_block_entries(
+        &mut self,
+        block: &str,
+        text: &str,
+        line_no: usize,
+        mqtt_host: &mut Option<String>,
+        mqtt_port: &mut Option<u16>,
+    ) -> Result<(), ConfigError> {
+        match block {
+            "jetstream" => self.read_jetstream_entries(text, line_no),
+            _ => self.read_mqtt_entries(text, line_no, mqtt_host, mqtt_port),
+        }
+    }
+
+    /// Reads `listen`, `host` and `port` of an `mqtt` block
+    fn read_mqtt_entries(
+        &mut self,
+        text: &str,
+        line_no: usize,
+        host: &mut Option<String>,
+        port: &mut Option<u16>,
+    ) -> Result<(), ConfigError> {
+        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (key, value) = split_key_value(entry);
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            let invalid = || ConfigError::InvalidValue {
+                key: format!("mqtt.{key}"),
+                line: line_no,
+                value: value.to_string(),
+            };
+            match key {
+                "listen" => {
+                    let (h, p) = value.rsplit_once(':').ok_or_else(invalid)?;
+                    *host = Some(h.to_string());
+                    *port = Some(p.parse().map_err(|_| invalid())?);
+                }
+                "host" => *host = Some(value.to_string()),
+                "port" => *port = Some(value.parse().map_err(|_| invalid())?),
+                _ => self.ignored.push(format!("mqtt.{key}")),
+            }
+        }
+        Ok(())
+    }
+
     /// Reads `key: value` entries of a `jetstream` block, separated by commas
     fn read_jetstream_entries(&mut self, text: &str, line_no: usize) -> Result<(), ConfigError> {
         for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -236,7 +316,8 @@ mod tests {
               sync_interval: always
               max_file_store: 1G
             }
-            mqtt { listen: 127.0.0.1:1883 }
+            mqtt { listen: 127.0.0.1:11883, ack_wait: 30s }
+            leafnodes { port: 7422 }
             max_payload = 65536
         "#;
         let config: BrokerConfig = text.parse().unwrap();
@@ -250,7 +331,11 @@ mod tests {
                 sync_interval: None,
             })
         );
-        assert_eq!(config.ignored, vec!["jetstream.max_file_store", "mqtt"]);
+        assert_eq!(config.mqtt, Some("127.0.0.1:11883".parse().unwrap()));
+        assert_eq!(
+            config.ignored,
+            vec!["jetstream.max_file_store", "mqtt.ack_wait", "leafnodes"]
+        );
     }
 
     #[test]
@@ -290,6 +375,16 @@ mod tests {
             Some(Some(Duration::from_secs(120)))
         );
         assert_eq!(parse_sync_interval("soon"), None);
+    }
+
+    #[test]
+    fn mqtt_uses_the_default_port_and_the_nats_host() {
+        let config: BrokerConfig = "listen: 0.0.0.0:4222\nmqtt {\n}".parse().unwrap();
+        assert_eq!(config.mqtt, Some("0.0.0.0:1883".parse().unwrap()));
+        let config: BrokerConfig = "mqtt { port: 1884 }".parse().unwrap();
+        assert_eq!(config.mqtt, Some("127.0.0.1:1884".parse().unwrap()));
+        let config: BrokerConfig = "port: 4222".parse().unwrap();
+        assert_eq!(config.mqtt, None);
     }
 
     #[test]

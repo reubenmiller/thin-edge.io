@@ -15,7 +15,7 @@
 //! Not supported: mirrors, sources, rollups, interest retention, flow control,
 //! object store, clustering.
 
-mod api;
+pub(crate) mod api;
 mod consumer;
 mod stream;
 

@@ -61,7 +61,7 @@ const COMPATIBLE_NATS_VERSION: &str = "2.11.0";
 const SERVER_CLIENT_ID: u64 = 0;
 
 pub(crate) struct Broker {
-    config: BrokerConfig,
+    pub(crate) config: BrokerConfig,
     server_id: String,
     subs: RwLock<Sublist<Subscription>>,
     next_client_id: AtomicU64,
@@ -70,24 +70,59 @@ pub(crate) struct Broker {
 
 pub(crate) struct Subscription {
     client: Arc<ClientHandle>,
-    subject: Bytes,
+    pub(crate) subject: Bytes,
     queue: Option<Bytes>,
     sid: Bytes,
+    /// Highest MQTT QoS the subscriber asked for; NATS subscriptions use 0
+    qos: u8,
     delivered: AtomicU64,
     /// Auto-unsubscribe after this many messages; 0 means no limit
     max: AtomicU64,
 }
 
+impl Subscription {
+    /// A plain subscription without queue group or auto-unsubscribe limit
+    pub(crate) fn new(client: Arc<ClientHandle>, subject: Bytes, qos: u8) -> Arc<Self> {
+        Arc::new(Subscription {
+            client,
+            subject,
+            queue: None,
+            sid: Bytes::new(),
+            qos,
+            delivered: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+        })
+    }
+}
+
 pub(crate) struct ClientHandle {
-    id: u64,
+    pub(crate) id: u64,
     tx: mpsc::Sender<Outbound>,
     echo: AtomicBool,
     closed: CancellationToken,
+    /// Drop messages for a full queue instead of disconnecting the client:
+    /// what MQTT clients expect, and the only option for offline sessions
+    drop_when_full: bool,
 }
 
-struct Outbound {
-    msg: Arc<Message>,
+impl ClientHandle {
+    pub(crate) fn new(id: u64, tx: mpsc::Sender<Outbound>, drop_when_full: bool) -> Arc<Self> {
+        Arc::new(ClientHandle {
+            id,
+            tx,
+            echo: AtomicBool::new(true),
+            closed: CancellationToken::new(),
+            drop_when_full,
+        })
+    }
+}
+
+pub(crate) struct Outbound {
+    pub(crate) msg: Arc<Message>,
     sid: Bytes,
+    /// QoS to deliver an MQTT message with: the lower of the publisher's and
+    /// the subscriber's
+    pub(crate) qos: u8,
 }
 
 impl Broker {
@@ -109,6 +144,18 @@ impl Broker {
 
     pub fn jetstream(&self) -> Option<&JetStream> {
         self.jetstream.get()
+    }
+
+    pub(crate) fn next_client_id(&self) -> u64 {
+        self.next_client_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_subscription(&self, sub: &Arc<Subscription>) {
+        self.subs.write().unwrap().insert(&sub.subject, sub.clone());
+    }
+
+    pub(crate) fn remove_subscription(&self, sub: &Arc<Subscription>) {
+        self.subs.write().unwrap().remove(&sub.subject, sub);
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
@@ -146,14 +193,9 @@ impl Broker {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_client_id();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
-        let client = Arc::new(ClientHandle {
-            id,
-            tx,
-            echo: AtomicBool::new(true),
-            closed: CancellationToken::new(),
-        });
+        let client = ClientHandle::new(id, tx, false);
         let mut conn = Connection {
             broker: self.clone(),
             client: client.clone(),
@@ -170,7 +212,8 @@ impl Broker {
         conn.remove_all_subscriptions();
     }
 
-    fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool) {
+    /// Routes a message; `qos` is the MQTT QoS it was published with (0 for NATS)
+    pub(crate) fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool, qos: u8) {
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
@@ -182,7 +225,7 @@ impl Broker {
         }
         let subject = msg.subject.clone();
         let reply = msg.reply.clone();
-        let delivered = self.fan_out(&subject, Arc::new(msg), from) + usize::from(claimed);
+        let delivered = self.fan_out(&subject, Arc::new(msg), from, qos) + usize::from(claimed);
 
         if delivered == 0 && from_wants_no_responders {
             if let Some(reply) = reply {
@@ -193,7 +236,7 @@ impl Broker {
 
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
     /// always the message's own subject; returns how many got it
-    fn fan_out(&self, route: &[u8], msg: Arc<Message>, from: u64) -> usize {
+    fn fan_out(&self, route: &[u8], msg: Arc<Message>, from: u64, qos: u8) -> usize {
         let matches = self.subs.read().unwrap().matches(route);
         let mut delivered = 0usize;
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
@@ -204,7 +247,7 @@ impl Broker {
             }
             match &sub.queue {
                 Some(queue) => groups.entry(queue).or_default().push(sub),
-                None => delivered += usize::from(self.deliver(sub, &msg)),
+                None => delivered += usize::from(self.deliver(sub, &msg, qos)),
             }
         }
         for members in groups.values() {
@@ -213,7 +256,7 @@ impl Broker {
             let start = fastrand::usize(..members.len());
             let rotated = members[start..].iter().chain(&members[..start]);
             for sub in rotated {
-                if self.deliver(sub, &msg) {
+                if self.deliver(sub, &msg, qos) {
                     delivered += 1;
                     break;
                 }
@@ -232,12 +275,12 @@ impl Broker {
         });
         let matches = self.subs.read().unwrap().matches(&status.subject);
         for sub in matches.iter().filter(|s| s.client.id == to) {
-            self.deliver(sub, &status);
+            self.deliver(sub, &status, 0);
         }
     }
 
     /// Queues `msg` for one subscription; returns whether it was queued
-    fn deliver(&self, sub: &Arc<Subscription>, msg: &Arc<Message>) -> bool {
+    fn deliver(&self, sub: &Arc<Subscription>, msg: &Arc<Message>, qos: u8) -> bool {
         let max = sub.max.load(Ordering::Relaxed);
         if max > 0 {
             let n = sub.delivered.fetch_add(1, Ordering::Relaxed) + 1;
@@ -251,9 +294,17 @@ impl Broker {
         let out = Outbound {
             msg: msg.clone(),
             sid: sub.sid.clone(),
+            qos: qos.min(sub.qos),
         };
         match sub.client.tx.try_send(out) {
             Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) if sub.client.drop_when_full => {
+                debug!(
+                    "Queue of client {} is full; dropping a message",
+                    sub.client.id
+                );
+                false
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 warn!(
                     "Client {} is a slow consumer ({OUTBOUND_QUEUE} messages pending); disconnecting",
@@ -287,7 +338,7 @@ impl Broker {
 
 impl Router for Broker {
     fn route(&self, to: &[u8], msg: Message) -> usize {
-        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID)
+        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID, 0)
     }
 
     fn has_interest(&self, subject: &[u8]) -> bool {
@@ -424,7 +475,7 @@ impl Connection {
                 ClientOp::Pong => self.pings_out = 0,
                 ClientOp::Pub(msg) => {
                     let no_responders = self.options.no_responders && self.options.headers;
-                    self.broker.publish(msg, self.client.id, no_responders);
+                    self.broker.publish(msg, self.client.id, no_responders, 0);
                 }
                 ClientOp::Sub {
                     subject,
@@ -446,6 +497,7 @@ impl Connection {
             subject: subject.clone(),
             queue,
             sid: sid.clone(),
+            qos: 0,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
@@ -527,7 +579,7 @@ mod tests {
             .insert(&plain.subject.clone(), plain);
 
         for _ in 0..10 {
-            broker.publish(message("jobs.backup"), 99, false);
+            broker.publish(message("jobs.backup"), 99, false, 0);
         }
 
         let to_group: usize = receivers.iter_mut().map(drain).sum();
@@ -633,17 +685,13 @@ mod tests {
         queue: Option<&'static str>,
     ) -> (Arc<Subscription>, mpsc::Receiver<Outbound>) {
         let (tx, rx) = mpsc::channel(16);
-        let client = Arc::new(ClientHandle {
-            id: client_id,
-            tx,
-            echo: AtomicBool::new(true),
-            closed: CancellationToken::new(),
-        });
+        let client = ClientHandle::new(client_id, tx, false);
         let sub = Arc::new(Subscription {
             client,
             subject: Bytes::from_static(subject.as_bytes()),
             queue: queue.map(|q| Bytes::from_static(q.as_bytes())),
             sid: Bytes::from_static(b"1"),
+            qos: 0,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
