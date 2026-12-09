@@ -10,3 +10,21 @@ updates:
   directory: "/"
   schedule:
     interval: daily
+# Client libraries of the broker conformance suite (tests/broker-conformance):
+# a new nats.go or Paho release arrives as a pull request, and the
+# broker-conformance workflow runs it against nats-server, mosquitto and
+# tedge-broker
+- package-ecosystem: gomod
+  directory: "/tests/broker-conformance"
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 5
+  groups:
+    broker-conformance-clients:
+      patterns:
+        - "github.com/nats-io/*"
+        - "github.com/eclipse/paho.mqtt.golang"
+    broker-conformance-indirect:
+      dependency-type: indirect
+      patterns:
+        - "*"
