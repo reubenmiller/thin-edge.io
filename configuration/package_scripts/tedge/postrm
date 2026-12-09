@@ -115,3 +115,5 @@ case "$1" in
         remove_shell_completion_scripts
     ;;
 esac
+
+#LINUXHELPER#

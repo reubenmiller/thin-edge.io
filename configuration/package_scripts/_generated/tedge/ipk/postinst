@@ -87,3 +87,5 @@ if command -V apt >/dev/null 2>&1 && [ -x /etc/tedge/sm-plugins/apt ]; then
         tedge config set software.plugin.default apt ||:
     fi
 fi
+
+

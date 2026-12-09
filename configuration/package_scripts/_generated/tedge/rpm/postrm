@@ -115,3 +115,9 @@ case "$1" in
         remove_shell_completion_scripts
     ;;
 esac
+
+# Automatically added by thin-edge.io
+if [ -d /run/systemd/system ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+# End automatically added section

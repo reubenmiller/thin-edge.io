@@ -87,3 +87,24 @@ if command -V apt >/dev/null 2>&1 && [ -x /etc/tedge/sm-plugins/apt ]; then
         tedge config set software.plugin.default apt ||:
     fi
 fi
+
+# Automatically added by thin-edge.io
+if [ $1 -eq 1 ] && [ -x "/usr/lib/systemd/systemd-update-helper" ]; then
+    # Initial installation
+    /usr/lib/systemd/systemd-update-helper install-system-units tedge.service || :
+fi
+# End automatically added section
+# Automatically added by thin-edge.io
+if [ $1 -eq 1 ] && [ -x "/usr/lib/systemd/systemd-update-helper" ]; then
+    # Initial installation
+    /usr/lib/systemd/systemd-update-helper install-system-units tedge-broker.service || :
+fi
+# End automatically added section
+# Automatically added by thin-edge.io
+if [ $1 -eq 2 ]; then
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		systemctl try-restart tedge-broker.service >/dev/null || true
+	fi
+fi
+# End automatically added section
