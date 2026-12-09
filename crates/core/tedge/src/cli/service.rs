@@ -354,30 +354,78 @@ impl RunAllAction {
 /// Restarts the mappers of the `tedge run all` process with SIGUSR1,
 /// the process being found from the agent lock file it holds
 fn restart_run_all_mappers(config: &TEdgeConfig) -> Result<(), ServiceActionError> {
+    let tedge_exe = std::env::current_exe().map_err(|err| {
+        run_all_not_found(format!(
+            "failed to get the path of the tedge executable: {err}"
+        ))
+    })?;
+    restart_run_all_mappers_with(config, Path::new("/proc"), &tedge_exe)
+}
+
+fn run_all_not_found(reason: String) -> ServiceActionError {
+    ServiceActionError::NotSupported(format!(
+        "Cannot find the {RUN_ALL_SERVICE} run all process to restart its mappers: {reason}. \
+        Restart the {RUN_ALL_SERVICE} service instead"
+    ))
+}
+
+/// Like [restart_run_all_mappers], with the processes described under `proc_dir`
+/// and `tedge_exe` the executable that `tedge run all` is expected to run
+fn restart_run_all_mappers_with(
+    config: &TEdgeConfig,
+    proc_dir: &Path,
+    tedge_exe: &Path,
+) -> Result<(), ServiceActionError> {
     let lock_file = config
         .run
         .path
         .join("lock")
         .join(format!("{}.lock", tedge_agent::AGENT_NAME));
-    let not_found = |reason: String| {
-        ServiceActionError::NotSupported(format!(
-            "Cannot find the {RUN_ALL_SERVICE} run all process to restart its mappers: {reason}. \
-            Restart the {RUN_ALL_SERVICE} service instead"
-        ))
-    };
     let pid = std::fs::read_to_string(&lock_file)
-        .map_err(|err| not_found(format!("failed to read {lock_file}: {err}")))?;
+        .map_err(|err| run_all_not_found(format!("failed to read {lock_file}: {err}")))?;
     let pid: i32 = pid
         .trim()
         .parse()
         .ok()
         .filter(|pid| *pid > 0)
-        .ok_or_else(|| not_found(format!("{lock_file} holds no process id")))?;
+        .ok_or_else(|| run_all_not_found(format!("{lock_file} holds no process id")))?;
+
+    // The lock file is world writable, so any user can write any process id in it:
+    // only signal a process that runs `tedge run all`, as the default action of SIGUSR1 terminates a process
+    check_is_run_all_process(proc_dir, pid, tedge_exe).map_err(|reason| {
+        run_all_not_found(format!(
+            "the process {pid} named in {lock_file} is not tedge run all ({reason})"
+        ))
+    })?;
+
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid),
         nix::sys::signal::Signal::SIGUSR1,
     )
-    .map_err(|err| not_found(format!("failed to signal the process {pid}: {err}")))
+    .map_err(|err| run_all_not_found(format!("failed to signal the process {pid}: {err}")))
+}
+
+/// Checks that the process `pid` runs `tedge_exe` with the `run all` arguments
+fn check_is_run_all_process(proc_dir: &Path, pid: i32, tedge_exe: &Path) -> Result<(), String> {
+    let process_dir = proc_dir.join(pid.to_string());
+
+    let exe = std::fs::read_link(process_dir.join("exe"))
+        .map_err(|err| format!("failed to read its executable: {err}"))?;
+    // The executable of a process is reported as deleted once replaced, e.g. by a package upgrade
+    let exe = exe.to_string_lossy();
+    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
+    if Path::new(exe) != tedge_exe {
+        return Err(format!("it runs {exe}"));
+    }
+
+    let cmdline = std::fs::read(process_dir.join("cmdline"))
+        .map_err(|err| format!("failed to read its command line: {err}"))?;
+    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).skip(1).collect();
+    if !args.windows(2).any(|args| args == [b"run", b"all"]) {
+        return Err("it is not run with 'run all'".to_string());
+    }
+
+    Ok(())
 }
 
 /// The failure of `execute_with_timeout`, which each caller reports with its own `ServiceActionError`
@@ -1113,24 +1161,13 @@ is_active = ["/bin/true", "{}"]
     #[tokio::test]
     async fn restarting_a_mapper_of_an_active_run_all_signals_the_run_all_process() {
         let config_dir = TempTedgeDir::new();
-        let done = init_system_with_active(&config_dir, "tedge");
         // A process standing for `tedge run all`, which the default action of SIGUSR1 terminates
-        let mut run_all = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let run_dir = config_dir.dir("run");
-        run_dir
-            .dir("lock")
-            .file("tedge-agent.lock")
-            .with_raw_content(&run_all.id().to_string());
-        let config = TEdgeConfig::load_toml_str_with_root_dir(
-            config_dir.path(),
-            &format!("run.path = \"{}\"", run_dir.path()),
-        );
+        let mut run_all = sleeping_process();
+        let config = config_with_agent_lock(&config_dir, run_all.id());
+        let tedge_exe = config_dir.file("tedge").path().as_std_path().to_path_buf();
+        let proc_dir = fake_proc_dir(&config_dir, run_all.id(), &tedge_exe, "tedge\0run\0all\0");
 
-        let cmd = command("restart", "tedge-mapper-c8y", "service");
-        let result = cmd.run_init_system_action(&config).await;
+        let result = restart_run_all_mappers_with(&config, proc_dir.as_std_path(), &tedge_exe);
         let status = run_all.wait().unwrap();
 
         result.unwrap();
@@ -1138,8 +1175,96 @@ is_active = ["/bin/true", "{}"]
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(nix::sys::signal::Signal::SIGUSR1 as i32)
         );
+    }
+
+    #[tokio::test]
+    async fn restarting_a_mapper_of_an_active_run_all_signals_no_process_but_run_all() {
+        let config_dir = TempTedgeDir::new();
+        let done = init_system_with_active(&config_dir, "tedge");
+        // The lock file is world writable: any user can write in it the id of a process to be killed
+        let mut other_process = sleeping_process();
+        let config = config_with_agent_lock(&config_dir, other_process.id());
+
+        let cmd = command("restart", "tedge-mapper-c8y", "service");
+        let err = cmd.run_init_system_action(&config).await.unwrap_err();
+        let still_running = other_process.try_wait().unwrap().is_none();
+        other_process.kill().unwrap();
+        other_process.wait().unwrap();
+
+        assert!(still_running);
+        assert_matches!(err, ServiceActionError::NotSupported(_));
+        assert!(
+            err.to_string().contains("Restart the tedge service"),
+            "{err}"
+        );
         assert!(!Utf8PathBuf::from(format!("{done}.restart.tedge")).exists());
         assert!(!Utf8PathBuf::from(format!("{done}.restart.tedge-mapper-c8y")).exists());
+    }
+
+    #[test_case("tedge", "tedge\0run\0all\0", true; "tedge run all")]
+    #[test_case("tedge (deleted)", "tedge\0run\0all\0", true; "upgraded tedge run all")]
+    #[test_case("tedge", "/usr/bin/tedge\0--config-dir\0/etc/tedge\0run\0all\0", true; "with options")]
+    #[test_case("other", "tedge\0run\0all\0", false; "another executable")]
+    #[test_case("tedge", "tedge\0run\0tedge-agent\0", false; "another tedge command")]
+    #[test_case("tedge", "run\0all\0", false; "run all as the program name")]
+    fn only_the_run_all_process_is_signalled(exe: &str, cmdline: &str, expected: bool) {
+        let config_dir = TempTedgeDir::new();
+        let tedge_exe = config_dir.path().join("tedge").into_std_path_buf();
+        let exe = config_dir.path().join(exe).into_std_path_buf();
+        let proc_dir = fake_proc_dir(&config_dir, 42, &exe, cmdline);
+
+        let result = check_is_run_all_process(proc_dir.as_std_path(), 42, &tedge_exe);
+
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_is_not_run_all() {
+        let config_dir = TempTedgeDir::new();
+        let proc_dir = config_dir.dir("proc");
+
+        let result = check_is_run_all_process(
+            proc_dir.path().as_std_path(),
+            42,
+            config_dir.path().join("tedge").as_std_path(),
+        );
+
+        assert!(result.is_err());
+    }
+
+    fn sleeping_process() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    }
+
+    /// A configuration whose agent lock file holds the given process id
+    fn config_with_agent_lock(config_dir: &TempTedgeDir, pid: u32) -> TEdgeConfig {
+        let run_dir = config_dir.dir("run");
+        run_dir
+            .dir("lock")
+            .file("tedge-agent.lock")
+            .with_raw_content(&pid.to_string());
+        TEdgeConfig::load_toml_str_with_root_dir(
+            config_dir.path(),
+            &format!("run.path = \"{}\"", run_dir.path()),
+        )
+    }
+
+    /// A directory describing the process `pid` as /proc does
+    fn fake_proc_dir(
+        config_dir: &TempTedgeDir,
+        pid: u32,
+        exe: &Path,
+        cmdline: &str,
+    ) -> Utf8PathBuf {
+        let proc_dir = config_dir.path().join("proc");
+        let process_dir = proc_dir.join(pid.to_string());
+        std::fs::create_dir_all(&process_dir).unwrap();
+        std::os::unix::fs::symlink(exe, process_dir.join("exe")).unwrap();
+        std::fs::write(process_dir.join("cmdline"), cmdline).unwrap();
+        proc_dir
     }
 
     #[tokio::test]
