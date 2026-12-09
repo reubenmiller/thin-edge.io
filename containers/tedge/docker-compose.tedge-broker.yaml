@@ -38,7 +38,12 @@ x-tedge: &tedge
 services:
   mqtt-broker:
     <<: *tedge
-    command: ["tedge-broker", "-c", "/etc/tedge/tedge-broker.conf"]
+    # Configured by tedge.toml, as tedge run all; the image binds MQTT to 0.0.0.0
+    command: ["tedge-broker"]
+    environment:
+      TEDGE_BROKER_NATS_BIND_ADDRESS: 0.0.0.0
+      TEDGE_BROKER_STATE_PATH: /var/lib/tedge-broker
+      TEDGE_MQTT_BRIDGE_BUILT_IN: "true"
     volumes:
       - broker-data:/var/lib/tedge-broker
     ports: &broker-ports
@@ -65,6 +70,8 @@ services:
       TEDGE_MQTT_BRIDGE_BUILT_IN: "true"
       TEDGE_BROKER_ENABLE: "true"
       TEDGE_BROKER_STATE_PATH: /var/lib/tedge-broker
+      # Reachable through the published port; NATS binds to 127.0.0.1 by default
+      TEDGE_BROKER_NATS_BIND_ADDRESS: 0.0.0.0
       TEDGE_MQTT_CLIENT_HOST: 127.0.0.1
       TEDGE_HTTP_CLIENT_HOST: 127.0.0.1
       TEDGE_C8Y_PROXY_CLIENT_HOST: 127.0.0.1

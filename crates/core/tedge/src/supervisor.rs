@@ -48,13 +48,6 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         &opt.common.config_dir,
     )?;
 
-    // The broker starts first, so the agent and mappers can connect to it.
-    let broker = if tedge_config.broker.enable {
-        Some(start_broker(&tedge_config).await?)
-    } else {
-        None
-    };
-
     let mut units: Vec<Unit> = Vec::new();
 
     // Agent unit — spawned first (best-effort ordering).
@@ -101,6 +94,21 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         units.push(Unit::new(name, UnitKind::Mapper, factory, lock));
     }
 
+    // The broker starts before the units run, so the agent and mappers can connect to it,
+    // but after their locks are taken, so that no error leaves it running without stop().
+    let broker = if tedge_config.broker.enable {
+        match tedge_broker::start_with_tedge_config(&tedge_config, None).await {
+            Ok(broker) => Some(broker),
+            Err(err) => {
+                // Release the locks before exiting
+                drop(units);
+                return Err(tedge_broker::exit_if_port_in_use(err));
+            }
+        }
+    } else {
+        None
+    };
+
     let result = Supervisor::new(units)
         .with_log_reload(log_reload)
         .run()
@@ -110,85 +118,6 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         broker.stop().await.context("stopping tedge-broker")?;
     }
     result
-}
-
-/// Starts tedge-broker as configured by `broker.*` (or `broker.config_file`)
-async fn start_broker(config: &TEdgeConfig) -> anyhow::Result<tedge_broker::RunningBroker> {
-    let nats_address =
-        std::net::SocketAddr::new(config.mqtt.bind.address, config.broker.nats.bind.port.get());
-    let local = config.broker.config_file.or_none().is_none();
-    let broker_config = match config.broker.config_file.or_none() {
-        Some(path) => tedge_broker::Config::from_file(path).await?,
-        None => tedge_broker::Config::local(
-            nats_address,
-            std::net::SocketAddr::new(config.mqtt.bind.address, config.mqtt.bind.port.get()),
-            config.broker.state.path.clone().into(),
-        ),
-    };
-    tracing::info!("Starting tedge-broker");
-    let broker = tedge_broker::start(broker_config).await.map_err(|err| {
-        let in_use = err.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
-        });
-        let err = err.context("starting tedge-broker");
-        if in_use {
-            err.context(format!(
-                "Another broker, such as mosquitto, is using the port. Stop it, or move tedge-broker \
-to free ports with mqtt.bind.port (MQTT, now {}) and broker.nats.bind.port (NATS, now {}), \
-or set broker.enable to false to use the other broker",
-                config.mqtt.bind.port, config.broker.nats.bind.port
-            ))
-        } else {
-            err
-        }
-    })?;
-    // With a configuration file, its owner manages the streams.
-    if local && config.broker.stream.enable {
-        if let Err(err) = ensure_stream(config, nats_address).await {
-            tracing::warn!(
-                "Cannot set up the TEDGE stream; tedge nats replay will not work: {err:#}"
-            );
-        }
-    }
-    Ok(broker)
-}
-
-/// Creates or updates the TEDGE stream, which keeps the messages on the
-/// thin-edge.io topics for `tedge nats replay`
-async fn ensure_stream(config: &TEdgeConfig, address: std::net::SocketAddr) -> anyhow::Result<()> {
-    use tedge_broker::client::Client;
-    use tedge_broker::client::ClientOptions;
-    // The broker may listen on every interface; connect over loopback then.
-    let ip = match address.ip() {
-        std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
-        std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
-        ip => ip,
-    };
-    let mut client = Client::connect(&ClientOptions {
-        url: format!("nats://{}", std::net::SocketAddr::new(ip, address.port())),
-        name: "tedge-run-all".to_string(),
-        ..ClientOptions::default()
-    })
-    .await?;
-    let subject = format!("{}.>", config.mqtt.topic_root);
-    let max_age = config.broker.stream.max_age.duration();
-    let stream = serde_json::json!({
-        "name": "TEDGE",
-        "subjects": [subject],
-        "storage": "file",
-        "discard": "old",
-        "max_age": u64::try_from(max_age.as_nanos()).unwrap_or(u64::MAX),
-        "max_bytes": config.broker.stream.max_bytes,
-    });
-    let created = client.ensure_stream(stream).await?;
-    tracing::info!(
-        "{} the TEDGE stream on {subject} (max age {max_age:?}, max {} bytes)",
-        if created { "Created" } else { "Updated" },
-        config.broker.stream.max_bytes
-    );
-    Ok(())
 }
 
 /// Parses the mapper name args given on the command line, rejecting any mapper that is

@@ -1391,7 +1391,7 @@ define_tedge_config! {
 
     broker: {
         /// Run the experimental tedge-broker inside `tedge run all`, in place of mosquitto.
-        /// It serves MQTT on mqtt.bind.address and mqtt.bind.port, and NATS on mqtt.bind.address and broker.nats.bind.port
+        /// It serves MQTT on mqtt.bind.address and mqtt.bind.port, and NATS on broker.nats.bind.address and broker.nats.bind.port
         #[tedge_config(example = "true", default(value = false))]
         enable: bool,
 
@@ -1401,6 +1401,11 @@ define_tedge_config! {
 
         nats: {
             bind: {
+                /// The address tedge-broker listens on for NATS clients. NATS has no authentication by default,
+                /// so anyone who can reach it can read, publish and delete streams: keep it on the loopback interface
+                #[tedge_config(example = "127.0.0.1", default(variable = "Ipv4Addr::LOCALHOST"))]
+                address: IpAddr,
+
                 /// The port tedge-broker listens on for NATS clients
                 #[tedge_config(example = "4222", default(function = "default_nats_port"))]
                 #[doku(as = "u16")]

@@ -66,7 +66,8 @@ RUN addgroup -g "$USER_GID" -S "$USERNAME" \
 # Add custom config
 COPY system.toml /etc/tedge/
 # The experimental broker, which can replace mosquitto: run the image with
-# the command `tedge-broker -c /etc/tedge/tedge-broker.conf`
+# the command `tedge-broker` (configured by tedge.toml and TEDGE_* variables),
+# or `tedge-broker -c /etc/tedge/tedge-broker.conf`
 COPY tedge-broker.conf /etc/tedge/
 
 ENV TEDGE_MQTT_BIND_ADDRESS=0.0.0.0

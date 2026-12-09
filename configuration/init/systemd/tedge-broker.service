@@ -5,9 +5,10 @@ Conflicts=mosquitto.service
 
 [Service]
 User=tedge
-StateDirectory=tedge-broker
 ExecStartPre=+-/usr/bin/tedge init
-ExecStart=/usr/bin/tedge-broker -c /etc/tedge/tedge-broker.conf
+# Configured by tedge.toml (broker.*, mqtt.bind.*), as tedge run all with broker.enable;
+# set broker.config_file to use a nats-server style file such as /etc/tedge/tedge-broker.conf
+ExecStart=/usr/bin/tedge-broker
 Restart=on-failure
 RestartPreventExitStatus=255
 RestartSec=5
