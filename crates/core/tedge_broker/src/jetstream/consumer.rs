@@ -44,6 +44,9 @@ pub(super) struct SavedConsumer {
     pub dseq: u64,
     /// Next stream sequence to look at
     pub next_seq: u64,
+    /// Messages still to deliver before `next_seq`, for `last_per_subject`
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub initial: VecDeque<u64>,
 }
 
 struct Delivery {
@@ -112,6 +115,9 @@ impl Consumer {
 
     pub fn restore(saved: SavedConsumer, store: &mut StreamStore) -> Result<Self, ApiError> {
         let now = Instant::now();
+        let first_seq = store.state().first_seq;
+        let mut initial = saved.initial;
+        initial.retain(|seq| *seq >= first_seq);
         let mut consumer = Consumer {
             name: saved.config.name.clone().unwrap_or_default(),
             filters: saved.config.filters(),
@@ -120,8 +126,8 @@ impl Consumer {
             state: saved.state,
             dseq: saved.dseq,
             deliveries: HashMap::new(),
-            next_seq: saved.next_seq.max(store.state().first_seq),
-            initial: VecDeque::new(),
+            next_seq: saved.next_seq.max(first_seq),
+            initial,
             filtered_pending: 0,
             waiting: VecDeque::new(),
             last_active: now,
@@ -129,7 +135,7 @@ impl Consumer {
             unsaved: false,
             last_save: now,
         };
-        consumer.state.skip_to(store.state().first_seq);
+        consumer.state.skip_to(first_seq);
         consumer.count_filtered_pending(store)?;
         Ok(consumer)
     }
@@ -141,6 +147,7 @@ impl Consumer {
             state: self.state.clone(),
             dseq: self.dseq,
             next_seq: self.next_seq,
+            initial: self.initial.clone(),
         }
     }
 

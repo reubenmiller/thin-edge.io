@@ -365,6 +365,31 @@ fn last_per_subject_delivers_the_newest_message_of_each_subject() {
 }
 
 #[test]
+fn last_per_subject_consumer_keeps_its_undelivered_messages_over_a_restart() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.*"]}));
+    for (subject, p) in [("s.a", "a1"), ("s.b", "b1"), ("s.c", "c1"), ("s.a", "a2")] {
+        t.publish(subject, None, p);
+    }
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "deliver_policy": "last_per_subject", "ack_policy": "none"}),
+    );
+    let got: Vec<String> = t.fetch("S", "w", 1).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(got, vec!["b1"]);
+    t.restart();
+
+    assert_eq!(
+        t.request("CONSUMER.INFO.S.w", Value::Null)["num_pending"],
+        2
+    );
+    t.publish("s.d", None, "d1");
+    let got: Vec<String> = t.fetch("S", "w", 5).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(got, vec!["c1", "a2", "d1"]);
+}
+
+#[test]
 fn push_consumer_delivers_while_someone_listens() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S"}));
