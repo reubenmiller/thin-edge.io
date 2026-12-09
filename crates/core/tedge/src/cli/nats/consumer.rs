@@ -288,7 +288,13 @@ impl ConsumerCmd {
                 client.end_replay(pull).await?;
                 result.with_context(|| format!("cannot read the consumer {name} of {stream}"))?;
                 if taken == 0 && !follow {
-                    eprintln!("No messages for {name}");
+                    // Explains why, if the server says; a stalled consumer
+                    // otherwise looks drained.
+                    let info = client
+                        .jetstream_api(&format!("CONSUMER.INFO.{stream}.{name}"), Value::Null)
+                        .await
+                        .ok();
+                    eprintln!("{}", why_no_messages(name, info.as_ref()));
                 }
             }
 
@@ -451,6 +457,32 @@ fn print_info(info: &Value) {
     }
 }
 
+/// Why a consumer handed out nothing, from its CONSUMER.INFO
+fn why_no_messages(name: &str, info: Option<&Value>) -> String {
+    let mut text = format!("No messages for {name}");
+    let Some(info) = info else {
+        return text;
+    };
+    let unacked = info["num_ack_pending"].as_u64().unwrap_or(0);
+    if unacked == 0 {
+        return text;
+    }
+    let config = &info["config"];
+    text.push_str(&format!(
+        ": {unacked} message(s) were delivered and are not acknowledged yet. \
+Unless acknowledged, they are delivered again once the ack wait ({}) after their delivery has passed",
+        duration(config["ack_wait"].as_i64().unwrap_or(0))
+    ));
+    let waiting = info["num_pending"].as_u64().unwrap_or(0);
+    let max = config["max_ack_pending"].as_i64().unwrap_or(-1);
+    if waiting > 0 && max > 0 && unacked >= max as u64 {
+        text.push_str(&format!(
+            "; {waiting} more message(s) wait until fewer than {max} are unacknowledged (max unacked)"
+        ));
+    }
+    text
+}
+
 fn filters(config: &Value) -> String {
     let mut all: Vec<&str> = config["filter_subject"].as_str().into_iter().collect();
     if let Some(list) = config["filter_subjects"].as_array() {
@@ -485,6 +517,32 @@ fn limit(value: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explains_why_there_are_no_messages() {
+        assert_eq!(why_no_messages("c", None), "No messages for c");
+        assert_eq!(
+            why_no_messages("c", Some(&json!({"num_ack_pending": 0, "num_pending": 0}))),
+            "No messages for c"
+        );
+        let info = json!({
+            "num_ack_pending": 1,
+            "num_pending": 4,
+            "config": {"ack_wait": 30_000_000_000_i64, "max_ack_pending": 1},
+        });
+        assert_eq!(
+            why_no_messages("c", Some(&info)),
+            "No messages for c: 1 message(s) were delivered and are not acknowledged yet. \
+Unless acknowledged, they are delivered again once the ack wait (30s) after their delivery has passed; \
+4 more message(s) wait until fewer than 1 are unacknowledged (max unacked)"
+        );
+        let info = json!({
+            "num_ack_pending": 2,
+            "num_pending": 0,
+            "config": {"ack_wait": 5_000_000_000_i64, "max_ack_pending": 1000},
+        });
+        assert!(why_no_messages("c", Some(&info)).ends_with("(5s) after their delivery has passed"));
+    }
 
     #[test]
     fn shows_filters() {
