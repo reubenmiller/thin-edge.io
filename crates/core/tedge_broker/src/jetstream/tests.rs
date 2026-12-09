@@ -189,6 +189,31 @@ fn message_ids_outside_the_duplicate_window_are_forgotten_on_restart() {
 }
 
 #[test]
+fn memory_storage_is_refused() {
+    let mut t = TestEngine::new();
+    let reply = t.request(
+        "STREAM.CREATE.M",
+        json!({"name": "M", "subjects": ["m"], "storage": "memory"}),
+    );
+    assert_eq!(reply["error"]["err_code"], 10028, "{reply}");
+    assert_eq!(
+        t.request("STREAM.INFO.M", Value::Null)["error"]["err_code"],
+        10059
+    );
+
+    create_stream(&mut t, json!({"name": "F", "subjects": ["f"]}));
+    let reply = t.request(
+        "STREAM.UPDATE.F",
+        json!({"name": "F", "subjects": ["f"], "storage": "memory"}),
+    );
+    assert_eq!(reply["error"]["err_code"], 10028, "{reply}");
+    assert_eq!(
+        t.request("STREAM.INFO.F", Value::Null)["config"]["storage"],
+        "file"
+    );
+}
+
+#[test]
 fn stream_names_can_be_filtered_by_subject() {
     let mut t = TestEngine::new();
     create_stream(

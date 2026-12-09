@@ -538,7 +538,7 @@ impl Engine {
             "streams": self.streams.len(),
             "consumers": consumers,
             "limits": {
-                "max_memory": -1,
+                "max_memory": 0,
                 "max_storage": -1,
                 "max_streams": -1,
                 "max_consumers": -1,
@@ -564,6 +564,7 @@ impl Engine {
             return Err(ApiError::new(400, 10057, "invalid stream name"));
         }
         config.normalize();
+        config.check_storage()?;
         if let Some(existing) = self.streams.get_mut(name) {
             let same =
                 serde_json::to_value(&existing.config).ok() == serde_json::to_value(&config).ok();
@@ -586,6 +587,7 @@ impl Engine {
     fn update_stream(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let mut config: StreamConfig = parse(payload)?;
         config.normalize();
+        config.check_storage()?;
         self.check_overlap(name, &config.subjects)?;
         let subjects = config.subjects.clone();
         self.stream(name)?.update(config)?;

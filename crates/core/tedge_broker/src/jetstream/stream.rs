@@ -90,7 +90,9 @@ impl Stream {
     }
 
     pub fn open(dir: Utf8PathBuf) -> Result<Self, ApiError> {
-        let saved: SavedStream = read_json(&dir.join("config.json"))?;
+        let mut saved: SavedStream = read_json(&dir.join("config.json"))?;
+        // Streams created asking for memory storage were kept on disk anyway.
+        saved.config.storage = "file".to_string();
         let mut store = StreamStore::open(&dir.join("msgs"), store_config(&saved.config))?;
 
         let mut last_by_subject = HashMap::new();

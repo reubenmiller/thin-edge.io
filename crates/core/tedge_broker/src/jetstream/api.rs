@@ -70,6 +70,22 @@ impl StreamConfig {
         self.num_replicas = self.num_replicas.max(1);
     }
 
+    /// Only file storage is supported: refuses memory storage as nats-server
+    /// does when no memory is reserved for JetStream
+    pub fn check_storage(&self) -> Result<(), ApiError> {
+        match self.storage.as_str() {
+            "file" => Ok(()),
+            "memory" => Err(ApiError::new(
+                500,
+                10028,
+                "insufficient memory resources available",
+            )),
+            other => Err(ApiError::bad_request(format!(
+                "invalid storage type {other:?}"
+            ))),
+        }
+    }
+
     pub fn is_work_queue(&self) -> bool {
         self.retention == "workqueue"
     }

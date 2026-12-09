@@ -20,7 +20,7 @@ pub enum StreamCmd {
         /// Subject to keep, which may hold the wildcards * and > (repeatable)
         #[clap(long = "subject", short = 'S', required = true, value_delimiter = ',')]
         subjects: Vec<String>,
-        /// Keep the messages on disk (file) or in memory only (memory)
+        /// Where to keep the messages: only on disk (file) is supported
         #[clap(long, value_enum, default_value_t = Storage::File)]
         storage: Storage,
         #[command(flatten)]
@@ -87,7 +87,6 @@ pub struct Limits {
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 pub enum Storage {
     File,
-    Memory,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -148,7 +147,6 @@ impl StreamCmd {
                     "subjects": subjects,
                     "storage": match storage {
                         Storage::File => "file",
-                        Storage::Memory => "memory",
                     },
                 });
                 limits.apply(&mut config);
