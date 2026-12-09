@@ -660,6 +660,12 @@ impl Mqtt {
             )
             .await;
         self.broker.remove_subscription(&ack_sub);
+        if let Err(MqttError::Codec(CodecError::TooLarge(size))) = &result {
+            warn!(
+                "Disconnecting MQTT client {:?}: it sent a packet of {size} bytes, more than the {} allowed",
+                connect.client_id, self.max_packet
+            );
+        }
 
         let graceful = matches!(result, Ok(true));
         if !graceful {

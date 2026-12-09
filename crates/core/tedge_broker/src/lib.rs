@@ -79,10 +79,11 @@ impl Config {
 
     /// A broker for the local thin-edge.io components: NATS and MQTT on the
     /// given addresses, without authentication, with JetStream and the MQTT
-    /// state stored in `store_dir`
+    /// state stored in `store_dir`, accepting messages as large as MQTT allows
     pub fn local(nats: SocketAddr, mqtt: SocketAddr, store_dir: Utf8PathBuf) -> Config {
         Config(BrokerConfig {
             listen: nats,
+            max_payload: config::MQTT_MAX_PAYLOAD,
             jetstream: Some(config::JetStreamConfig {
                 store_dir,
                 ..config::JetStreamConfig::default()
@@ -248,4 +249,19 @@ async fn wait_for_termination() -> anyhow::Result<()> {
         .await
         .context("Failed to listen for Ctrl-C")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_broker_accepts_messages_as_large_as_mqtt_allows() {
+        let local = Config::local(
+            "127.0.0.1:4222".parse().unwrap(),
+            "127.0.0.1:1883".parse().unwrap(),
+            "/tmp/broker".into(),
+        );
+        assert_eq!(local.0.max_payload, 268_435_455);
+    }
 }

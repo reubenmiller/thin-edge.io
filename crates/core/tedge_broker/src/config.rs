@@ -15,6 +15,9 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+/// The largest MQTT packet (the maximum remaining length), as mosquitto and the
+/// thin-edge.io MQTT clients allow
+pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
 pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
 /// nats-server's defaults for the TLS handshake and for CONNECT to arrive
 const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
