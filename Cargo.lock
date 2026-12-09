@@ -5825,6 +5825,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "fastrand",
+ "portable-atomic",
  "pretty_assertions",
  "rustls",
  "serde",

@@ -17,6 +17,8 @@ camino = { workspace = true }
 clap = { workspace = true }
 crc32fast = { workspace = true }
 fastrand = { workspace = true }
+# 64-bit atomics on targets without them, such as armv5te
+portable-atomic = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
