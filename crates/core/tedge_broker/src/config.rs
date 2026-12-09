@@ -1,11 +1,14 @@
-//! The subset of the nats-server configuration file format that the broker understands
+//! The subset of the nats-server configuration that the broker understands
 //!
-//! Top-level `key: value` (or `key = value`) entries are read, plus
-//! `store_dir` and `sync_interval` inside a `jetstream { ... }` block and
-//! `listen`, `host` and `port` inside an `mqtt { ... }` block.
-//! Other blocks and unknown keys are reported back so the caller can warn
-//! that they are ignored.
+//! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
+//! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
+//! `tls`, `authorization` and `mqtt` (`listen`, `host`, `port`, `tls`,
+//! `authorization`). Other keys are reported back so the caller can warn that
+//! they are ignored.
 
+use crate::conf;
+use crate::conf::SyntaxError;
+use crate::conf::Value;
 use camino::Utf8PathBuf;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -13,6 +16,9 @@ use std::time::Duration;
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
 pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
+/// nats-server's defaults for the TLS handshake and for CONNECT to arrive
+const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BrokerConfig {
@@ -20,8 +26,12 @@ pub(crate) struct BrokerConfig {
     pub server_name: String,
     pub max_payload: usize,
     pub jetstream: Option<JetStreamConfig>,
-    /// Address for MQTT clients; MQTT is off without an `mqtt` block
-    pub mqtt: Option<SocketAddr>,
+    pub tls: Option<TlsConfig>,
+    pub auth: Option<AuthConfig>,
+    /// User for clients that present no credentials
+    pub no_auth_user: Option<String>,
+    /// MQTT is off without an `mqtt` block
+    pub mqtt: Option<MqttConfig>,
     /// Keys and blocks in the file that are not supported
     pub ignored: Vec<String>,
 }
@@ -33,6 +43,9 @@ impl Default for BrokerConfig {
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
             jetstream: None,
+            tls: None,
+            auth: None,
+            no_auth_user: None,
             mqtt: None,
             ignored: Vec::new(),
         }
@@ -58,6 +71,56 @@ impl Default for JetStreamConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TlsConfig {
+    pub cert_file: Utf8PathBuf,
+    pub key_file: Utf8PathBuf,
+    /// CA certificates that client certificates must be signed by
+    pub ca_file: Option<Utf8PathBuf>,
+    /// Require a client certificate
+    pub verify: bool,
+    /// Require a client certificate and use it to pick the user
+    pub verify_and_map: bool,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthConfig {
+    pub users: Vec<UserConfig>,
+    pub token: Option<String>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserConfig {
+    pub name: String,
+    /// `None` for users that authenticate with a client certificate
+    pub password: Option<String>,
+    pub permissions: Permissions,
+}
+
+/// What a user may publish and subscribe to; everything by default
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Permissions {
+    pub publish: Rules,
+    pub subscribe: Rules,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Rules {
+    /// Subjects allowed; `None` allows all that are not denied
+    pub allow: Option<Vec<String>>,
+    pub deny: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MqttConfig {
+    pub listen: SocketAddr,
+    pub tls: Option<TlsConfig>,
+    /// MQTT's own credentials; the broker's `authorization` applies otherwise
+    pub auth: Option<AuthConfig>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(crate) enum ConfigError {
     #[error("Invalid value for {key} on line {line}: {value}")]
@@ -67,8 +130,26 @@ pub(crate) enum ConfigError {
         value: String,
     },
 
+    #[error("{key} must be a block")]
+    NotABlock { key: String },
+
+    #[error("{block} needs {key}")]
+    Missing { block: String, key: String },
+
     #[error("Unbalanced braces in configuration")]
     UnbalancedBraces,
+
+    #[error(transparent)]
+    Syntax(SyntaxError),
+}
+
+impl From<SyntaxError> for ConfigError {
+    fn from(e: SyntaxError) -> Self {
+        match e {
+            SyntaxError::UnbalancedBraces => ConfigError::UnbalancedBraces,
+            e => ConfigError::Syntax(e),
+        }
+    }
 }
 
 impl std::str::FromStr for BrokerConfig {
@@ -78,110 +159,293 @@ impl std::str::FromStr for BrokerConfig {
         let mut config = BrokerConfig::default();
         let mut host: Option<String> = None;
         let mut port: Option<u16> = None;
-        let mut depth = 0usize;
-        let mut block: Option<String> = None;
-        let mut mqtt_host: Option<String> = None;
-        let mut mqtt_port: Option<u16> = None;
+        let mut mqtt: Option<&[(String, Value)]> = None;
+        let entries = conf::parse(text)?;
 
-        for (index, raw) in text.lines().enumerate() {
-            let line_no = index + 1;
-            let line = strip_comment(raw).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if depth > 0 {
-                if depth == 1 && !line.starts_with('}') {
-                    if let Some(name) = &block {
-                        config.read_block_entries(
-                            name,
-                            line,
-                            line_no,
-                            &mut mqtt_host,
-                            &mut mqtt_port,
-                        )?;
-                    }
-                }
-                depth += line.matches('{').count();
-                depth = depth
-                    .checked_sub(line.matches('}').count())
-                    .ok_or(ConfigError::UnbalancedBraces)?;
-                if depth == 0 {
-                    block = None;
-                }
-                continue;
-            }
-            let (key, value) = split_key_value(line);
-            if value.starts_with('{') {
-                if key == "jetstream" || key == "mqtt" {
-                    if key == "jetstream" {
-                        config.jetstream.get_or_insert_with(Default::default);
-                    } else {
-                        mqtt_port.get_or_insert(DEFAULT_MQTT_PORT);
-                    }
-                    // Entries on the same line: `jetstream { store_dir: "/x" }`
-                    let inline = value
-                        .strip_prefix('{')
-                        .unwrap_or(value)
-                        .split('}')
-                        .next()
-                        .unwrap_or_default();
-                    config.read_block_entries(
-                        key,
-                        inline,
-                        line_no,
-                        &mut mqtt_host,
-                        &mut mqtt_port,
-                    )?;
-                    block = Some(key.to_string());
-                } else {
-                    config.ignored.push(key.to_string());
-                }
-                depth = (line.matches('{').count())
-                    .checked_sub(line.matches('}').count())
-                    .ok_or(ConfigError::UnbalancedBraces)?;
-                if depth == 0 {
-                    block = None;
-                }
-                continue;
-            }
-            let value = value.trim_matches(|c| c == '"' || c == '\'');
-            let invalid = || ConfigError::InvalidValue {
-                key: key.to_string(),
-                line: line_no,
-                value: value.to_string(),
-            };
-            match key {
+        for (key, value) in &entries {
+            match key.as_str() {
                 "jetstream" => match value {
-                    "enabled" | "true" | "on" => {
-                        config.jetstream.get_or_insert_with(Default::default);
-                    }
-                    "disabled" | "false" | "off" => config.jetstream = None,
-                    _ => return Err(invalid()),
+                    Value::Map(js) => config.read_jetstream(js)?,
+                    _ => match scalar(key, value)? {
+                        "enabled" | "true" | "on" => {
+                            config.jetstream.get_or_insert_with(Default::default);
+                        }
+                        "disabled" | "false" | "off" => config.jetstream = None,
+                        _ => return Err(invalid(key, value)),
+                    },
                 },
+                "tls" => config.tls = Some(read_tls(key, value, &mut config.ignored)?),
+                "authorization" => config.auth = Some(read_auth(key, value, &mut config.ignored)?),
+                "mqtt" => mqtt = Some(map(key, value)?),
+                "no_auth_user" => config.no_auth_user = Some(scalar(key, value)?.to_string()),
                 "listen" => {
-                    let (h, p) = value.rsplit_once(':').ok_or_else(invalid)?;
-                    host = Some(h.to_string());
-                    port = Some(p.parse().map_err(|_| invalid())?);
+                    let (h, p) = host_port(key, value)?;
+                    host = Some(h);
+                    port = Some(p);
                 }
-                "host" | "net" => host = Some(value.to_string()),
-                "port" => port = Some(value.parse().map_err(|_| invalid())?),
-                "server_name" => config.server_name = value.to_string(),
-                "max_payload" => config.max_payload = value.parse().map_err(|_| invalid())?,
+                "host" | "net" => host = Some(scalar(key, value)?.to_string()),
+                "port" => port = Some(parse(key, value)?),
+                "server_name" => config.server_name = scalar(key, value)?.to_string(),
+                "max_payload" => config.max_payload = parse(key, value)?,
                 _ => config.ignored.push(key.to_string()),
             }
-        }
-        if depth != 0 {
-            return Err(ConfigError::UnbalancedBraces);
         }
 
         let host = host.unwrap_or_else(|| config.listen.ip().to_string());
         let port = port.unwrap_or(config.listen.port());
         config.listen = socket_addr("listen", &host, port)?;
-        if let Some(mqtt_port) = mqtt_port {
-            let mqtt_host = mqtt_host.unwrap_or_else(|| host.clone());
-            config.mqtt = Some(socket_addr("mqtt.listen", &mqtt_host, mqtt_port)?);
+        if let Some(entries) = mqtt {
+            config.mqtt = Some(read_mqtt(entries, &host, &mut config.ignored)?);
         }
         Ok(config)
+    }
+}
+
+impl BrokerConfig {
+    fn read_jetstream(&mut self, entries: &[(String, Value)]) -> Result<(), ConfigError> {
+        let js = self.jetstream.get_or_insert_with(Default::default);
+        for (key, value) in entries {
+            match key.as_str() {
+                "store_dir" => js.store_dir = scalar(key, value)?.into(),
+                "sync_interval" | "sync" => {
+                    js.sync_interval = parse_sync_interval(scalar(key, value)?)
+                        .ok_or_else(|| invalid(key, value))?
+                }
+                _ => self.ignored.push(format!("jetstream.{key}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_mqtt(
+    entries: &[(String, Value)],
+    nats_host: &str,
+    ignored: &mut Vec<String>,
+) -> Result<MqttConfig, ConfigError> {
+    let mut host = None;
+    let mut port = DEFAULT_MQTT_PORT;
+    let mut tls = None;
+    let mut auth = None;
+    for (key, value) in entries {
+        match key.as_str() {
+            "listen" => {
+                let (h, p) = host_port(key, value)?;
+                host = Some(h);
+                port = p;
+            }
+            "host" => host = Some(scalar(key, value)?.to_string()),
+            "port" => port = parse(key, value)?,
+            "tls" => tls = Some(read_tls("mqtt.tls", value, ignored)?),
+            "authorization" => auth = Some(read_auth("mqtt.authorization", value, ignored)?),
+            _ => ignored.push(format!("mqtt.{key}")),
+        }
+    }
+    let host = host.unwrap_or_else(|| nats_host.to_string());
+    Ok(MqttConfig {
+        listen: socket_addr("mqtt.listen", &host, port)?,
+        tls,
+        auth,
+    })
+}
+
+fn read_tls(
+    block: &str,
+    value: &Value,
+    ignored: &mut Vec<String>,
+) -> Result<TlsConfig, ConfigError> {
+    let mut cert_file = None;
+    let mut key_file = None;
+    let mut tls = TlsConfig {
+        cert_file: Utf8PathBuf::new(),
+        key_file: Utf8PathBuf::new(),
+        ca_file: None,
+        verify: false,
+        verify_and_map: false,
+        timeout: DEFAULT_TLS_TIMEOUT,
+    };
+    for (key, value) in map(block, value)? {
+        match key.as_str() {
+            "cert_file" => cert_file = Some(scalar(key, value)?.into()),
+            "key_file" => key_file = Some(scalar(key, value)?.into()),
+            "ca_file" => tls.ca_file = Some(scalar(key, value)?.into()),
+            "verify" => tls.verify = parse(key, value)?,
+            "verify_and_map" => tls.verify_and_map = parse(key, value)?,
+            "timeout" => tls.timeout = seconds(key, value)?,
+            _ => ignored.push(format!("{block}.{key}")),
+        }
+    }
+    let missing = |key: &str| ConfigError::Missing {
+        block: block.to_string(),
+        key: key.to_string(),
+    };
+    tls.cert_file = cert_file.ok_or_else(|| missing("cert_file"))?;
+    tls.key_file = key_file.ok_or_else(|| missing("key_file"))?;
+    if (tls.verify || tls.verify_and_map) && tls.ca_file.is_none() {
+        return Err(missing("ca_file to verify client certificates"));
+    }
+    Ok(tls)
+}
+
+fn read_auth(
+    block: &str,
+    value: &Value,
+    ignored: &mut Vec<String>,
+) -> Result<AuthConfig, ConfigError> {
+    let mut auth = AuthConfig {
+        users: Vec::new(),
+        token: None,
+        timeout: DEFAULT_AUTH_TIMEOUT,
+    };
+    let mut single = UserConfig {
+        name: String::new(),
+        password: None,
+        permissions: Permissions::default(),
+    };
+    for (key, value) in map(block, value)? {
+        match key.as_str() {
+            "user" | "username" => single.name = scalar(key, value)?.to_string(),
+            "password" | "pass" => single.password = Some(scalar(key, value)?.to_string()),
+            "token" => auth.token = Some(scalar(key, value)?.to_string()),
+            "timeout" => auth.timeout = seconds(key, value)?,
+            "permissions" => single.permissions = read_permissions(key, value, ignored)?,
+            "users" => {
+                let Value::List(users) = value else {
+                    return Err(invalid(key, value));
+                };
+                for user in users {
+                    auth.users.push(read_user(user, ignored)?);
+                }
+            }
+            _ => ignored.push(format!("{block}.{key}")),
+        }
+    }
+    if !single.name.is_empty() {
+        auth.users.insert(0, single);
+    }
+    Ok(auth)
+}
+
+fn read_user(value: &Value, ignored: &mut Vec<String>) -> Result<UserConfig, ConfigError> {
+    let mut user = UserConfig {
+        name: String::new(),
+        password: None,
+        permissions: Permissions::default(),
+    };
+    for (key, value) in map("users", value)? {
+        match key.as_str() {
+            "user" | "username" => user.name = scalar(key, value)?.to_string(),
+            "password" | "pass" => user.password = Some(scalar(key, value)?.to_string()),
+            "permissions" => user.permissions = read_permissions(key, value, ignored)?,
+            _ => ignored.push(format!("authorization.users.{key}")),
+        }
+    }
+    if user.name.is_empty() {
+        return Err(ConfigError::Missing {
+            block: "authorization.users".into(),
+            key: "user".into(),
+        });
+    }
+    Ok(user)
+}
+
+fn read_permissions(
+    key: &str,
+    value: &Value,
+    ignored: &mut Vec<String>,
+) -> Result<Permissions, ConfigError> {
+    let mut permissions = Permissions::default();
+    for (key, value) in map(key, value)? {
+        match key.as_str() {
+            "publish" | "pub" => permissions.publish = read_rules(key, value)?,
+            "subscribe" | "sub" => permissions.subscribe = read_rules(key, value)?,
+            _ => ignored.push(format!("permissions.{key}")),
+        }
+    }
+    Ok(permissions)
+}
+
+/// `"subject"`, `["a", "b"]`, or `{allow: ..., deny: ...}`
+fn read_rules(key: &str, value: &Value) -> Result<Rules, ConfigError> {
+    match value {
+        Value::Map(entries) => {
+            let mut rules = Rules::default();
+            for (key, value) in entries {
+                match key.as_str() {
+                    "allow" => rules.allow = Some(subjects(key, value)?),
+                    "deny" => rules.deny = subjects(key, value)?,
+                    _ => return Err(invalid(key, value)),
+                }
+            }
+            Ok(rules)
+        }
+        _ => Ok(Rules {
+            allow: Some(subjects(key, value)?),
+            deny: Vec::new(),
+        }),
+    }
+}
+
+fn subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
+    match value {
+        Value::Scalar(s, _) => Ok(vec![s.clone()]),
+        Value::List(items) => items
+            .iter()
+            .map(|i| scalar(key, i).map(str::to_string))
+            .collect(),
+        Value::Map(_) => Err(invalid(key, value)),
+    }
+}
+
+fn map<'a>(key: &str, value: &'a Value) -> Result<&'a [(String, Value)], ConfigError> {
+    match value {
+        Value::Map(entries) => Ok(entries),
+        _ => Err(ConfigError::NotABlock {
+            key: key.to_string(),
+        }),
+    }
+}
+
+fn scalar<'a>(key: &str, value: &'a Value) -> Result<&'a str, ConfigError> {
+    match value {
+        Value::Scalar(s, _) => Ok(s),
+        _ => Err(invalid(key, value)),
+    }
+}
+
+fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T, ConfigError> {
+    scalar(key, value)?.parse().map_err(|_| invalid(key, value))
+}
+
+/// A number of seconds (`2`, `0.5`) or a duration (`500ms`, `2s`)
+fn seconds(key: &str, value: &Value) -> Result<Duration, ConfigError> {
+    let text = scalar(key, value)?;
+    if let Ok(n) = text.parse::<f64>() {
+        if n >= 0.0 && n.is_finite() {
+            return Ok(Duration::from_secs_f64(n));
+        }
+    }
+    parse_sync_interval(text)
+        .flatten()
+        .ok_or_else(|| invalid(key, value))
+}
+
+fn host_port(key: &str, value: &Value) -> Result<(String, u16), ConfigError> {
+    let (h, p) = scalar(key, value)?
+        .rsplit_once(':')
+        .ok_or_else(|| invalid(key, value))?;
+    Ok((h.to_string(), p.parse().map_err(|_| invalid(key, value))?))
+}
+
+fn invalid(key: &str, value: &Value) -> ConfigError {
+    ConfigError::InvalidValue {
+        key: key.to_string(),
+        line: value.line(),
+        value: match value {
+            Value::Scalar(s, _) => s.clone(),
+            Value::Map(_) => "{...}".to_string(),
+            Value::List(_) => "[...]".to_string(),
+        },
     }
 }
 
@@ -193,74 +457,6 @@ fn socket_addr(key: &str, host: &str, port: u16) -> Result<SocketAddr, ConfigErr
             line: 0,
             value: format!("{host}:{port}"),
         })
-}
-
-impl BrokerConfig {
-    fn read_block_entries(
-        &mut self,
-        block: &str,
-        text: &str,
-        line_no: usize,
-        mqtt_host: &mut Option<String>,
-        mqtt_port: &mut Option<u16>,
-    ) -> Result<(), ConfigError> {
-        match block {
-            "jetstream" => self.read_jetstream_entries(text, line_no),
-            _ => self.read_mqtt_entries(text, line_no, mqtt_host, mqtt_port),
-        }
-    }
-
-    /// Reads `listen`, `host` and `port` of an `mqtt` block
-    fn read_mqtt_entries(
-        &mut self,
-        text: &str,
-        line_no: usize,
-        host: &mut Option<String>,
-        port: &mut Option<u16>,
-    ) -> Result<(), ConfigError> {
-        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let (key, value) = split_key_value(entry);
-            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            let invalid = || ConfigError::InvalidValue {
-                key: format!("mqtt.{key}"),
-                line: line_no,
-                value: value.to_string(),
-            };
-            match key {
-                "listen" => {
-                    let (h, p) = value.rsplit_once(':').ok_or_else(invalid)?;
-                    *host = Some(h.to_string());
-                    *port = Some(p.parse().map_err(|_| invalid())?);
-                }
-                "host" => *host = Some(value.to_string()),
-                "port" => *port = Some(value.parse().map_err(|_| invalid())?),
-                _ => self.ignored.push(format!("mqtt.{key}")),
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads `key: value` entries of a `jetstream` block, separated by commas
-    fn read_jetstream_entries(&mut self, text: &str, line_no: usize) -> Result<(), ConfigError> {
-        for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let (key, value) = split_key_value(entry);
-            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            let js = self.jetstream.get_or_insert_with(Default::default);
-            match key {
-                "store_dir" => js.store_dir = value.into(),
-                "sync_interval" | "sync" => {
-                    js.sync_interval =
-                        parse_sync_interval(value).ok_or_else(|| ConfigError::InvalidValue {
-                            key: key.to_string(),
-                            line: line_no,
-                            value: value.to_string(),
-                        })?
-                }
-                _ => self.ignored.push(format!("jetstream.{key}")),
-            }
-        }
-        Ok(())
-    }
 }
 
 /// `always`, or a duration such as `500ms`, `2s` or `2m`
@@ -279,26 +475,6 @@ fn parse_sync_interval(value: &str) -> Option<Option<Duration>> {
         _ => return None,
     };
     Some(Some(d))
-}
-
-fn strip_comment(line: &str) -> &str {
-    let end = [line.find('#'), line.find("//")]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(line.len());
-    &line[..end]
-}
-
-fn split_key_value(line: &str) -> (&str, &str) {
-    match line.find([':', '=', ' ', '\t', '{']) {
-        Some(pos) => {
-            let key = line[..pos].trim();
-            let value = line[pos..].trim_start_matches([':', '=', ' ', '\t']).trim();
-            (key, value)
-        }
-        None => (line, ""),
-    }
 }
 
 #[cfg(test)]
@@ -331,10 +507,13 @@ mod tests {
                 sync_interval: None,
             })
         );
-        assert_eq!(config.mqtt, Some("127.0.0.1:11883".parse().unwrap()));
+        assert_eq!(
+            config.mqtt.map(|m| m.listen),
+            Some("127.0.0.1:11883".parse().unwrap())
+        );
         assert_eq!(
             config.ignored,
-            vec!["jetstream.max_file_store", "mqtt.ack_wait", "leafnodes"]
+            vec!["jetstream.max_file_store", "leafnodes", "mqtt.ack_wait"]
         );
     }
 
@@ -380,11 +559,99 @@ mod tests {
     #[test]
     fn mqtt_uses_the_default_port_and_the_nats_host() {
         let config: BrokerConfig = "listen: 0.0.0.0:4222\nmqtt {\n}".parse().unwrap();
-        assert_eq!(config.mqtt, Some("0.0.0.0:1883".parse().unwrap()));
+        assert_eq!(
+            config.mqtt.map(|m| m.listen),
+            Some("0.0.0.0:1883".parse().unwrap())
+        );
         let config: BrokerConfig = "mqtt { port: 1884 }".parse().unwrap();
-        assert_eq!(config.mqtt, Some("127.0.0.1:1884".parse().unwrap()));
+        assert_eq!(
+            config.mqtt.map(|m| m.listen),
+            Some("127.0.0.1:1884".parse().unwrap())
+        );
         let config: BrokerConfig = "port: 4222".parse().unwrap();
         assert_eq!(config.mqtt, None);
+    }
+
+    #[test]
+    fn reads_tls_users_tokens_and_permissions() {
+        let text = r#"
+            tls {
+              cert_file: "/etc/tedge/server.pem"
+              key_file: "/etc/tedge/server.key"
+              ca_file: "/etc/tedge/ca.pem"
+              verify_and_map: true
+              timeout: 0.5
+            }
+            authorization {
+              token: "t0ken"
+              timeout: 3
+              users = [
+                {user: device, password: d, permissions: {
+                  publish: {allow: ["te.>"], deny: "te.secret.>"}
+                  subscribe: ["te", "te.>"]
+                }}
+                {user: "CN=mapper"}
+              ]
+            }
+            no_auth_user: device
+            mqtt {
+              port: 8883
+              tls { cert_file: /a.pem, key_file: /a.key }
+            }
+        "#;
+        let config: BrokerConfig = text.parse().unwrap();
+        assert_eq!(
+            config.tls,
+            Some(TlsConfig {
+                cert_file: "/etc/tedge/server.pem".into(),
+                key_file: "/etc/tedge/server.key".into(),
+                ca_file: Some("/etc/tedge/ca.pem".into()),
+                verify: false,
+                verify_and_map: true,
+                timeout: Duration::from_millis(500),
+            })
+        );
+        assert_eq!(
+            config.auth,
+            Some(AuthConfig {
+                users: vec![
+                    UserConfig {
+                        name: "device".into(),
+                        password: Some("d".into()),
+                        permissions: Permissions {
+                            publish: Rules {
+                                allow: Some(vec!["te.>".into()]),
+                                deny: vec!["te.secret.>".into()],
+                            },
+                            subscribe: Rules {
+                                allow: Some(vec!["te".into(), "te.>".into()]),
+                                deny: vec![],
+                            },
+                        },
+                    },
+                    UserConfig {
+                        name: "CN=mapper".into(),
+                        password: None,
+                        permissions: Permissions::default(),
+                    },
+                ],
+                token: Some("t0ken".into()),
+                timeout: Duration::from_secs(3),
+            })
+        );
+        assert_eq!(config.no_auth_user.as_deref(), Some("device"));
+        let mqtt = config.mqtt.unwrap();
+        assert_eq!(mqtt.listen, "127.0.0.1:8883".parse().unwrap());
+        assert_eq!(mqtt.tls.map(|t| t.cert_file), Some("/a.pem".into()));
+        assert!(config.ignored.is_empty(), "{:?}", config.ignored);
+    }
+
+    #[test]
+    fn client_verification_needs_a_ca() {
+        let err = "tls { cert_file: a, key_file: b, verify: true }"
+            .parse::<BrokerConfig>()
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Missing { .. }), "{err}");
     }
 
     #[test]

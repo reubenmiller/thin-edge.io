@@ -6,6 +6,7 @@
 //! pushing them into the bounded channel of each subscriber's connection task.
 
 use crate::config::BrokerConfig;
+use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
 use crate::jetstream::Router;
 use crate::protocol::encode_msg;
@@ -15,6 +16,11 @@ use crate::protocol::Message;
 use crate::protocol::Parser;
 use crate::protocol::ProtocolError;
 use crate::protocol::NO_RESPONDERS_HEADER;
+use crate::security::certificate_identities;
+use crate::security::Authenticator;
+use crate::security::Credentials;
+use crate::security::Tls;
+use crate::security::User;
 use crate::sublist::Sublist;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -31,6 +37,7 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -66,6 +73,8 @@ pub(crate) struct Broker {
     subs: RwLock<Sublist<Subscription>>,
     next_client_id: AtomicU64,
     jetstream: OnceLock<JetStream>,
+    tls: Option<Tls>,
+    auth: Authenticator,
 }
 
 pub(crate) struct Subscription {
@@ -75,6 +84,8 @@ pub(crate) struct Subscription {
     sid: Bytes,
     /// Highest MQTT QoS the subscriber asked for; NATS subscriptions use 0
     qos: u8,
+    /// Subjects the subscriber's user must not receive
+    deny: Option<Arc<Vec<Bytes>>>,
     delivered: AtomicU64,
     /// Auto-unsubscribe after this many messages; 0 means no limit
     max: AtomicU64,
@@ -82,13 +93,19 @@ pub(crate) struct Subscription {
 
 impl Subscription {
     /// A plain subscription without queue group or auto-unsubscribe limit
-    pub(crate) fn new(client: Arc<ClientHandle>, subject: Bytes, qos: u8) -> Arc<Self> {
+    pub(crate) fn new(
+        client: Arc<ClientHandle>,
+        subject: Bytes,
+        qos: u8,
+        deny: Option<Arc<Vec<Bytes>>>,
+    ) -> Arc<Self> {
         Arc::new(Subscription {
             client,
             subject,
             queue: None,
             sid: Bytes::new(),
             qos,
+            deny,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         })
@@ -126,13 +143,21 @@ pub(crate) struct Outbound {
 }
 
 impl Broker {
+    /// A broker without TLS or authentication
+    #[cfg(test)]
     pub fn new(config: BrokerConfig) -> Arc<Self> {
+        Broker::with_security(config, None, Authenticator::open())
+    }
+
+    pub fn with_security(config: BrokerConfig, tls: Option<Tls>, auth: Authenticator) -> Arc<Self> {
         Arc::new(Broker {
             config,
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
             subs: RwLock::new(Sublist::default()),
             next_client_id: AtomicU64::new(1),
             jetstream: OnceLock::new(),
+            tls,
+            auth,
         })
     }
 
@@ -176,7 +201,7 @@ impl Broker {
                     }
                     let broker = self.clone();
                     tokio::spawn(async move {
-                        broker.serve_connection(stream, peer.to_string()).await;
+                        broker.serve_socket(stream, peer.to_string()).await;
                     });
                 }
                 // Typically running out of file descriptors: keep serving the
@@ -189,11 +214,51 @@ impl Broker {
         }
     }
 
-    pub async fn serve_connection<S>(self: Arc<Self>, stream: S, peer: String)
-    where
+    /// Serves a TCP client, starting TLS after INFO if it is configured
+    async fn serve_socket(self: Arc<Self>, mut stream: TcpStream, peer: String) {
+        let id = self.next_client_id();
+        let Some(tls) = &self.tls else {
+            return self
+                .serve_connection(stream, peer, id, true, Vec::new())
+                .await;
+        };
+        // As nats-server: INFO in plain text, then the client starts TLS.
+        if let Err(e) = stream.write_all(self.info(id).as_bytes()).await {
+            debug!("Client {id} ({peer}) closed: {e}");
+            return;
+        }
+        let stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                debug!("TLS handshake with {peer} failed: {e}");
+                return;
+            }
+            Err(_) => {
+                debug!("TLS handshake with {peer} timed out");
+                return;
+            }
+        };
+        let identities = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| certificate_identities(cert))
+            .unwrap_or_default();
+        self.serve_connection(stream, peer, id, false, identities)
+            .await
+    }
+
+    pub async fn serve_connection<S>(
+        self: Arc<Self>,
+        stream: S,
+        peer: String,
+        id: u64,
+        send_info: bool,
+        certificate: Vec<String>,
+    ) where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let id = self.next_client_id();
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         let client = ClientHandle::new(id, tx, false);
         let mut conn = Connection {
@@ -203,9 +268,13 @@ impl Broker {
             subs: HashMap::new(),
             rx,
             pings_out: 0,
+            authenticated: !self.auth.required(),
+            user: None,
+            deny: None,
+            certificate,
         };
         debug!("Client {id} connected from {peer}");
-        match conn.run(stream).await {
+        match conn.run(stream, send_info).await {
             Ok(()) => debug!("Client {id} ({peer}) disconnected"),
             Err(e) => debug!("Client {id} ({peer}) closed: {e}"),
         }
@@ -281,6 +350,11 @@ impl Broker {
 
     /// Queues `msg` for one subscription; returns whether it was queued
     fn deliver(&self, sub: &Arc<Subscription>, msg: &Arc<Message>, qos: u8) -> bool {
+        if let Some(deny) = &sub.deny {
+            if deny.iter().any(|d| subject_matches(d, &msg.subject)) {
+                return false;
+            }
+        }
         let max = sub.max.load(Ordering::Relaxed);
         if max > 0 {
             let n = sub.delivered.fetch_add(1, Ordering::Relaxed) + 1;
@@ -329,6 +403,9 @@ impl Broker {
             "host": self.config.listen.ip().to_string(),
             "port": self.config.listen.port(),
             "headers": true,
+            "auth_required": self.auth.required(),
+            "tls_required": self.tls.is_some(),
+            "tls_verify": self.tls.as_ref().is_some_and(|t| t.verify),
             "max_payload": self.config.max_payload,
             "client_id": client_id,
         });
@@ -353,6 +430,14 @@ struct Connection {
     subs: HashMap<Bytes, Arc<Subscription>>,
     rx: mpsc::Receiver<Outbound>,
     pings_out: u32,
+    /// Set by a CONNECT with valid credentials (or at once, without authorization)
+    authenticated: bool,
+    /// `None` means no permission restrictions
+    user: Option<Arc<User>>,
+    /// Subjects the user may not receive, given to its subscriptions
+    deny: Option<Arc<Vec<Bytes>>>,
+    /// Names from the client certificate, for `verify_and_map`
+    certificate: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -368,10 +453,16 @@ enum ConnectionError {
 
     #[error("Slow Consumer")]
     SlowConsumer,
+
+    #[error("Authorization Violation")]
+    Authorization,
+
+    #[error("Authentication Timeout")]
+    AuthenticationTimeout,
 }
 
 impl Connection {
-    async fn run<S>(&mut self, stream: S) -> Result<(), ConnectionError>
+    async fn run<S>(&mut self, stream: S, send_info: bool) -> Result<(), ConnectionError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -384,9 +475,13 @@ impl Connection {
         let mut ping =
             tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
 
-        writer
-            .write_all(self.broker.info(self.client.id).as_bytes())
-            .await?;
+        if send_info {
+            writer
+                .write_all(self.broker.info(self.client.id).as_bytes())
+                .await?;
+        }
+        let auth_deadline = tokio::time::sleep(self.broker.auth.timeout);
+        tokio::pin!(auth_deadline);
 
         let result = loop {
             if rbuf.capacity() - rbuf.len() < READ_BUFFER / 2 {
@@ -425,6 +520,10 @@ impl Connection {
                     wbuf.extend_from_slice(b"-ERR 'Slow Consumer'\r\n");
                     break Err(ConnectionError::SlowConsumer);
                 }
+                _ = &mut auth_deadline, if !self.authenticated => {
+                    wbuf.extend_from_slice(b"-ERR 'Authentication Timeout'\r\n");
+                    break Err(ConnectionError::AuthenticationTimeout);
+                }
             }
             if !wbuf.is_empty() {
                 writer.write_all(&wbuf).await?;
@@ -454,9 +553,13 @@ impl Connection {
         wbuf: &mut BytesMut,
     ) -> Result<(), ConnectionError> {
         while let Some(op) = parser.parse(rbuf)? {
+            if !self.authenticated && !matches!(op, ClientOp::Connect(_)) {
+                return Err(ConnectionError::Authorization);
+            }
             let ok = self.options.verbose && !matches!(op, ClientOp::Ping | ClientOp::Pong);
             match op {
                 ClientOp::Connect(options) => {
+                    self.authenticate(&options)?;
                     self.client.echo.store(options.echo, Ordering::Relaxed);
                     if let Some(name) = &options.name {
                         debug!("Client {} is {name:?}", self.client.id);
@@ -473,9 +576,29 @@ impl Connection {
                     wbuf.extend_from_slice(b"PONG\r\n");
                 }
                 ClientOp::Pong => self.pings_out = 0,
+                ClientOp::Pub(msg) if !self.may_publish(&msg.subject) => {
+                    wbuf.extend_from_slice(
+                        format!(
+                            "-ERR 'Permissions Violation for Publish to \"{}\"'\r\n",
+                            String::from_utf8_lossy(&msg.subject)
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
                 ClientOp::Pub(msg) => {
                     let no_responders = self.options.no_responders && self.options.headers;
                     self.broker.publish(msg, self.client.id, no_responders, 0);
+                }
+                ClientOp::Sub { subject, .. } if !self.may_subscribe(&subject) => {
+                    wbuf.extend_from_slice(
+                        format!(
+                            "-ERR 'Permissions Violation for Subscription to \"{}\"'\r\n",
+                            String::from_utf8_lossy(&subject)
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
                 }
                 ClientOp::Sub {
                     subject,
@@ -491,6 +614,45 @@ impl Connection {
         Ok(())
     }
 
+    fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
+        if !self.broker.auth.required() {
+            return Ok(());
+        }
+        let creds = Credentials {
+            user: options.user.as_deref(),
+            password: options.pass.as_ref().map(|s| s.0.as_str()),
+            token: options.auth_token.as_ref().map(|s| s.0.as_str()),
+            certificate: &self.certificate,
+        };
+        match self.broker.auth.authenticate(&creds) {
+            Ok(user) => {
+                self.deny = user.as_ref().and_then(|u| deny_list(u));
+                if let Some(user) = &user {
+                    debug!("Client {} authenticated as {:?}", self.client.id, user.name);
+                }
+                self.user = user;
+                self.authenticated = true;
+                Ok(())
+            }
+            Err(_) => {
+                info!(
+                    "Client {} failed to authenticate as {:?}",
+                    self.client.id,
+                    options.user.as_deref().unwrap_or_default()
+                );
+                Err(ConnectionError::Authorization)
+            }
+        }
+    }
+
+    fn may_publish(&self, subject: &[u8]) -> bool {
+        self.user.as_ref().is_none_or(|u| u.may_publish(subject))
+    }
+
+    fn may_subscribe(&self, subject: &[u8]) -> bool {
+        self.user.as_ref().is_none_or(|u| u.may_subscribe(subject))
+    }
+
     fn subscribe(&mut self, subject: Bytes, queue: Option<Bytes>, sid: Bytes) {
         let sub = Arc::new(Subscription {
             client: self.client.clone(),
@@ -498,6 +660,7 @@ impl Connection {
             queue,
             sid: sid.clone(),
             qos: 0,
+            deny: self.deny.clone(),
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
@@ -533,6 +696,12 @@ impl Connection {
             index.remove(&sub.subject, &sub);
         }
     }
+}
+
+/// Subjects a user must not receive, if any
+pub(crate) fn deny_list(user: &User) -> Option<Arc<Vec<Bytes>>> {
+    let deny = user.subscribe_deny();
+    (!deny.is_empty()).then(|| Arc::new(deny.iter().map(|d| Bytes::from(d.clone())).collect()))
 }
 
 #[cfg(test)]
@@ -649,7 +818,14 @@ mod tests {
     impl TestClient {
         async fn connect(broker: &Arc<Broker>) -> TestClient {
             let (client, server) = duplex(64 * 1024);
-            let task = tokio::spawn(broker.clone().serve_connection(server, "test".into()));
+            let id = broker.next_client_id();
+            let task = tokio::spawn(broker.clone().serve_connection(
+                server,
+                "test".into(),
+                id,
+                true,
+                Vec::new(),
+            ));
             let (reader, writer) = tokio::io::split(client);
             let mut client = TestClient {
                 reader: BufReader::new(reader),
@@ -692,6 +868,7 @@ mod tests {
             queue: queue.map(|q| Bytes::from_static(q.as_bytes())),
             sid: Bytes::from_static(b"1"),
             qos: 0,
+            deny: None,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });

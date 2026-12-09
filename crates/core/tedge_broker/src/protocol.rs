@@ -2,6 +2,7 @@
 //!
 //! See <https://docs.nats.io/reference/reference-protocols/nats-protocol>.
 
+use crate::security::Secret;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -48,6 +49,9 @@ pub(crate) struct ConnectOptions {
     #[serde(default = "default_echo")]
     pub echo: bool,
     pub name: Option<String>,
+    pub user: Option<String>,
+    pub pass: Option<Secret>,
+    pub auth_token: Option<Secret>,
 }
 
 fn default_echo() -> bool {

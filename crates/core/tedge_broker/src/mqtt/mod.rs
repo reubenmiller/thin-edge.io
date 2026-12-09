@@ -16,6 +16,12 @@ mod topic;
 
 use crate::jetstream::api::subject_matches;
 use crate::protocol::Message;
+use crate::security::certificate_identities;
+use crate::security::Authenticator;
+use crate::security::Credentials;
+use crate::security::Tls;
+use crate::security::User;
+use crate::server::deny_list;
 use crate::server::Broker;
 use crate::server::ClientHandle;
 use crate::server::Outbound;
@@ -83,6 +89,8 @@ pub(crate) struct Mqtt {
     dirty: AtomicBool,
     /// Closes every connection without publishing wills, on shutdown
     stopping: CancellationToken,
+    tls: Option<Tls>,
+    auth: Authenticator,
 }
 
 #[derive(Clone)]
@@ -102,6 +110,10 @@ enum Slot {
 
 struct Session {
     client_id: String,
+    /// The user of the current connection; `None` means no restrictions
+    user: Option<Arc<User>>,
+    /// Subjects the user may not receive, given to its subscriptions
+    deny: Option<Arc<Vec<Bytes>>>,
     /// Not a clean session: kept, and saved, after the client disconnects
     persistent: bool,
     handle: Arc<ClientHandle>,
@@ -167,6 +179,8 @@ impl Mqtt {
         broker: Arc<Broker>,
         state_file: Option<Utf8PathBuf>,
         autosave: Duration,
+        tls: Option<Tls>,
+        auth: Authenticator,
     ) -> Arc<Self> {
         let max_packet = broker.config.max_payload + 65_536 + 16;
         let mqtt = Mqtt {
@@ -179,6 +193,8 @@ impl Mqtt {
             autosave,
             dirty: AtomicBool::new(false),
             stopping: CancellationToken::new(),
+            tls,
+            auth,
         };
         if let Some(path) = &mqtt.state_file {
             match Snapshot::load(path) {
@@ -373,7 +389,7 @@ impl Mqtt {
                     }
                     let mqtt = self.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = mqtt.serve_connection(stream).await {
+                        if let Err(e) = mqtt.serve_socket(stream).await {
                             debug!("MQTT client {peer} closed: {e}");
                         }
                     });
@@ -386,7 +402,29 @@ impl Mqtt {
         }
     }
 
-    async fn serve_connection<S>(self: Arc<Self>, stream: S) -> Result<(), MqttError>
+    /// Serves a TCP client, over TLS if it is configured
+    async fn serve_socket(self: Arc<Self>, stream: tokio::net::TcpStream) -> Result<(), MqttError> {
+        let Some(tls) = &self.tls else {
+            return self.serve_connection(stream, Vec::new()).await;
+        };
+        let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
+            .await
+            .map_err(|_| MqttError::NotConnected)??;
+        let identities = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|cert| certificate_identities(cert))
+            .unwrap_or_default();
+        self.serve_connection(stream, identities).await
+    }
+
+    async fn serve_connection<S>(
+        self: Arc<Self>,
+        stream: S,
+        certificate: Vec<String>,
+    ) -> Result<(), MqttError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -423,8 +461,36 @@ impl Mqtt {
             }
             connect.client_id = format!("tedge-{:016x}", fastrand::u64(..));
         }
+        // nats-server takes the password as the token when there is no user name.
+        let password = connect.password.as_ref().map(|p| p.0.as_str());
+        let creds = Credentials {
+            user: connect.username.as_deref(),
+            password,
+            token: password.filter(|_| connect.username.is_none()),
+            certificate: &certificate,
+        };
+        let user = match self.auth.authenticate(&creds) {
+            Ok(user) => user,
+            Err(_) => {
+                info!(
+                    "MQTT client {:?} failed to authenticate as {:?}",
+                    connect.client_id,
+                    connect.username.as_deref().unwrap_or_default()
+                );
+                codec::encode_connack(&mut wbuf, false, codec::CONNACK_NOT_AUTHORIZED);
+                writer.write_all(&wbuf).await?;
+                return Ok(());
+            }
+        };
         let will = match connect.will.take() {
             Some(will) => match topic::topic_to_subject(&will.topic) {
+                Ok(subject) if !may_publish(&user, &subject) => {
+                    warn!(
+                        "Ignoring the will of MQTT client {}: not allowed to publish to it",
+                        connect.client_id
+                    );
+                    None
+                }
                 Ok(subject) => Some((will, subject)),
                 Err(e) => {
                     warn!(
@@ -440,6 +506,8 @@ impl Mqtt {
         let conn = self.broker.next_client_id();
         let kick = CancellationToken::new();
         let (mut session, present) = self.take_session(&connect, conn, &kick).await;
+        session.deny = user.as_ref().and_then(|u| deny_list(u));
+        session.user = user;
         self.set_persistent_filters(&session);
         debug!(
             "MQTT client {:?} connected (clean session: {}, resumed: {present})",
@@ -551,15 +619,24 @@ impl Mqtt {
             Packet::Connect(_) => return Err(MqttError::Reconnect),
             Packet::Publish(publish) => {
                 let subject = topic::topic_to_subject(&publish.topic)?;
+                // MQTT 3.1.1 cannot refuse a publish: like mosquitto, the
+                // broker acknowledges it and drops it.
+                let allowed = may_publish(&session.user, &subject);
+                if !allowed {
+                    debug!("Dropping a publish to {subject:?}: not allowed");
+                }
                 match publish.qos {
-                    0 => self.route(&publish, subject, session.handle.id),
+                    0 if allowed => self.route(&publish, subject, session.handle.id),
+                    0 => {}
                     1 => {
-                        self.route(&publish, subject, session.handle.id);
+                        if allowed {
+                            self.route(&publish, subject, session.handle.id);
+                        }
                         codec::encode_ack(wbuf, Reply::PubAck, publish.pid);
                     }
                     _ => {
                         // Routed once; a resent duplicate is only acknowledged.
-                        if session.incoming_qos2.insert(publish.pid) {
+                        if session.incoming_qos2.insert(publish.pid) && allowed {
                             self.route(&publish, subject, session.handle.id);
                         }
                         codec::encode_ack(wbuf, Reply::PubRec, publish.pid);
@@ -584,6 +661,12 @@ impl Mqtt {
                 let mut granted = Vec::new();
                 for (filter, qos) in filters {
                     match topic::filter_to_subjects(&filter) {
+                        Ok(subjects)
+                            if !subjects.iter().all(|s| may_subscribe(&session.user, s)) =>
+                        {
+                            debug!("Refusing subscription to {filter:?}: not allowed");
+                            codes.push(codec::SUBACK_FAILURE);
+                        }
                         Ok(subjects) => {
                             let qos = qos.min(2);
                             session.subscribe(&self.broker, filter, &subjects, qos);
@@ -754,11 +837,21 @@ impl Mqtt {
     }
 }
 
+fn may_publish(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
+    user.as_ref().is_none_or(|u| u.may_publish(subject))
+}
+
+fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
+    user.as_ref().is_none_or(|u| u.may_subscribe(subject))
+}
+
 impl Session {
     fn new(broker: &Broker, client_id: String, persistent: bool) -> Session {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         Session {
             client_id,
+            user: None,
+            deny: None,
             persistent,
             handle: ClientHandle::new(broker.next_client_id(), tx, true),
             rx,
@@ -774,7 +867,7 @@ impl Session {
         self.unsubscribe(broker, &filter);
         let subs: Vec<Arc<Subscription>> = subjects
             .iter()
-            .map(|s| Subscription::new(self.handle.clone(), s.clone(), qos))
+            .map(|s| Subscription::new(self.handle.clone(), s.clone(), qos, self.deny.clone()))
             .collect();
         for sub in &subs {
             broker.add_subscription(sub);
@@ -945,6 +1038,8 @@ mod tests {
             Broker::new(BrokerConfig::default()),
             None,
             Duration::from_secs(1),
+            None,
+            Authenticator::open(),
         );
         let mut first = TestClient::connect(&mqtt, "dev", false).await;
         first.read().await;
@@ -968,6 +1063,8 @@ mod tests {
             Broker::new(BrokerConfig::default()),
             None,
             Duration::from_secs(1),
+            None,
+            Authenticator::open(),
         );
         let mut v5 = TestClient::open(&mqtt);
         v5.send(&[
@@ -990,6 +1087,8 @@ mod tests {
             Broker::new(BrokerConfig::default()),
             Some(state.to_owned()),
             Duration::from_secs(1),
+            None,
+            Authenticator::open(),
         )
     }
 
@@ -1014,7 +1113,7 @@ mod tests {
             let (client, server) = duplex(64 * 1024);
             let mqtt = mqtt.clone();
             tokio::spawn(async move {
-                let _ = mqtt.serve_connection(server).await;
+                let _ = mqtt.serve_connection(server, Vec::new()).await;
             });
             TestClient {
                 stream: client,

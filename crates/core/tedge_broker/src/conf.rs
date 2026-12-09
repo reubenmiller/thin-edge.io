@@ -1,0 +1,290 @@
+//! Parser for the nats-server configuration file format
+//!
+//! The format is a relaxed JSON: keys and values separated by `:`, `=` or
+//! whitespace, entries separated by newlines, commas or semicolons, `{}` maps,
+//! `[]` lists, quoted or bare strings, and `#` or `//` comments. Includes and
+//! variables are not supported.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    /// A string, number or boolean, as written, with its line number
+    Scalar(String, usize),
+    Map(Vec<(String, Value)>),
+    List(Vec<Value>),
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum SyntaxError {
+    #[error("Unbalanced braces in configuration")]
+    UnbalancedBraces,
+
+    #[error("Syntax error on line {line}: {message}")]
+    Syntax { line: usize, message: &'static str },
+}
+
+impl Value {
+    /// The line of a scalar, or 0
+    pub fn line(&self) -> usize {
+        match self {
+            Value::Scalar(_, line) => *line,
+            _ => 0,
+        }
+    }
+}
+
+/// Parses a whole configuration file into its top-level entries
+pub(crate) fn parse(text: &str) -> Result<Vec<(String, Value)>, SyntaxError> {
+    let mut parser = Parser {
+        chars: text.chars().collect(),
+        pos: 0,
+        line: 1,
+    };
+    let entries = parser.entries(None)?;
+    Ok(entries)
+}
+
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+    line: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += 1;
+        if c == '\n' {
+            self.line += 1;
+        }
+        Some(c)
+    }
+
+    fn error(&self, message: &'static str) -> SyntaxError {
+        SyntaxError::Syntax {
+            line: self.line,
+            message,
+        }
+    }
+
+    fn skip_comment(&mut self) -> bool {
+        let starts =
+            self.peek() == Some('#') || (self.peek() == Some('/') && self.peek_at(1) == Some('/'));
+        if starts {
+            while self.peek().is_some_and(|c| c != '\n') {
+                self.bump();
+            }
+        }
+        starts
+    }
+
+    /// Skips whitespace and comments; with `separators`, also newlines,
+    /// commas and semicolons between entries
+    fn skip(&mut self, separators: bool) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\r') => {
+                    self.bump();
+                }
+                Some('\n' | ',' | ';') if separators => {
+                    self.bump();
+                }
+                Some('#' | '/') if self.skip_comment() => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// Entries up to `close` (or the end of the input at the top level)
+    fn entries(&mut self, close: Option<char>) -> Result<Vec<(String, Value)>, SyntaxError> {
+        let mut entries = Vec::new();
+        loop {
+            self.skip(true);
+            match self.peek() {
+                None if close.is_none() => return Ok(entries),
+                None => return Err(SyntaxError::UnbalancedBraces),
+                Some(c) if Some(c) == close => {
+                    self.bump();
+                    return Ok(entries);
+                }
+                Some('}' | ']') => return Err(SyntaxError::UnbalancedBraces),
+                Some(_) => {
+                    let key = self.key()?;
+                    self.skip(false);
+                    if matches!(self.peek(), Some(':' | '=')) {
+                        self.bump();
+                        self.skip(false);
+                    }
+                    let value = self.value()?;
+                    entries.push((key, value));
+                }
+            }
+        }
+    }
+
+    fn key(&mut self) -> Result<String, SyntaxError> {
+        if let Some(quote @ ('"' | '\'')) = self.peek() {
+            self.bump();
+            return self.quoted(quote);
+        }
+        let mut key = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() || matches!(c, ':' | '=' | '{' | '[' | ',' | ';' | '}') {
+                break;
+            }
+            key.push(c);
+            self.bump();
+        }
+        if key.is_empty() {
+            return Err(self.error("expected a key"));
+        }
+        Ok(key)
+    }
+
+    fn value(&mut self) -> Result<Value, SyntaxError> {
+        let line = self.line;
+        match self.peek() {
+            Some('{') => {
+                self.bump();
+                Ok(Value::Map(self.entries(Some('}'))?))
+            }
+            Some('[') => {
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    self.skip(true);
+                    match self.peek() {
+                        Some(']') => {
+                            self.bump();
+                            return Ok(Value::List(items));
+                        }
+                        None => return Err(SyntaxError::UnbalancedBraces),
+                        Some('}') => return Err(SyntaxError::UnbalancedBraces),
+                        Some(_) => items.push(self.value()?),
+                    }
+                }
+            }
+            Some(quote @ ('"' | '\'')) => {
+                self.bump();
+                Ok(Value::Scalar(self.quoted(quote)?, line))
+            }
+            Some('\n' | ',' | ';' | '}' | ']') | None => Err(self.error("missing value")),
+            Some(_) => {
+                let mut text = String::new();
+                while let Some(c) = self.peek() {
+                    if matches!(c, '\n' | ',' | ';' | '}' | ']') {
+                        break;
+                    }
+                    // A comment only starts after whitespace: `nats://host`
+                    // and `a#b` are values.
+                    let after_space = text.ends_with([' ', '\t']);
+                    if after_space && (c == '#' || (c == '/' && self.peek_at(1) == Some('/'))) {
+                        break;
+                    }
+                    text.push(c);
+                    self.bump();
+                }
+                Ok(Value::Scalar(text.trim_end().to_string(), line))
+            }
+        }
+    }
+
+    fn quoted(&mut self, quote: char) -> Result<String, SyntaxError> {
+        let mut text = String::new();
+        loop {
+            match self.bump() {
+                None | Some('\n') => return Err(self.error("unterminated string")),
+                Some('\\') if quote == '"' => match self.bump() {
+                    Some('n') => text.push('\n'),
+                    Some('t') => text.push('\t'),
+                    Some(c) => text.push(c),
+                    None => return Err(self.error("unterminated string")),
+                },
+                Some(c) if c == quote => return Ok(text),
+                Some(c) => text.push(c),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    fn s(text: &str, line: usize) -> Value {
+        Value::Scalar(text.to_string(), line)
+    }
+
+    #[test]
+    fn parses_maps_lists_and_scalars_with_any_separator() {
+        let text = r#"
+            listen: 127.0.0.1:4222   # comment
+            port = 4222; name "edge"
+            authorization {
+              users = [
+                {user: alice, password: "a b#c", permissions: {publish: ["x.>", 'y']}}
+                {user: bob} // another comment
+              ]
+            }
+            url: nats://host:4222
+        "#;
+        let entries = parse(text).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                ("listen".into(), s("127.0.0.1:4222", 2)),
+                ("port".into(), s("4222", 3)),
+                ("name".into(), s("edge", 3)),
+                (
+                    "authorization".into(),
+                    Value::Map(vec![(
+                        "users".into(),
+                        Value::List(vec![
+                            Value::Map(vec![
+                                ("user".into(), s("alice", 6)),
+                                ("password".into(), s("a b#c", 6)),
+                                (
+                                    "permissions".into(),
+                                    Value::Map(vec![(
+                                        "publish".into(),
+                                        Value::List(vec![s("x.>", 6), s("y", 6)])
+                                    )])
+                                ),
+                            ]),
+                            Value::Map(vec![("user".into(), s("bob", 7))]),
+                        ])
+                    )])
+                ),
+                ("url".into(), s("nats://host:4222", 10)),
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_unbalanced_braces_and_missing_values() {
+        assert_eq!(parse("a {\n b: 1\n"), Err(SyntaxError::UnbalancedBraces));
+        assert_eq!(parse("a: [1, 2"), Err(SyntaxError::UnbalancedBraces));
+        assert_eq!(
+            parse("a }"),
+            Err(SyntaxError::Syntax {
+                line: 1,
+                message: "missing value"
+            })
+        );
+        assert_eq!(
+            parse("a: \"open\nb: 1"),
+            Err(SyntaxError::Syntax {
+                line: 2,
+                message: "unterminated string"
+            })
+        );
+    }
+}

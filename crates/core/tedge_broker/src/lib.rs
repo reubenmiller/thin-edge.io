@@ -3,12 +3,14 @@
 //! This is a feasibility spike: core NATS (publish/subscribe, wildcards,
 //! queue groups, request/reply, headers, no-responders) and JetStream
 //! (streams, consumers, key/value), and MQTT 3.1.1 on the same subjects.
-//! No authentication or TLS yet.
+//! TLS, users, tokens and permissions follow nats-server.
 
+mod conf;
 mod config;
 mod jetstream;
 mod mqtt;
 mod protocol;
+mod security;
 mod server;
 pub mod store;
 mod sublist;
@@ -65,7 +67,7 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("Failed to listen on {}", config.listen))?;
-    let mqtt_listener = match config.mqtt {
+    let mqtt_listener = match config.mqtt.as_ref().map(|m| m.listen) {
         Some(addr) => Some(
             TcpListener::bind(addr)
                 .await
@@ -75,7 +77,37 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     };
     let shutdown = CancellationToken::new();
     let js_config = config.jetstream.clone();
-    let broker = server::Broker::new(config);
+    let tls = config
+        .tls
+        .as_ref()
+        .map(security::Tls::load)
+        .transpose()
+        .context("Invalid tls configuration")?;
+    let auth = security::Authenticator::new(
+        config.auth.as_ref(),
+        config.no_auth_user.as_deref(),
+        tls.as_ref().is_some_and(|t| t.map_to_user),
+    )
+    .context("Invalid authorization configuration")?;
+    let mqtt_security = match &config.mqtt {
+        Some(mqtt) => {
+            let tls = mqtt
+                .tls
+                .as_ref()
+                .map(security::Tls::load)
+                .transpose()
+                .context("Invalid mqtt.tls configuration")?;
+            let auth = security::Authenticator::new(
+                mqtt.auth.as_ref().or(config.auth.as_ref()),
+                config.no_auth_user.as_deref(),
+                tls.as_ref().is_some_and(|t| t.map_to_user),
+            )
+            .context("Invalid mqtt.authorization configuration")?;
+            Some((tls, auth))
+        }
+        None => None,
+    };
+    let broker = server::Broker::with_security(config, tls, auth);
     let engine = match js_config {
         Some(js_config) => {
             let router: Arc<dyn jetstream::Router> = broker.clone();
@@ -95,11 +127,13 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|js| js.sync_interval)
         .unwrap_or(std::time::Duration::from_secs(1));
-    let mqtt = mqtt_listener.map(|listener| {
-        let mqtt = mqtt::Mqtt::new(broker.clone(), mqtt_state, mqtt_autosave);
-        let task = tokio::spawn(mqtt.clone().serve(listener, shutdown.clone()));
-        (mqtt, task)
-    });
+    let mqtt = mqtt_listener
+        .zip(mqtt_security)
+        .map(|(listener, (tls, auth))| {
+            let mqtt = mqtt::Mqtt::new(broker.clone(), mqtt_state, mqtt_autosave, tls, auth);
+            let task = tokio::spawn(mqtt.clone().serve(listener, shutdown.clone()));
+            (mqtt, task)
+        });
 
     wait_for_termination().await?;
     shutdown.cancel();

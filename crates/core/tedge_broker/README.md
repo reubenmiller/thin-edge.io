@@ -16,9 +16,47 @@ that has JetStream persistence and replay, and MQTT for existing clients. It sup
 - key/value buckets through the standard client libraries (they are built on the above)
 - MQTT 3.1.1 (and 3.1) on the same subjects: QoS 0, 1 and 2, retained messages,
   wills, persistent sessions, keep alive, and session takeover by client id
+- TLS (rustls) on both listeners, client certificates (`verify`), users picked by
+  client certificate (`verify_and_map`), users with passwords, a token,
+  `no_auth_user`, and publish/subscribe permissions, as in nats-server
 
-Not implemented: MQTT 5, authentication, TLS, websockets, monitoring, mirrors and sources,
-rollup headers, interest retention, flow control, object store, clustering.
+Not implemented: MQTT 5, websockets, hashed (bcrypt) passwords, NKEYs and JWTs, accounts,
+monitoring, mirrors and sources, rollup headers, interest retention, flow control,
+object store, clustering.
+
+## TLS and authorization
+
+The `tls` and `authorization` blocks follow nats-server. An `mqtt` block can have
+its own `tls`, and its own `authorization`; without one, MQTT clients use the
+broker's users.
+
+```
+tls {
+  cert_file: "/etc/tedge/device-local-certs/server.pem"
+  key_file: "/etc/tedge/device-local-certs/server.key"
+  ca_file: "/etc/tedge/device-local-certs/ca.pem"
+  verify_and_map: true          # the client certificate picks the user
+}
+authorization {
+  users = [
+    {user: "CN=tedge-agent"}    # matched against the certificate subject
+    {user: device, password: "...", permissions: {
+      publish: {allow: ["te.>"], deny: ["te.device.main.service.>"]}
+      subscribe: ["te", "te.>", "_INBOX.>"]
+    }}
+  ]
+}
+no_auth_user: device             # clients without credentials
+```
+
+- With `verify_and_map`, a user's name is matched against the certificate's
+  e-mail and DNS subject alternative names, then its subject (`CN=alice,O=Acme`).
+- Permissions are NATS subjects. MQTT `te/#` is the two subjects `te` and `te.>`,
+  so both must be allowed to subscribe to it.
+- NATS clients get `-ERR 'Permissions Violation ...'` for a denied publish or
+  subscription. MQTT clients get SUBACK failure (0x80) for a denied
+  subscription, and a denied publish is acknowledged and dropped, as mosquitto does.
+- Passwords are compared in plain text, so keep the configuration file readable only by the broker.
 
 ## MQTT
 
@@ -69,8 +107,9 @@ Any NATS client works against it, for example `nats sub '>'` and `nats pub te.de
 Configuration file keys that are read: `listen`, `host`, `port`, `server_name`,
 `max_payload`, in a `jetstream { }` block `store_dir` and `sync_interval`
 (`always`, or a duration such as `1s`; default `1s`), and in an `mqtt { }` block
-`listen`, `host` and `port` (default port 1883). MQTT is off without an `mqtt` block.
-Other keys are logged and ignored.
+`listen`, `host`, `port` (default 1883), `tls` and `authorization`. MQTT is off
+without an `mqtt` block. Top level `tls`, `authorization` and `no_auth_user` are
+described below. Other keys are logged and ignored.
 
 ```
 listen: 127.0.0.1:4222

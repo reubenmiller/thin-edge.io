@@ -1,6 +1,7 @@
 //! MQTT 3.1.1 packets (and the 3.1 CONNECT variant), parsed from and
 //! written to byte buffers
 
+use crate::security::Secret;
 use bytes::Buf;
 use bytes::BufMut;
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use bytes::BytesMut;
 pub(crate) const CONNACK_ACCEPTED: u8 = 0;
 pub(crate) const CONNACK_BAD_PROTOCOL: u8 = 1;
 pub(crate) const CONNACK_BAD_CLIENT_ID: u8 = 2;
+pub(crate) const CONNACK_NOT_AUTHORIZED: u8 = 5;
 pub(crate) const SUBACK_FAILURE: u8 = 0x80;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub(crate) struct Connect {
     pub keep_alive: u16,
     pub will: Option<Publish>,
     pub username: Option<String>,
+    pub password: Option<Secret>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +186,10 @@ fn connect(body: &mut Bytes) -> Result<Connect, CodecError> {
     if flags & 0x80 == 0x80 {
         connect.username = Some(string(body, P)?);
     }
-    // The password (flag 0x40) is not checked: there is no authentication yet.
+    if flags & 0x40 == 0x40 {
+        let password = string_bytes(body, P)?;
+        connect.password = Some(Secret(String::from_utf8_lossy(&password).into_owned()));
+    }
     Ok(connect)
 }
 
@@ -327,6 +333,7 @@ mod tests {
                     pid: 0,
                 }),
                 username: Some("user".into()),
+                password: None,
             })]
         );
     }

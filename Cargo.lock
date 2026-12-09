@@ -5826,6 +5826,7 @@ dependencies = [
  "crc32fast",
  "fastrand",
  "pretty_assertions",
+ "rustls",
  "serde",
  "serde_json",
  "tedge_config",
@@ -5834,8 +5835,10 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]
