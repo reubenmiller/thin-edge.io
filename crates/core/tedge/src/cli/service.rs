@@ -1,3 +1,5 @@
+use crate::cli::common::is_run_all_active;
+use crate::cli::common::RUN_ALL_SERVICE;
 use crate::command::BuildCommand;
 use crate::command::Command;
 use crate::log::MaybeFancy;
@@ -135,7 +137,7 @@ impl ServiceActionCommand {
             _ if service_type == DEFAULT_SERVICE_TYPE
                 || service_type == config.service.type_or_default() =>
             {
-                self.run_init_system_action(config.root_dir()).await
+                self.run_init_system_action(config).await
             }
             Ok(None) => {
                 let dirs: Vec<&str> = self.plugin_paths.iter().map(|dir| dir.as_str()).collect();
@@ -148,12 +150,43 @@ impl ServiceActionCommand {
         }
     }
 
-    async fn run_init_system_action(
-        &self,
-        config_root: &Utf8Path,
-    ) -> Result<(), ServiceActionError> {
+    async fn run_init_system_action(&self, config: &TEdgeConfig) -> Result<(), ServiceActionError> {
+        let config_root = config.root_dir();
         let service_manager = service_manager(config_root)?;
-        let service = SystemService::new(self.service_name.as_str());
+        let mut service = SystemService::new(self.service_name.as_str());
+
+        if let Some(run_all_action) = RunAllAction::of(&self.action, &self.service_name) {
+            if is_run_all_active(&*service_manager).await {
+                match run_all_action {
+                    RunAllAction::OnRunAllService => {
+                        eprintln!(
+                            "Info: {} runs inside the {RUN_ALL_SERVICE} service (tedge run all); \
+                            running '{}' on {RUN_ALL_SERVICE} instead",
+                            self.service_name, self.action
+                        );
+                        service = SystemService::new(RUN_ALL_SERVICE);
+                    }
+                    RunAllAction::RestartMappers => {
+                        eprintln!(
+                            "Info: {} runs inside the {RUN_ALL_SERVICE} service (tedge run all); \
+                            restarting its mappers",
+                            self.service_name
+                        );
+                        return restart_run_all_mappers(config);
+                    }
+                    RunAllAction::NotSupported => {
+                        return Err(ServiceActionError::NotSupported(format!(
+                            "{name} runs inside the {RUN_ALL_SERVICE} service (tedge run all), \
+                            with the other thin-edge.io components: '{action}' is not supported for {name} alone, \
+                            as it would also act on the other components. \
+                            Run '{action}' on the {RUN_ALL_SERVICE} service to act on all of them",
+                            name = self.service_name,
+                            action = self.action,
+                        )));
+                    }
+                }
+            }
+        }
 
         let exec_command = service_manager
             .action_command(self.action.as_str(), service)
@@ -282,6 +315,69 @@ impl ServiceActionCommand {
         }
         Ok(None)
     }
+}
+
+/// How an action on a thin-edge.io component is run when the component runs inside `tedge run all`
+///
+/// The per-component services conflict with the [RUN_ALL_SERVICE]:
+/// starting one of them would stop all the components running in `tedge run all`.
+#[derive(Debug, PartialEq, Eq)]
+enum RunAllAction {
+    /// Run the same action on the [RUN_ALL_SERVICE]
+    OnRunAllService,
+    /// Restart the mappers of `tedge run all` with SIGUSR1, leaving the agent running
+    RestartMappers,
+    /// The action cannot be applied to a single component
+    NotSupported,
+}
+
+impl RunAllAction {
+    /// Returns how to run the action under `tedge run all`, or `None` if the service is not run by `tedge run all`
+    fn of(action: &ActionName, service_name: &ServiceName) -> Option<Self> {
+        let name = service_name.as_str();
+        let name = name.strip_suffix(".service").unwrap_or(name);
+        let is_mapper = name.starts_with("tedge-mapper-");
+        if !is_mapper && name != tedge_agent::AGENT_NAME {
+            return None;
+        }
+
+        Some(match action.as_str() {
+            // A restart of the whole process would also stop the agent running the service_control workflow,
+            // which would run the action again when it resumes
+            "restart" if is_mapper => RunAllAction::RestartMappers,
+            "restart" | "start" | "is_active" => RunAllAction::OnRunAllService,
+            _ => RunAllAction::NotSupported,
+        })
+    }
+}
+
+/// Restarts the mappers of the `tedge run all` process with SIGUSR1,
+/// the process being found from the agent lock file it holds
+fn restart_run_all_mappers(config: &TEdgeConfig) -> Result<(), ServiceActionError> {
+    let lock_file = config
+        .run
+        .path
+        .join("lock")
+        .join(format!("{}.lock", tedge_agent::AGENT_NAME));
+    let not_found = |reason: String| {
+        ServiceActionError::NotSupported(format!(
+            "Cannot find the {RUN_ALL_SERVICE} run all process to restart its mappers: {reason}. \
+            Restart the {RUN_ALL_SERVICE} service instead"
+        ))
+    };
+    let pid = std::fs::read_to_string(&lock_file)
+        .map_err(|err| not_found(format!("failed to read {lock_file}: {err}")))?;
+    let pid: i32 = pid
+        .trim()
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| not_found(format!("{lock_file} holds no process id")))?;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGUSR1,
+    )
+    .map_err(|err| not_found(format!("failed to signal the process {pid}: {err}")))
 }
 
 /// The failure of `execute_with_timeout`, which each caller reports with its own `ServiceActionError`
@@ -524,7 +620,7 @@ disable = ["/bin/true", "{}"]
 
         let cmd = command("is_active", "nginx", "service");
         let err = cmd
-            .run_init_system_action(config_dir.path())
+            .run_init_system_action(&test_config(&config_dir))
             .await
             .unwrap_err();
 
@@ -608,7 +704,7 @@ is_active = ["/bin/true", "{}"]
 
         let err = tokio::time::timeout(
             Duration::from_secs(10),
-            cmd.run_init_system_action(config_dir.path()),
+            cmd.run_init_system_action(&test_config(&config_dir)),
         )
         .await
         .expect("the init system command to be terminated on timeout")
@@ -751,7 +847,9 @@ is_active = ["/bin/true", "{}"]
         let done = init_system(&config_dir);
 
         let cmd = command("reload", "nginx", "service");
-        cmd.run_init_system_action(config_dir.path()).await.unwrap();
+        cmd.run_init_system_action(&test_config(&config_dir))
+            .await
+            .unwrap();
 
         assert!(Utf8PathBuf::from(format!("{done}.reload.nginx")).exists());
     }
@@ -763,7 +861,7 @@ is_active = ["/bin/true", "{}"]
 
         let cmd = command("pause", "collectd", "service");
         let err = cmd
-            .run_init_system_action(config_dir.path())
+            .run_init_system_action(&test_config(&config_dir))
             .await
             .unwrap_err();
 
@@ -785,7 +883,7 @@ is_active = ["/bin/true", "{}"]
 
         let cmd = command(key, "nginx", "service");
         let err = cmd
-            .run_init_system_action(config_dir.path())
+            .run_init_system_action(&test_config(&config_dir))
             .await
             .unwrap_err();
 
@@ -935,6 +1033,135 @@ is_active = ["/bin/true", "{}"]
         assert_eq!(types, expected);
     }
 
+    #[test_case("restart", "tedge-mapper-c8y", Some(RunAllAction::RestartMappers))]
+    #[test_case(
+        "restart",
+        "tedge-mapper-c8y@prod.service",
+        Some(RunAllAction::RestartMappers)
+    )]
+    #[test_case("restart", "tedge-agent", Some(RunAllAction::OnRunAllService))]
+    #[test_case("restart", "tedge-agent.service", Some(RunAllAction::OnRunAllService))]
+    #[test_case("start", "tedge-mapper-collectd", Some(RunAllAction::OnRunAllService))]
+    #[test_case("is_active", "tedge-mapper-aws", Some(RunAllAction::OnRunAllService))]
+    #[test_case("stop", "tedge-mapper-c8y", Some(RunAllAction::NotSupported))]
+    #[test_case("disable", "tedge-agent", Some(RunAllAction::NotSupported))]
+    #[test_case("reload", "tedge-agent", Some(RunAllAction::NotSupported))]
+    #[test_case("restart", "tedge", None)]
+    #[test_case("restart", "tedge-broker", None)]
+    #[test_case("stop", "collectd", None)]
+    fn the_components_of_run_all_are_acted_on_through_run_all(
+        action: &str,
+        service_name: &str,
+        expected: Option<RunAllAction>,
+    ) {
+        assert_eq!(
+            RunAllAction::of(&action.parse().unwrap(), &service_name.parse().unwrap()),
+            expected
+        );
+    }
+
+    #[test_case("restart", "tedge-agent", "restart.tedge")]
+    #[test_case("start", "tedge-mapper-c8y@prod", "start.tedge")]
+    #[tokio::test]
+    async fn an_action_on_a_component_of_an_active_run_all_is_run_on_the_tedge_service(
+        action: &str,
+        service_name: &str,
+        expected: &str,
+    ) {
+        let config_dir = TempTedgeDir::new();
+        let done = init_system_with_active(&config_dir, "tedge");
+
+        let cmd = command(action, service_name, "service");
+        cmd.run_init_system_action(&test_config(&config_dir))
+            .await
+            .unwrap();
+
+        assert!(Utf8PathBuf::from(format!("{done}.{expected}")).exists());
+        assert!(!Utf8PathBuf::from(format!("{done}.{action}.{service_name}")).exists());
+    }
+
+    #[tokio::test]
+    async fn an_action_on_a_component_without_run_all_is_run_on_the_component_service() {
+        let config_dir = TempTedgeDir::new();
+        let done = init_system_with_active(&config_dir, "none");
+
+        let cmd = command("restart", "tedge-agent", "service");
+        cmd.run_init_system_action(&test_config(&config_dir))
+            .await
+            .unwrap();
+
+        assert!(Utf8PathBuf::from(format!("{done}.restart.tedge-agent")).exists());
+        assert!(!Utf8PathBuf::from(format!("{done}.restart.tedge")).exists());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_component_of_an_active_run_all_is_not_supported() {
+        let config_dir = TempTedgeDir::new();
+        let done = init_system_with_active(&config_dir, "tedge");
+
+        let cmd = command("stop", "tedge-mapper-c8y", "service");
+        let err = cmd
+            .run_init_system_action(&test_config(&config_dir))
+            .await
+            .unwrap_err();
+
+        assert_matches!(err, ServiceActionError::NotSupported(_));
+        assert!(!Utf8PathBuf::from(format!("{done}.stop.tedge-mapper-c8y")).exists());
+        assert!(!Utf8PathBuf::from(format!("{done}.stop.tedge")).exists());
+    }
+
+    #[tokio::test]
+    async fn restarting_a_mapper_of_an_active_run_all_signals_the_run_all_process() {
+        let config_dir = TempTedgeDir::new();
+        let done = init_system_with_active(&config_dir, "tedge");
+        // A process standing for `tedge run all`, which the default action of SIGUSR1 terminates
+        let mut run_all = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let run_dir = config_dir.dir("run");
+        run_dir
+            .dir("lock")
+            .file("tedge-agent.lock")
+            .with_raw_content(&run_all.id().to_string());
+        let config = TEdgeConfig::load_toml_str_with_root_dir(
+            config_dir.path(),
+            &format!("run.path = \"{}\"", run_dir.path()),
+        );
+
+        let cmd = command("restart", "tedge-mapper-c8y", "service");
+        let result = cmd.run_init_system_action(&config).await;
+        let status = run_all.wait().unwrap();
+
+        result.unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(nix::sys::signal::Signal::SIGUSR1 as i32)
+        );
+        assert!(!Utf8PathBuf::from(format!("{done}.restart.tedge")).exists());
+        assert!(!Utf8PathBuf::from(format!("{done}.restart.tedge-mapper-c8y")).exists());
+    }
+
+    #[tokio::test]
+    async fn restarting_a_mapper_of_run_all_without_its_lock_file_is_not_supported() {
+        let config_dir = TempTedgeDir::new();
+        init_system_with_active(&config_dir, "tedge");
+        let run_dir = config_dir.dir("run");
+        let config = TEdgeConfig::load_toml_str_with_root_dir(
+            config_dir.path(),
+            &format!("run.path = \"{}\"", run_dir.path()),
+        );
+
+        let cmd = command("restart", "tedge-mapper-c8y", "service");
+        let err = cmd.run_init_system_action(&config).await.unwrap_err();
+
+        assert_matches!(err, ServiceActionError::NotSupported(_));
+        assert!(
+            err.to_string().contains("Restart the tedge service"),
+            "{err}"
+        );
+    }
+
     fn command(action: &str, service_name: &str, service_type: &str) -> ServiceActionCommand {
         ServiceActionCommand {
             action: action.parse().unwrap(),
@@ -960,6 +1187,30 @@ esac
 "#,
         );
         plugin
+    }
+
+    fn test_config(config_dir: &TempTedgeDir) -> TEdgeConfig {
+        TEdgeConfig::load_toml_str_with_root_dir(config_dir.path(), "")
+    }
+
+    /// Like [init_system], with only the given service reported as active
+    fn init_system_with_active(config_dir: &TempTedgeDir, active: &str) -> Utf8PathBuf {
+        let done = init_system(config_dir);
+        let system_toml = config_dir.path().join("system.toml");
+        let content = std::fs::read_to_string(&system_toml).unwrap();
+        let content = content
+            .lines()
+            .map(|line| {
+                if line.starts_with("is_active") {
+                    format!(r#"is_active = ["/bin/sh", "-c", "test {{}} = {active}"]"#)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&system_toml, content).unwrap();
+        done
     }
 
     fn init_system(config_dir: &TempTedgeDir) -> Utf8PathBuf {

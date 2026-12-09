@@ -259,8 +259,15 @@ enable_start_service() {
     fi
 }
 
-# Enable the service only if systemctl is available
-if command -v systemctl >/dev/null; then
+# Returns true when the components run in one process with `tedge run all` (tedge.service).
+# The per-component services conflict with tedge.service: starting one would stop all the components.
+run_all_enabled() {
+    systemctl is-enabled --quiet tedge.service >/dev/null 2>&1 \
+        || systemctl is-active --quiet tedge.service >/dev/null 2>&1
+}
+
+# Enable the service only if systemctl is available, and the components do not run in tedge.service
+if command -v systemctl >/dev/null && ! run_all_enabled; then
     ### Enable the service if the device is connected to c8y cloud
     if [ -f "/etc/tedge/mosquitto-conf/c8y-bridge.conf" ]; then
         enable_start_service tedge-mapper-c8y.service
