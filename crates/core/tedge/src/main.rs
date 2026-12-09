@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
             let _ = c8y_remote_access_plugin::run(opt).await;
             Ok(())
         }
+        TEdgeOptMulticall::Component(Component::TedgeBroker(opt)) => tedge_broker::run(opt).await,
         TEdgeOptMulticall::Component(Component::TedgeWatchdog(opt)) => {
             tedge_watchdog::run(opt).await
         }

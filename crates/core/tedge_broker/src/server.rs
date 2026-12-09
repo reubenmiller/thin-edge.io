@@ -1,0 +1,612 @@
+//! Connection handling and message routing
+//!
+//! Each client connection is served by a single tokio task that reads client
+//! operations and writes outbound messages; there is no extra writer task, to
+//! keep the memory cost of an idle connection small. Messages are routed by
+//! pushing them into the bounded channel of each subscriber's connection task.
+
+use crate::config::BrokerConfig;
+use crate::protocol::encode_msg;
+use crate::protocol::ClientOp;
+use crate::protocol::ConnectOptions;
+use crate::protocol::Message;
+use crate::protocol::Parser;
+use crate::protocol::ProtocolError;
+use crate::protocol::NO_RESPONDERS_HEADER;
+use crate::sublist::Sublist;
+use bytes::Bytes;
+use bytes::BytesMut;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::Duration;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
+
+/// Messages queued for one client before it is disconnected as a slow consumer
+///
+/// The channel allocates its slots lazily, so a large bound costs nothing
+/// until a client actually falls behind.
+const OUTBOUND_QUEUE: usize = 65_536;
+
+/// Initial size of a connection's read buffer; it grows for large messages
+/// and shrinks back once drained, so idle connections stay small
+const READ_BUFFER: usize = 512;
+const SHRINK_ABOVE: usize = 16 * 1024;
+
+const PING_INTERVAL: Duration = Duration::from_secs(120);
+const MAX_PINGS_OUT: u32 = 2;
+
+pub(crate) struct Broker {
+    config: BrokerConfig,
+    server_id: String,
+    subs: RwLock<Sublist<Subscription>>,
+    next_client_id: AtomicU64,
+}
+
+pub(crate) struct Subscription {
+    client: Arc<ClientHandle>,
+    subject: Bytes,
+    queue: Option<Bytes>,
+    sid: Bytes,
+    delivered: AtomicU64,
+    /// Auto-unsubscribe after this many messages; 0 means no limit
+    max: AtomicU64,
+}
+
+pub(crate) struct ClientHandle {
+    id: u64,
+    tx: mpsc::Sender<Outbound>,
+    echo: AtomicBool,
+    closed: CancellationToken,
+}
+
+struct Outbound {
+    msg: Arc<Message>,
+    sid: Bytes,
+}
+
+impl Broker {
+    pub fn new(config: BrokerConfig) -> Arc<Self> {
+        Arc::new(Broker {
+            config,
+            server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
+            subs: RwLock::new(Sublist::default()),
+            next_client_id: AtomicU64::new(1),
+        })
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
+        info!(
+            target: "tedge-broker",
+            "Listening for NATS clients on {}",
+            listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string())
+        );
+        loop {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => accepted,
+                _ = shutdown.cancelled() => return,
+            };
+            match accepted {
+                Ok((stream, peer)) => {
+                    if let Err(e) = stream.set_nodelay(true) {
+                        debug!("Cannot set TCP_NODELAY for {peer}: {e}");
+                    }
+                    let broker = self.clone();
+                    tokio::spawn(async move {
+                        broker.serve_connection(stream, peer.to_string()).await;
+                    });
+                }
+                // Typically running out of file descriptors: keep serving the
+                // existing clients and retry shortly instead of exiting.
+                Err(e) => {
+                    warn!("Failed to accept a connection: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    pub async fn serve_connection<S>(self: Arc<Self>, stream: S, peer: String)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
+        let client = Arc::new(ClientHandle {
+            id,
+            tx,
+            echo: AtomicBool::new(true),
+            closed: CancellationToken::new(),
+        });
+        let mut conn = Connection {
+            broker: self.clone(),
+            client: client.clone(),
+            options: ConnectOptions::default(),
+            subs: HashMap::new(),
+            rx,
+            pings_out: 0,
+        };
+        debug!("Client {id} connected from {peer}");
+        match conn.run(stream).await {
+            Ok(()) => debug!("Client {id} ({peer}) disconnected"),
+            Err(e) => debug!("Client {id} ({peer}) closed: {e}"),
+        }
+        conn.remove_all_subscriptions();
+    }
+
+    fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool) {
+        let matches = self.subs.read().unwrap().matches(&msg.subject);
+        let msg = Arc::new(msg);
+        let mut delivered = 0usize;
+        let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
+
+        for sub in &matches {
+            if sub.client.id == from && !sub.client.echo.load(Ordering::Relaxed) {
+                continue;
+            }
+            match &sub.queue {
+                Some(queue) => groups.entry(queue).or_default().push(sub),
+                None => delivered += usize::from(self.deliver(sub, &msg)),
+            }
+        }
+        for members in groups.values() {
+            // One member of each queue group gets the message. Picking at
+            // random spreads the load without shared counters.
+            let start = fastrand::usize(..members.len());
+            let rotated = members[start..].iter().chain(&members[..start]);
+            for sub in rotated {
+                if self.deliver(sub, &msg) {
+                    delivered += 1;
+                    break;
+                }
+            }
+        }
+
+        if delivered == 0 && from_wants_no_responders {
+            if let Some(reply) = &msg.reply {
+                self.send_no_responders(reply.clone(), from);
+            }
+        }
+    }
+
+    /// Tells a requester that nobody is subscribed to the request subject
+    fn send_no_responders(&self, reply: Bytes, to: u64) {
+        let status = Arc::new(Message {
+            subject: reply,
+            reply: None,
+            headers: Some(Bytes::from_static(NO_RESPONDERS_HEADER)),
+            payload: Bytes::new(),
+        });
+        let matches = self.subs.read().unwrap().matches(&status.subject);
+        for sub in matches.iter().filter(|s| s.client.id == to) {
+            self.deliver(sub, &status);
+        }
+    }
+
+    /// Queues `msg` for one subscription; returns whether it was queued
+    fn deliver(&self, sub: &Arc<Subscription>, msg: &Arc<Message>) -> bool {
+        let max = sub.max.load(Ordering::Relaxed);
+        if max > 0 {
+            let n = sub.delivered.fetch_add(1, Ordering::Relaxed) + 1;
+            if n > max {
+                return false;
+            }
+            if n == max {
+                self.subs.write().unwrap().remove(&sub.subject, sub);
+            }
+        }
+        let out = Outbound {
+            msg: msg.clone(),
+            sid: sub.sid.clone(),
+        };
+        match sub.client.tx.try_send(out) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(
+                    "Client {} is a slow consumer ({OUTBOUND_QUEUE} messages pending); disconnecting",
+                    sub.client.id
+                );
+                sub.client.closed.cancel();
+                false
+            }
+            // The connection is closing; its subscriptions are being removed.
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn info(&self, client_id: u64) -> String {
+        let info = serde_json::json!({
+            "server_id": self.server_id,
+            "server_name": self.config.server_name,
+            "version": env!("CARGO_PKG_VERSION"),
+            "proto": 1,
+            "host": self.config.listen.ip().to_string(),
+            "port": self.config.listen.port(),
+            "headers": true,
+            "max_payload": self.config.max_payload,
+            "client_id": client_id,
+        });
+        format!("INFO {info}\r\n")
+    }
+}
+
+struct Connection {
+    broker: Arc<Broker>,
+    client: Arc<ClientHandle>,
+    options: ConnectOptions,
+    subs: HashMap<Bytes, Arc<Subscription>>,
+    rx: mpsc::Receiver<Outbound>,
+    pings_out: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ConnectionError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+
+    #[error("Stale Connection")]
+    Stale,
+
+    #[error("Slow Consumer")]
+    SlowConsumer,
+}
+
+impl Connection {
+    async fn run<S>(&mut self, stream: S) -> Result<(), ConnectionError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let parser = Parser {
+            max_payload: self.broker.config.max_payload,
+        };
+        let mut rbuf = BytesMut::with_capacity(READ_BUFFER);
+        let mut wbuf = BytesMut::new();
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+
+        writer
+            .write_all(self.broker.info(self.client.id).as_bytes())
+            .await?;
+
+        let result = loop {
+            if rbuf.capacity() - rbuf.len() < READ_BUFFER / 2 {
+                rbuf.reserve(READ_BUFFER.max(rbuf.len()));
+            }
+            tokio::select! {
+                read = reader.read_buf(&mut rbuf) => {
+                    if read? == 0 {
+                        break Ok(());
+                    }
+                    if let Err(e) = self.process(&parser, &mut rbuf, &mut wbuf) {
+                        wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
+                        break Err(e);
+                    }
+                    if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE {
+                        rbuf = BytesMut::with_capacity(READ_BUFFER);
+                    }
+                }
+                Some(out) = self.rx.recv() => {
+                    encode_msg(&mut wbuf, &out.msg, &out.sid);
+                    // Batch whatever else is already queued into the same write.
+                    while wbuf.len() < 64 * 1024 {
+                        let Ok(out) = self.rx.try_recv() else { break };
+                        encode_msg(&mut wbuf, &out.msg, &out.sid);
+                    }
+                }
+                _ = ping.tick() => {
+                    if self.pings_out >= MAX_PINGS_OUT {
+                        wbuf.extend_from_slice(b"-ERR 'Stale Connection'\r\n");
+                        break Err(ConnectionError::Stale);
+                    }
+                    self.pings_out += 1;
+                    wbuf.extend_from_slice(b"PING\r\n");
+                }
+                _ = self.client.closed.cancelled() => {
+                    wbuf.extend_from_slice(b"-ERR 'Slow Consumer'\r\n");
+                    break Err(ConnectionError::SlowConsumer);
+                }
+            }
+            if !wbuf.is_empty() {
+                writer.write_all(&wbuf).await?;
+                wbuf.clear();
+                if wbuf.capacity() > SHRINK_ABOVE {
+                    wbuf = BytesMut::new();
+                }
+            }
+        };
+
+        // Best effort: tell the client why it is being disconnected.
+        if !wbuf.is_empty() {
+            if let Err(e) = writer.write_all(&wbuf).await {
+                debug!(
+                    "Could not send the final error to client {}: {e}",
+                    self.client.id
+                );
+            }
+        }
+        result
+    }
+
+    fn process(
+        &mut self,
+        parser: &Parser,
+        rbuf: &mut BytesMut,
+        wbuf: &mut BytesMut,
+    ) -> Result<(), ConnectionError> {
+        while let Some(op) = parser.parse(rbuf)? {
+            let ok = self.options.verbose && !matches!(op, ClientOp::Ping | ClientOp::Pong);
+            match op {
+                ClientOp::Connect(options) => {
+                    self.client.echo.store(options.echo, Ordering::Relaxed);
+                    if let Some(name) = &options.name {
+                        debug!("Client {} is {name:?}", self.client.id);
+                    }
+                    self.options = options;
+                }
+                ClientOp::Ping => {
+                    // Clients flush with PING and expect every message already
+                    // routed to them, including their own publishes, to arrive
+                    // before the PONG.
+                    while let Ok(out) = self.rx.try_recv() {
+                        encode_msg(wbuf, &out.msg, &out.sid);
+                    }
+                    wbuf.extend_from_slice(b"PONG\r\n");
+                }
+                ClientOp::Pong => self.pings_out = 0,
+                ClientOp::Pub(msg) => {
+                    let no_responders = self.options.no_responders && self.options.headers;
+                    self.broker.publish(msg, self.client.id, no_responders);
+                }
+                ClientOp::Sub {
+                    subject,
+                    queue,
+                    sid,
+                } => self.subscribe(subject, queue, sid),
+                ClientOp::Unsub { sid, max } => self.unsubscribe(&sid, max),
+            }
+            if ok {
+                wbuf.extend_from_slice(b"+OK\r\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn subscribe(&mut self, subject: Bytes, queue: Option<Bytes>, sid: Bytes) {
+        let sub = Arc::new(Subscription {
+            client: self.client.clone(),
+            subject: subject.clone(),
+            queue,
+            sid: sid.clone(),
+            delivered: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+        });
+        self.broker
+            .subs
+            .write()
+            .unwrap()
+            .insert(&subject, sub.clone());
+        // A client reusing a sid replaces its earlier subscription.
+        if let Some(old) = self.subs.insert(sid, sub) {
+            self.broker.subs.write().unwrap().remove(&old.subject, &old);
+        }
+    }
+
+    fn unsubscribe(&mut self, sid: &Bytes, max: Option<u64>) {
+        let Some(sub) = self.subs.get(sid) else {
+            return;
+        };
+        if let Some(max) = max {
+            if sub.delivered.load(Ordering::Relaxed) < max {
+                sub.max.store(max, Ordering::Relaxed);
+                return;
+            }
+        }
+        if let Some(sub) = self.subs.remove(sid) {
+            self.broker.subs.write().unwrap().remove(&sub.subject, &sub);
+        }
+    }
+
+    fn remove_all_subscriptions(&mut self) {
+        let mut index = self.broker.subs.write().unwrap();
+        for (_, sub) in self.subs.drain() {
+            index.remove(&sub.subject, &sub);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::BufReader;
+    use tokio::io::DuplexStream;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn delivers_a_message_to_a_matching_subscriber() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut sub = TestClient::connect(&broker).await;
+        let mut publisher = TestClient::connect(&broker).await;
+
+        sub.send("SUB te.*.m 1\r\nPING\r\n").await;
+        sub.expect("PONG").await;
+        publisher.send("PUB te.main.m 2\r\n42\r\n").await;
+
+        sub.expect("MSG te.main.m 1 2").await;
+        sub.expect("42").await;
+    }
+
+    #[tokio::test]
+    async fn delivers_each_message_to_one_member_of_a_queue_group() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut receivers = Vec::new();
+        for id in 1..=3 {
+            let (sub, rx) = subscription(id, "jobs.*", Some("workers"));
+            broker
+                .subs
+                .write()
+                .unwrap()
+                .insert(&sub.subject.clone(), sub);
+            receivers.push(rx);
+        }
+        let (plain, mut plain_rx) = subscription(4, "jobs.>", None);
+        broker
+            .subs
+            .write()
+            .unwrap()
+            .insert(&plain.subject.clone(), plain);
+
+        for _ in 0..10 {
+            broker.publish(message("jobs.backup"), 99, false);
+        }
+
+        let to_group: usize = receivers.iter_mut().map(drain).sum();
+        assert_eq!(to_group, 10);
+        assert_eq!(drain(&mut plain_rx), 10);
+    }
+
+    #[tokio::test]
+    async fn answers_a_request_without_responders_with_status_503() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send("CONNECT {\"headers\":true,\"no_responders\":true}\r\nSUB _INBOX.x.* 1\r\nPUB svc _INBOX.x.1 0\r\n\r\n")
+            .await;
+        client.expect("HMSG _INBOX.x.1 1 16 16").await;
+        client.expect("NATS/1.0 503").await;
+    }
+
+    #[tokio::test]
+    async fn stops_delivering_after_the_auto_unsubscribe_limit() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send("SUB a 1\r\nUNSUB 1 1\r\nPUB a 1\r\nx\r\nPUB a 1\r\ny\r\nPING\r\n")
+            .await;
+        client.expect("MSG a 1 1").await;
+        client.expect("x").await;
+        client.expect("PONG").await;
+        assert_eq!(broker.subs.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn replies_with_an_error_to_an_unknown_operation() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client.send("HELLO\r\n").await;
+        client.expect("-ERR 'Unknown Protocol Operation'").await;
+    }
+
+    #[tokio::test]
+    async fn removes_subscriptions_when_a_client_disconnects() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client.send("SUB a 1\r\nSUB b 2\r\nPING\r\n").await;
+        client.expect("PONG").await;
+        assert_eq!(broker.subs.read().unwrap().len(), 2);
+
+        let TestClient {
+            reader,
+            writer,
+            task,
+        } = client;
+        drop((reader, writer));
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(broker.subs.read().unwrap().len(), 0);
+    }
+
+    struct TestClient {
+        reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
+        writer: tokio::io::WriteHalf<DuplexStream>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestClient {
+        async fn connect(broker: &Arc<Broker>) -> TestClient {
+            let (client, server) = duplex(64 * 1024);
+            let task = tokio::spawn(broker.clone().serve_connection(server, "test".into()));
+            let (reader, writer) = tokio::io::split(client);
+            let mut client = TestClient {
+                reader: BufReader::new(reader),
+                writer,
+                task,
+            };
+            let info = client.line().await;
+            assert!(info.starts_with("INFO {"), "{info}");
+            client
+        }
+
+        async fn send(&mut self, data: &str) {
+            self.writer.write_all(data.as_bytes()).await.unwrap();
+        }
+
+        async fn expect(&mut self, want: &str) {
+            assert_eq!(self.line().await, want);
+        }
+
+        async fn line(&mut self) -> String {
+            let mut line = String::new();
+            timeout(Duration::from_secs(5), self.reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for a line from the broker")
+                .unwrap();
+            line.trim_end().to_string()
+        }
+    }
+
+    fn subscription(
+        client_id: u64,
+        subject: &'static str,
+        queue: Option<&'static str>,
+    ) -> (Arc<Subscription>, mpsc::Receiver<Outbound>) {
+        let (tx, rx) = mpsc::channel(16);
+        let client = Arc::new(ClientHandle {
+            id: client_id,
+            tx,
+            echo: AtomicBool::new(true),
+            closed: CancellationToken::new(),
+        });
+        let sub = Arc::new(Subscription {
+            client,
+            subject: Bytes::from_static(subject.as_bytes()),
+            queue: queue.map(|q| Bytes::from_static(q.as_bytes())),
+            sid: Bytes::from_static(b"1"),
+            delivered: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+        });
+        (sub, rx)
+    }
+
+    fn message(subject: &'static str) -> Message {
+        Message {
+            subject: Bytes::from_static(subject.as_bytes()),
+            reply: None,
+            headers: None,
+            payload: Bytes::new(),
+        }
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<Outbound>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok()).count()
+    }
+}

@@ -1,0 +1,441 @@
+//! NATS client protocol: parsing client operations and encoding server messages.
+//!
+//! See <https://docs.nats.io/reference/reference-protocols/nats-protocol>.
+
+use bytes::BufMut;
+use bytes::Bytes;
+use bytes::BytesMut;
+use serde::Deserialize;
+
+/// Longest control line (everything before a payload) a client may send
+pub(crate) const MAX_CONTROL_LINE: usize = 4096;
+
+/// Header block the server sends when a request has no responders
+pub(crate) const NO_RESPONDERS_HEADER: &[u8] = b"NATS/1.0 503\r\n\r\n";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClientOp {
+    Connect(ConnectOptions),
+    Pub(Message),
+    Sub {
+        subject: Bytes,
+        queue: Option<Bytes>,
+        sid: Bytes,
+    },
+    Unsub {
+        sid: Bytes,
+        max: Option<u64>,
+    },
+    Ping,
+    Pong,
+}
+
+/// A message as published by a client, shared by every subscriber it is delivered to
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Message {
+    pub subject: Bytes,
+    pub reply: Option<Bytes>,
+    pub headers: Option<Bytes>,
+    pub payload: Bytes,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct ConnectOptions {
+    pub verbose: bool,
+    pub headers: bool,
+    pub no_responders: bool,
+    #[serde(default = "default_echo")]
+    pub echo: bool,
+    pub name: Option<String>,
+}
+
+fn default_echo() -> bool {
+    true
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum ProtocolError {
+    #[error("Unknown Protocol Operation")]
+    UnknownOperation,
+
+    #[error("Maximum Control Line Exceeded")]
+    ControlLineTooLong,
+
+    #[error("Maximum Payload Violation")]
+    PayloadTooLarge,
+
+    #[error("Invalid Subject")]
+    InvalidSubject,
+
+    #[error("Invalid {0} Arguments")]
+    InvalidArguments(&'static str),
+
+    #[error("Invalid CONNECT Options: {0}")]
+    InvalidConnect(String),
+}
+
+pub(crate) struct Parser {
+    pub max_payload: usize,
+}
+
+impl Parser {
+    /// Parses the first complete operation in `buf` and removes it from `buf`
+    ///
+    /// Returns `Ok(None)` and leaves `buf` untouched when more bytes are needed.
+    pub fn parse(&self, buf: &mut BytesMut) -> Result<Option<ClientOp>, ProtocolError> {
+        let Some(newline) = buf.iter().position(|b| *b == b'\n') else {
+            if buf.len() > MAX_CONTROL_LINE {
+                return Err(ProtocolError::ControlLineTooLong);
+            }
+            return Ok(None);
+        };
+        if newline > MAX_CONTROL_LINE {
+            return Err(ProtocolError::ControlLineTooLong);
+        }
+        let line_len = newline + 1;
+        let op = split_op(trim_cr(&buf[..newline])).0.to_ascii_uppercase();
+
+        match op.as_slice() {
+            b"PUB" => self.parse_pub(buf, line_len, false),
+            b"HPUB" => self.parse_pub(buf, line_len, true),
+            b"SUB" | b"UNSUB" | b"CONNECT" | b"PING" | b"PONG" => {
+                let frame = buf.split_to(line_len).freeze();
+                parse_control(&frame, op.len()).map(Some)
+            }
+            _ => Err(ProtocolError::UnknownOperation),
+        }
+    }
+
+    fn parse_pub(
+        &self,
+        buf: &mut BytesMut,
+        line_len: usize,
+        with_headers: bool,
+    ) -> Result<Option<ClientOp>, ProtocolError> {
+        let name = if with_headers { "HPUB" } else { "PUB" };
+        let line = trim_cr(&buf[..line_len - 1]);
+        let tokens: Vec<&[u8]> = tokens(&line[name.len()..]).collect();
+
+        // PUB <subject> [reply] <size>, HPUB <subject> [reply] <header size> <total size>
+        let fixed = if with_headers { 3 } else { 2 };
+        let has_reply = match tokens.len() {
+            n if n == fixed => false,
+            n if n == fixed + 1 => true,
+            _ => return Err(ProtocolError::InvalidArguments(name)),
+        };
+        let sizes = &tokens[tokens.len() - (fixed - 1)..];
+        let total =
+            parse_size(sizes[sizes.len() - 1]).ok_or(ProtocolError::InvalidArguments(name))?;
+        let header_len = if with_headers {
+            let len = parse_size(sizes[0]).ok_or(ProtocolError::InvalidArguments(name))?;
+            if len > total {
+                return Err(ProtocolError::InvalidArguments(name));
+            }
+            Some(len)
+        } else {
+            None
+        };
+        if total > self.max_payload {
+            return Err(ProtocolError::PayloadTooLarge);
+        }
+        // Token positions are needed as offsets into the frozen frame,
+        // so payload and subjects share one allocation without copying.
+        let subject_range = range_of(buf, tokens[0]);
+        let reply_range = has_reply.then(|| range_of(buf, tokens[1]));
+
+        let frame_len = line_len + total + 2;
+        if buf.len() < frame_len {
+            buf.reserve(frame_len - buf.len());
+            return Ok(None);
+        }
+        if &buf[line_len + total..frame_len] != b"\r\n" {
+            return Err(ProtocolError::InvalidArguments(name));
+        }
+
+        let frame = buf.split_to(frame_len).freeze();
+        let body = frame.slice(line_len..line_len + total);
+
+        let subject = frame.slice(subject_range);
+        if !is_valid_publish_subject(&subject) {
+            return Err(ProtocolError::InvalidSubject);
+        }
+        let reply = reply_range.map(|r| frame.slice(r));
+        if reply.as_ref().is_some_and(|r| !is_valid_publish_subject(r)) {
+            return Err(ProtocolError::InvalidSubject);
+        }
+        let (headers, payload) = match header_len {
+            Some(len) => (Some(body.slice(..len)), body.slice(len..)),
+            None => (None, body),
+        };
+        Ok(Some(ClientOp::Pub(Message {
+            subject,
+            reply,
+            headers,
+            payload,
+        })))
+    }
+}
+
+fn parse_control(frame: &Bytes, op_len: usize) -> Result<ClientOp, ProtocolError> {
+    let line = trim_cr(frame.strip_suffix(b"\n").unwrap_or(frame));
+    let op = line[..op_len].to_ascii_uppercase();
+    let rest = &line[op_len..];
+    let slice = |token: &[u8]| frame.slice(range_of(frame, token));
+    let tokens: Vec<&[u8]> = tokens(rest).collect();
+
+    match op.as_slice() {
+        b"PING" => Ok(ClientOp::Ping),
+        b"PONG" => Ok(ClientOp::Pong),
+        b"CONNECT" => serde_json::from_slice(rest.trim_ascii())
+            .map(ClientOp::Connect)
+            .map_err(|e| ProtocolError::InvalidConnect(e.to_string())),
+        b"SUB" => {
+            let (subject, queue, sid) = match tokens.as_slice() {
+                [subject, sid] => (slice(subject), None, slice(sid)),
+                [subject, queue, sid] => (slice(subject), Some(slice(queue)), slice(sid)),
+                _ => return Err(ProtocolError::InvalidArguments("SUB")),
+            };
+            if !is_valid_subscribe_subject(&subject) {
+                return Err(ProtocolError::InvalidSubject);
+            }
+            Ok(ClientOp::Sub {
+                subject,
+                queue,
+                sid,
+            })
+        }
+        b"UNSUB" => match tokens.as_slice() {
+            [sid] => Ok(ClientOp::Unsub {
+                sid: slice(sid),
+                max: None,
+            }),
+            [sid, max] => {
+                let max = parse_size(max).ok_or(ProtocolError::InvalidArguments("UNSUB"))?;
+                Ok(ClientOp::Unsub {
+                    sid: slice(sid),
+                    max: Some(max as u64),
+                })
+            }
+            _ => Err(ProtocolError::InvalidArguments("UNSUB")),
+        },
+        _ => Err(ProtocolError::UnknownOperation),
+    }
+}
+
+/// Appends a `MSG` or `HMSG` for one subscriber to `out`
+pub(crate) fn encode_msg(out: &mut BytesMut, msg: &Message, sid: &[u8]) {
+    let payload_len = msg.payload.len();
+    match &msg.headers {
+        Some(_) => out.put_slice(b"HMSG "),
+        None => out.put_slice(b"MSG "),
+    }
+    out.put_slice(&msg.subject);
+    out.put_u8(b' ');
+    out.put_slice(sid);
+    if let Some(reply) = &msg.reply {
+        out.put_u8(b' ');
+        out.put_slice(reply);
+    }
+    match &msg.headers {
+        Some(headers) => {
+            put_decimal(out, headers.len());
+            put_decimal(out, headers.len() + payload_len);
+            out.put_slice(b"\r\n");
+            out.put_slice(headers);
+        }
+        None => {
+            put_decimal(out, payload_len);
+            out.put_slice(b"\r\n");
+        }
+    }
+    out.put_slice(&msg.payload);
+    out.put_slice(b"\r\n");
+}
+
+fn put_decimal(out: &mut BytesMut, n: usize) {
+    out.put_u8(b' ');
+    out.put_slice(n.to_string().as_bytes());
+}
+
+/// Checks a subject that messages are published to: non-empty tokens, no wildcards
+pub(crate) fn is_valid_publish_subject(subject: &[u8]) -> bool {
+    is_valid_subject(subject)
+        && subject
+            .split(|b| *b == b'.')
+            .all(|t| t != b"*" && t != b">")
+}
+
+/// Checks a subscription subject: `*` matches one token, `>` the rest and must come last
+pub(crate) fn is_valid_subscribe_subject(subject: &[u8]) -> bool {
+    if !is_valid_subject(subject) {
+        return false;
+    }
+    let mut tokens = subject.split(|b| *b == b'.').peekable();
+    while let Some(token) = tokens.next() {
+        if token == b">" && tokens.peek().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_subject(subject: &[u8]) -> bool {
+    !subject.is_empty()
+        && subject.split(|b| *b == b'.').all(|t| !t.is_empty())
+        && !subject.iter().any(|b| b.is_ascii_whitespace())
+}
+
+fn trim_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn split_op(line: &[u8]) -> (&[u8], &[u8]) {
+    let end = line
+        .iter()
+        .position(|b| *b == b' ' || *b == b'\t')
+        .unwrap_or(line.len());
+    line.split_at(end)
+}
+
+fn tokens(args: &[u8]) -> impl Iterator<Item = &[u8]> {
+    args.split(|b| *b == b' ' || *b == b'\t')
+        .filter(|t| !t.is_empty())
+}
+
+fn parse_size(token: &[u8]) -> Option<usize> {
+    std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+/// Position of `token`, a sub-slice of `whole`, as a range into `whole`
+fn range_of(whole: &[u8], token: &[u8]) -> std::ops::Range<usize> {
+    let start = token.as_ptr() as usize - whole.as_ptr() as usize;
+    start..start + token.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn parses_a_publish_split_across_reads() {
+        let parser = parser();
+        let mut buf = BytesMut::from(&b"PUB dev.1.temp 4\r\n21."[..]);
+        assert_eq!(parser.parse(&mut buf), Ok(None));
+
+        buf.extend_from_slice(b"5\r\nPING\r\n");
+        let op = parser.parse(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            op,
+            ClientOp::Pub(Message {
+                subject: Bytes::from_static(b"dev.1.temp"),
+                reply: None,
+                headers: None,
+                payload: Bytes::from_static(b"21.5"),
+            })
+        );
+        assert_eq!(parser.parse(&mut buf), Ok(Some(ClientOp::Ping)));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn parses_a_publish_with_reply_and_headers() {
+        let mut buf = BytesMut::from(&b"HPUB svc _INBOX.1 12 14\r\nNATS/1.0\r\n\r\nhi\r\n"[..]);
+        let Some(ClientOp::Pub(msg)) = parser().parse(&mut buf).unwrap() else {
+            panic!("expected a publish");
+        };
+        assert_eq!(msg.reply.as_deref(), Some(&b"_INBOX.1"[..]));
+        assert_eq!(msg.headers.as_deref(), Some(&b"NATS/1.0\r\n\r\n"[..]));
+        assert_eq!(&msg.payload[..], b"hi");
+    }
+
+    #[test]
+    fn parses_subscriptions_with_and_without_queue_group() {
+        let mut buf = BytesMut::from(&b"sub a.* 1\r\nSUB a.> workers 2\r\nUNSUB 1 5\r\n"[..]);
+        let parser = parser();
+        assert_eq!(
+            parser.parse(&mut buf).unwrap(),
+            Some(ClientOp::Sub {
+                subject: Bytes::from_static(b"a.*"),
+                queue: None,
+                sid: Bytes::from_static(b"1"),
+            })
+        );
+        assert_eq!(
+            parser.parse(&mut buf).unwrap(),
+            Some(ClientOp::Sub {
+                subject: Bytes::from_static(b"a.>"),
+                queue: Some(Bytes::from_static(b"workers")),
+                sid: Bytes::from_static(b"2"),
+            })
+        );
+        assert_eq!(
+            parser.parse(&mut buf).unwrap(),
+            Some(ClientOp::Unsub {
+                sid: Bytes::from_static(b"1"),
+                max: Some(5),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_wildcards_in_publish_subjects() {
+        let mut buf = BytesMut::from(&b"PUB a.* 0\r\n\r\n"[..]);
+        assert_eq!(parser().parse(&mut buf), Err(ProtocolError::InvalidSubject));
+    }
+
+    #[test]
+    fn rejects_payloads_above_the_limit_before_they_arrive() {
+        let mut buf = BytesMut::from(&b"PUB a 2000000\r\n"[..]);
+        assert_eq!(
+            parser().parse(&mut buf),
+            Err(ProtocolError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_an_overlong_control_line() {
+        let mut buf = BytesMut::from(vec![b'A'; MAX_CONTROL_LINE + 1].as_slice());
+        assert_eq!(
+            parser().parse(&mut buf),
+            Err(ProtocolError::ControlLineTooLong)
+        );
+    }
+
+    #[test]
+    fn rejects_full_wildcard_that_is_not_last() {
+        assert!(!is_valid_subscribe_subject(b"a.>.b"));
+        assert!(is_valid_subscribe_subject(b"a.*.b.>"));
+        assert!(!is_valid_subscribe_subject(b"a..b"));
+    }
+
+    #[test]
+    fn connect_defaults_to_echo() {
+        let mut buf = BytesMut::from(&b"CONNECT {\"verbose\":false,\"headers\":true}\r\n"[..]);
+        let Some(ClientOp::Connect(opts)) = parser().parse(&mut buf).unwrap() else {
+            panic!("expected CONNECT");
+        };
+        assert!(opts.echo);
+        assert!(opts.headers);
+    }
+
+    #[test]
+    fn encodes_messages_with_headers() {
+        let msg = Message {
+            subject: Bytes::from_static(b"a"),
+            reply: Some(Bytes::from_static(b"r")),
+            headers: Some(Bytes::from_static(b"NATS/1.0\r\n\r\n")),
+            payload: Bytes::from_static(b"xy"),
+        };
+        let mut out = BytesMut::new();
+        encode_msg(&mut out, &msg, b"7");
+        assert_eq!(&out[..], b"HMSG a 7 r 12 14\r\nNATS/1.0\r\n\r\nxy\r\n");
+    }
+
+    fn parser() -> Parser {
+        Parser {
+            max_payload: 1024 * 1024,
+        }
+    }
+}

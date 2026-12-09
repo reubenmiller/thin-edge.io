@@ -5455,6 +5455,7 @@ dependencies = [
  "tedge-write",
  "tedge_actors",
  "tedge_api",
+ "tedge_broker",
  "tedge_config",
  "tedge_config_engine",
  "tedge_flows",
@@ -5811,6 +5812,25 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "walkdir",
+]
+
+[[package]]
+name = "tedge_broker"
+version = "2.1.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "camino",
+ "clap",
+ "fastrand",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tedge_config",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

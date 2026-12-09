@@ -59,6 +59,7 @@ tedge-watchdog = { path = "crates/core/tedge_watchdog" }
 tedge-write = { path = "crates/core/tedge_write" }
 tedge_actors = { path = "crates/core/tedge_actors" }
 tedge_api = { path = "crates/core/tedge_api" }
+tedge_broker = { path = "crates/core/tedge_broker" }
 tedge_config = { path = "crates/common/tedge_config" }
 tedge_config_engine = { path = "crates/common/tedge_config_engine" }
 tedge_config_engine-impl = { path = "crates/common/tedge_config_engine/macro_impl" }
