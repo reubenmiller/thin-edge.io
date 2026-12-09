@@ -7,6 +7,7 @@
 mod config;
 mod protocol;
 mod server;
+pub mod store;
 mod sublist;
 
 use anyhow::Context;

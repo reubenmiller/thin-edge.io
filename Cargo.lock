@@ -5827,6 +5827,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tedge_config",
+ "tedge_utils",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

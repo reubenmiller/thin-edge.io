@@ -12,7 +12,17 @@ It currently supports core NATS only:
 - no-responders status (`503`) for requests nobody is subscribed to
 - disconnecting slow consumers and stale connections
 
-Not implemented yet: JetStream, MQTT, authentication, TLS, monitoring.
+Not implemented yet: the JetStream API, MQTT, authentication, TLS, monitoring.
+
+The storage engine for JetStream-style streams is in `src/store/` but not yet
+reachable from clients: append-only segment files with a CRC per record,
+recovery that truncates a write cut short by a crash, `max_msgs`/`max_bytes`/`max_age`
+limits, deletes, purge, and durable consumer state. `examples/store_tool.rs`
+drives it for crash testing and benchmarks:
+
+```sh
+cargo run --release -p tedge_broker --example store_tool -- bench /tmp/s 1000 100000 128
+```
 
 ## Running
 
