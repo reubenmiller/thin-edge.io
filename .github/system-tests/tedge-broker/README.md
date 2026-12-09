@@ -1,0 +1,76 @@
+# System tests with tedge-broker
+
+Runs the core Robot Framework system tests on a device where thin-edge.io runs
+as one `tedge` service (`tedge run all`) with the embedded broker
+(`broker.enable true`), instead of mosquitto and a service per component.
+
+## How it is switched
+
+The tests already take the device image and its bootstrap script from the
+environment (`tests/RobotFramework/resources/common.resource`):
+
+| Variable | Default | tedge-broker setup |
+|---|---|---|
+| `DOCKER_CONFIG_IMAGE` | `debian-systemd` | `debian-systemd-tedge-broker` |
+| `DOCKER_CONFIG_BOOTSTRAP_SCRIPT` | `/setup/bootstrap.sh` | `/setup/bootstrap-tedge-broker.sh` |
+
+`Dockerfile` adds `bootstrap-tedge-broker.sh` to the usual test image.
+The script runs the usual `/setup/bootstrap.sh` with the same arguments
+(install, certificates, test user), then:
+
+- serves the secure listener that `bootstrap.sh` made for mosquitto (port
+  8883, its server certificate, client certificates optional) from tedge-broker,
+  through `mqtt.external.*`
+- sets `broker.enable true` and `mqtt.bridge.built_in true`
+- disables and masks mosquitto, and masks `tedge-agent` and the
+  `tedge-mapper-*` services, so nothing else takes the MQTT port or runs the
+  components twice
+- enables and starts `tedge.service` (`tedge run all`), and waits until the
+  broker accepts MQTT connections
+
+The test then registers and connects the device as usual.
+
+## Running it
+
+In CI: run the `build-workflow` workflow manually with `system_test_setup`
+set to `tedge-broker` (or `both`). The `test` job then builds this image on
+top of `debian-systemd` and runs the suites in `suites.txt`, one `invoke test
+--suite` per line, merged into one report (`report-<target>-tedge-broker`).
+Pull requests, the merge queue and tag builds keep the default setup only.
+
+Locally, from `tests/RobotFramework` after `invoke build`:
+
+```sh
+docker build -t debian-systemd-tedge-broker ../../.github/system-tests/tedge-broker
+export DOCKER_CONFIG_IMAGE=debian-systemd-tedge-broker
+export DOCKER_CONFIG_BOOTSTRAP_SCRIPT=/setup/bootstrap-tedge-broker.sh
+invoke test --suite tests.tedge.tedge_mqtt
+```
+
+## Suites
+
+`suites.txt` lists what runs, one suite (or `suite :: test`) per line:
+`tedge mqtt`, service control (`tedge service`), the agent's entity store and
+HTTP API and operations it runs, telemetry through the Cumulocity mapper and
+the built-in bridge, and a device restart. The names were checked to select
+tests with Robot Framework's suite builder.
+
+Tests that start, stop, restart or reconfigure mosquitto or a per-component
+service (`tedge-agent`, `tedge-mapper-*`) themselves, which are masked in this
+setup, or that read mosquitto's message log (`Should Have MQTT Messages` uses
+`mqtt-log` from mosquitto's log plugin), are left out. That excludes most of
+`tests/tedge_agent` and `tests/mqtt`; covering them needs those keywords to
+learn about the `tedge` service and a message log that does not depend on
+mosquitto.
+
+## What is verified
+
+- The image builds and the bootstrap script leaves a device where `tedge run
+  all` serves MQTT on 1883 and TLS on 8883, `tedge mqtt pub`/`sub` work over
+  the client certificate setup of `bootstrap.sh`, the TEDGE stream stores
+  `te/#`, and `tedge-agent` reports its health as up (checked locally with a
+  locally built arm64 package set, without Cumulocity).
+- The entries of `suites.txt` select tests (Robot Framework suite builder).
+- Not verified: the Cumulocity-backed parts (registration, `tedge connect c8y`)
+  and the selected tests themselves, which need the tenant credentials of the
+  CI environment, and the workflow job, which only runs on a manual dispatch.

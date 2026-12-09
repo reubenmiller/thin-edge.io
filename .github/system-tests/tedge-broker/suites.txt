@@ -1,0 +1,22 @@
+# Robot Framework tests run with the tedge-broker setup (`tedge run all` with
+# broker.enable). One entry per line: a full suite name, optionally followed
+# by " :: " and a test name to run only that test of the suite. Case, spaces
+# and underscores in names are ignored.
+#
+# Left out: tests that start, stop, restart or reconfigure mosquitto or a
+# per-component service (tedge-agent, tedge-mapper-*) themselves, which are
+# masked in this setup, and tests that read mosquitto's message log
+# (Should Have MQTT Messages uses mqtt-log from mosquitto's log plugin).
+
+# tedge mqtt pub/sub through the broker
+tests.tedge.tedge_mqtt
+# service control (tedge service)
+tests.tedge.service.tedge_service
+# agent: entity store and its HTTP API, operations run by the agent
+tests.tedge_agent.http_server.entity_query_rest_api
+tests.cumulocity.custom_operation.custom_operation_timeout.custom_operation
+# mapper basics: telemetry through the Cumulocity mapper and the built-in bridge
+tests.cumulocity.telemetry.thin-edge_device_telemetry
+tests.cumulocity.bridge_config.builtin_bridge
+# device restart: the tedge service, broker included, comes back after a reboot
+tests.cumulocity.restart.restart_device :: Supports restarting the device

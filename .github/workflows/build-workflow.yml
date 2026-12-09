@@ -31,6 +31,19 @@ on:
         required: false
         default: false
 
+      system_test_setup:
+        description: >-
+          Device setup for the system tests. default: mosquitto and a service per component.
+          tedge-broker: one `tedge run all` service with broker.enable, running the core suites
+          listed in .github/system-tests/tedge-broker/suites.txt. both: run the two.
+        type: choice
+        required: false
+        default: default
+        options:
+          - default
+          - tedge-broker
+          - both
+
   # Use a manual approval process before PR's are given access to
   # the secrets which are required to run the integration tests.
   # The PR code should be manually approved to see if it can be trusted.
@@ -311,7 +324,8 @@ jobs:
         run: echo "Approved"
 
   test:
-    name: Test ${{ matrix.job.name }}
+    # The default setup keeps the plain name, which branch protection may require
+    name: Test ${{ matrix.job.name }}${{ matrix.setup != 'default' && format(' ({0})', matrix.setup) || '' }}
     # Don't tests on tagging as it has already run in the merge queue
     if: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.skip_tests }}
     needs: [approve, check-build]
@@ -324,9 +338,16 @@ jobs:
       name: Test Auto
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         job:
           - { name: x86_64, target: x86_64-unknown-linux-musl, output: target/packages }
+        # default: mosquitto and a service per component (all tests)
+        # tedge-broker: `tedge run all` with the embedded broker (core suites only),
+        #   on manual runs with system_test_setup tedge-broker or both
+        setup: ${{ fromJSON(inputs.system_test_setup == 'tedge-broker' && '["tedge-broker"]' || inputs.system_test_setup == 'both' && '["default","tedge-broker"]' || '["default"]') }}
+    env:
+      SYSTEM_TEST_SETUP: ${{ matrix.setup }}
     steps:
       # Checkout either the PR or the branch
       - name: Checkout
@@ -370,8 +391,13 @@ jobs:
         run: |
           source .venv/bin/activate
           invoke build --arch "${{ matrix.job.target }}"
+          if [ "$SYSTEM_TEST_SETUP" = tedge-broker ]; then
+            docker build -t debian-systemd-tedge-broker --build-arg BASE_IMAGE=debian-systemd \
+              ../../.github/system-tests/tedge-broker
+          fi
 
       - name: Run tests
+        if: matrix.setup == 'default'
         working-directory: tests/RobotFramework
         run: |
           source .venv/bin/activate
@@ -381,16 +407,49 @@ jobs:
             --retries "${{ inputs.retries || vars.SYSTEM_TEST_RETRIES || '0' }}" \
             --outputdir output
 
+      - name: Run tests (tedge-broker)
+        if: matrix.setup == 'tedge-broker'
+        working-directory: tests/RobotFramework
+        env:
+          # Devices use the image with the tedge-broker bootstrap script,
+          # which runs the usual bootstrap and then switches to `tedge run all`
+          DOCKER_CONFIG_IMAGE: debian-systemd-tedge-broker
+          DOCKER_CONFIG_BOOTSTRAP_SCRIPT: /setup/bootstrap-tedge-broker.sh
+          PROCESSES: ${{ inputs.processes || '' }}
+          INCLUDE: ${{ inputs.include || '' }}
+          RETRIES: ${{ inputs.retries || vars.SYSTEM_TEST_RETRIES || '0' }}
+        run: |
+          source .venv/bin/activate
+          status=0
+          n=0
+          # One run per entry (invoke takes one --suite and one --test-name),
+          # merged into one report. An entry is "suite" or "suite :: test name".
+          # (read from fd 3, so invoke cannot consume the list through stdin)
+          while IFS= read -r entry <&3; do
+            case "$entry" in ''|'#'*) continue ;; esac
+            suite="${entry%% :: *}"
+            test_name=""
+            case "$entry" in *' :: '*) test_name="${entry#* :: }" ;; esac
+            n=$((n + 1))
+            echo "::group::$entry"
+            invoke test --suite "$suite" --test-name "$test_name" --processes "$PROCESSES" \
+              --include "$INCLUDE" --retries "$RETRIES" --outputdir "output-runs/$n" </dev/null || status=1
+            echo "::endgroup::"
+          done 3< ../../.github/system-tests/tedge-broker/suites.txt
+          rebot --nostatusrc --name "System tests (tedge-broker)" --outputdir output \
+            --output output.xml output-runs/*/output.xml
+          exit "$status"
+
       - name: Upload test results
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: report-${{ matrix.job.target }}
+          name: report-${{ matrix.job.target }}${{ matrix.setup != 'default' && format('-{0}', matrix.setup) || '' }}
           path: tests/RobotFramework/output
 
       - name: Send report to commit
         uses: joonvena/robotframework-reporter-action@v2.5
-        if: always() && github.event_name == 'pull_request_target'
+        if: always() && github.event_name == 'pull_request_target' && matrix.setup == 'default'
         with:
           gh_access_token: ${{ secrets.GITHUB_TOKEN }}
           report_path: 'tests/RobotFramework/output'
