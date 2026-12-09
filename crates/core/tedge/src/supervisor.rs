@@ -126,9 +126,24 @@ async fn start_broker(config: &TEdgeConfig) -> anyhow::Result<tedge_broker::Runn
         }
     };
     tracing::info!("Starting tedge-broker");
-    tedge_broker::start(broker_config)
-        .await
-        .context("starting tedge-broker")
+    tedge_broker::start(broker_config).await.map_err(|err| {
+        let in_use = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        });
+        let err = err.context("starting tedge-broker");
+        if in_use {
+            err.context(format!(
+                "Another broker, such as mosquitto, is using the port. Stop it, or move tedge-broker \
+to free ports with mqtt.bind.port (MQTT, now {}) and broker.nats.bind.port (NATS, now {}), \
+or set broker.enable to false to use the other broker",
+                config.mqtt.bind.port, config.broker.nats.bind.port
+            ))
+        } else {
+            err
+        }
+    })
 }
 
 /// Parses the mapper name args given on the command line, rejecting any mapper that is
