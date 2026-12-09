@@ -8,6 +8,7 @@ use crate::bridge::BridgeConfig;
 use crate::bridge::BridgeLocation;
 use crate::bridge::CommonMosquittoConfig;
 use crate::bridge::TEDGE_BRIDGE_CONF_DIR_PATH;
+use crate::cli::common::fail_if_mosquitto_bridge_is_unsupported;
 use crate::cli::common::is_run_all_active;
 use crate::cli::common::Cloud;
 use crate::cli::common::MaybeBorrowedCloud;
@@ -241,6 +242,10 @@ impl ConnectCommand {
         tedge_config: &TEdgeConfig,
         bridge_config: &BridgeConfig,
     ) -> Result<(), Fancy<ConnectError>> {
+        fail_if_mosquitto_bridge_is_unsupported(&*self.service_manager, tedge_config)
+            .await
+            .map_err(ConnectError::from)?;
+
         let updated_mosquitto_config = CommonMosquittoConfig::from_tedge_config(tedge_config);
 
         match self
@@ -1531,7 +1536,40 @@ mod tests {
             );
         }
 
+        #[tokio::test]
+        async fn connecting_with_the_mosquitto_bridge_to_tedge_broker_fails_before_any_change() {
+            let ttd = TempTedgeDir::new();
+            let config =
+                c8y_config_with(&ttd, "mqtt.bridge.built_in = false\nbroker.enable = true").await;
+            let manager = Arc::new(
+                RecordingServiceManager::with_active(&["tedge"]).with_installed(&["tedge-mapper"]),
+            );
+            let mut cmd = connect_command(manager.clone());
+            cmd.offline_mode = true;
+            let bridge_config = bridge_config(&config, &cmd.cloud).await.unwrap();
+
+            let err = cmd
+                .connect_bridge(&config, &bridge_config)
+                .await
+                .unwrap_err();
+
+            assert!(
+                format!("{err:?}").contains("mqtt.bridge.built_in true"),
+                "{err:?}"
+            );
+            assert!(manager.actions().is_empty());
+            assert!(!ttd
+                .path()
+                .join("mosquitto-conf")
+                .join("c8y-bridge.conf")
+                .exists());
+        }
+
         async fn c8y_config(ttd: &TempTedgeDir) -> TEdgeConfig {
+            c8y_config_with(ttd, "").await
+        }
+
+        async fn c8y_config_with(ttd: &TempTedgeDir, extra_toml: &str) -> TEdgeConfig {
             let cert = rcgen::generate_simple_self_signed(["test-device".into()]).unwrap();
             let cert_path = ttd
                 .file("test.crt")
@@ -1547,7 +1585,8 @@ mod tests {
             ttd.file("tedge.toml").with_raw_content(&format!(
                 "c8y.url = \"example.com\"
                 c8y.device.cert_path = \"{cert_path}\"
-                c8y.device.key_path = \"{key_path}\""
+                c8y.device.key_path = \"{key_path}\"
+                {extra_toml}"
             ));
             TEdgeConfig::load(ttd.path()).await.unwrap()
         }

@@ -46,6 +46,13 @@ impl RefreshBridgesCmd {
             return Ok(());
         }
 
+        // tedge-broker would silently ignore the refreshed mosquitto bridges
+        crate::cli::common::fail_if_mosquitto_bridge_is_unsupported(
+            &*self.service_manager,
+            &config,
+        )
+        .await?;
+
         let common_mosquitto_config = CommonMosquittoConfig::from_tedge_config(&config);
         common_mosquitto_config.save(&config).await?;
 

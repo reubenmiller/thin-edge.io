@@ -427,11 +427,16 @@ pub const TEDGE_BROKER_SERVICE: &str = "tedge-broker";
 /// The service of the local MQTT broker: `tedge-broker` when it is running,
 /// otherwise mosquitto. `None` when the broker runs inside `tedge run all`
 /// (`broker.enable`), which restarts with the [RUN_ALL_SERVICE].
+///
+/// With `broker.enable`, mosquitto is never returned, even when `tedge run all`
+/// is not visibly running (started from a terminal, or the [RUN_ALL_SERVICE] waiting
+/// to be restarted): starting and enabling mosquitto would make it compete
+/// with the embedded broker for the MQTT port.
 pub async fn mqtt_broker_service(
     service_manager: &dyn SystemServiceManager,
     config: &TEdgeConfig,
 ) -> Option<&'static str> {
-    if config.broker.enable && is_run_all_active(service_manager).await {
+    if config.broker.enable {
         return None;
     }
     match service_manager
@@ -441,6 +446,28 @@ pub async fn mqtt_broker_service(
         Ok(true) => Some(TEDGE_BROKER_SERVICE),
         _ => Some("mosquitto"),
     }
+}
+
+/// Fails when the cloud bridges are to run in mosquitto (`mqtt.bridge.built_in = false`)
+/// but the local broker is tedge-broker, which does not read the mosquitto bridge configuration
+/// and would leave the device without any cloud connection.
+pub async fn fail_if_mosquitto_bridge_is_unsupported(
+    service_manager: &dyn SystemServiceManager,
+    config: &TEdgeConfig,
+) -> anyhow::Result<()> {
+    if config.mqtt.bridge.built_in {
+        return Ok(());
+    }
+    let broker = match mqtt_broker_service(service_manager, config).await {
+        Some("mosquitto") => return Ok(()),
+        Some(broker) => broker.to_string(),
+        None => format!("tedge-broker (broker.enable, run by {RUN_ALL_SERVICE} run all)"),
+    };
+    anyhow::bail!(
+        "The local MQTT broker is {broker}, which does not support the mosquitto bridge \
+        (mqtt.bridge.built_in = false).\n\
+        Use the built-in bridge instead: tedge config set mqtt.bridge.built_in true"
+    )
 }
 
 /// Returns true when the thin-edge components run inside `tedge run all`,
@@ -564,10 +591,14 @@ pub(crate) mod test_service_manager {
 
 #[cfg(test)]
 mod tests {
+    use tedge_config::TEdgeConfig;
     use tedge_test_utils::fs::TempTedgeDir;
+    use test_case::test_case;
 
+    use crate::cli::common::fail_if_mosquitto_bridge_is_unsupported;
     use crate::cli::common::is_run_all_active;
     use crate::cli::common::mapper_config_key_completions_for_config_dir;
+    use crate::cli::common::mqtt_broker_service;
     use crate::cli::common::profile_completions_for_config_dir;
     use crate::cli::common::test_service_manager::RecordingServiceManager;
 
@@ -595,6 +626,60 @@ mod tests {
         let manager = RecordingServiceManager::with_active(&["tedge"]);
         is_run_all_active(&manager).await;
         assert!(manager.actions().is_empty());
+    }
+
+    #[test_case(&["tedge"]; "run all active")]
+    #[test_case(&[]; "run all not active")]
+    #[test_case(&["tedge-broker"]; "tedge-broker active")]
+    #[tokio::test]
+    async fn the_broker_of_run_all_is_never_mosquitto(active: &[&str]) {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "broker.enable = true");
+        let manager = RecordingServiceManager::with_active(active);
+
+        assert_eq!(mqtt_broker_service(&manager, &config).await, None);
+    }
+
+    #[test_case(&["tedge-broker"], Some("tedge-broker"); "tedge-broker active")]
+    #[test_case(&["tedge"], Some("mosquitto"); "run all without broker")]
+    #[test_case(&[], Some("mosquitto"); "nothing active")]
+    #[tokio::test]
+    async fn the_broker_service_without_broker_enable(
+        active: &[&str],
+        expected: Option<&'static str>,
+    ) {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "");
+        let manager = RecordingServiceManager::with_active(active);
+
+        assert_eq!(mqtt_broker_service(&manager, &config).await, expected);
+    }
+
+    #[test_case("mqtt.bridge.built_in = false\nbroker.enable = true", &[], false; "run all broker")]
+    #[test_case("mqtt.bridge.built_in = false", &["tedge-broker"], false; "tedge-broker")]
+    #[test_case("mqtt.bridge.built_in = false", &[], true; "mosquitto")]
+    #[test_case("broker.enable = true", &[], true; "built-in bridge with run all broker")]
+    #[test_case("", &["tedge-broker"], true; "built-in bridge with tedge-broker")]
+    #[tokio::test]
+    async fn the_mosquitto_bridge_is_only_supported_by_mosquitto(
+        toml: &str,
+        active: &[&str],
+        supported: bool,
+    ) {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), toml);
+        let manager = RecordingServiceManager::with_active(active);
+
+        let result = fail_if_mosquitto_bridge_is_unsupported(&manager, &config).await;
+
+        assert_eq!(result.is_ok(), supported, "{result:?}");
+        if let Err(err) = result {
+            assert!(
+                err.to_string()
+                    .contains("tedge config set mqtt.bridge.built_in true"),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
