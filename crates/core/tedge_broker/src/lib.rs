@@ -22,7 +22,8 @@ use config::BrokerConfig;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tedge_config::cli::CommonArgs;
-use tedge_config::log_init;
+use tedge_config::log_init_reloadable_for_services;
+use tedge_config::LogLevelReloadHandle;
 use tedge_config::TEdgeConfig;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -54,7 +55,11 @@ pub struct BrokerOpt {
 pub const EXIT_PORT_IN_USE: i32 = 255;
 
 pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
-    log_init("tedge-broker", &opt.common.log_args, &opt.common.config_dir)?;
+    let log_reload = log_init_reloadable_for_services(
+        &["tedge-broker"],
+        &opt.common.log_args,
+        &opt.common.config_dir,
+    )?;
 
     let broker = match &opt.config {
         Some(path) => {
@@ -71,7 +76,7 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         }
     }
     .map_err(exit_if_port_in_use)?;
-    wait_for_termination().await?;
+    TerminationSignals::listen()?.wait(log_reload).await;
     broker.stop().await
 }
 
@@ -456,23 +461,66 @@ fn js_store_dir(broker: &server::Broker) -> Option<Utf8PathBuf> {
     }
 }
 
-async fn wait_for_termination() -> anyhow::Result<()> {
+/// The signals the standalone broker handles, as `tedge run all` does:
+/// SIGTERM, SIGINT and SIGQUIT stop it, saving its state; SIGHUP reloads
+/// the log levels from system.toml (and no longer kills it unsaved)
+struct TerminationSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::signal;
-        use tokio::signal::unix::SignalKind;
-        let mut term = signal(SignalKind::terminate()).context("Failed to listen for SIGTERM")?;
-        let mut int = signal(SignalKind::interrupt()).context("Failed to listen for SIGINT")?;
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    quit: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl TerminationSignals {
+    fn listen() -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::signal;
+            use tokio::signal::unix::SignalKind;
+            Ok(TerminationSignals {
+                term: signal(SignalKind::terminate()).context("Failed to listen for SIGTERM")?,
+                int: signal(SignalKind::interrupt()).context("Failed to listen for SIGINT")?,
+                quit: signal(SignalKind::quit()).context("Failed to listen for SIGQUIT")?,
+                hangup: signal(SignalKind::hangup()).context("Failed to listen for SIGHUP")?,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(TerminationSignals {})
+    }
+
+    /// Waits for a signal to stop, reloading the log levels on SIGHUP
+    async fn wait(mut self, log_reload: Option<LogLevelReloadHandle>) {
+        #[cfg(unix)]
+        loop {
+            tokio::select! {
+                _ = self.term.recv() => return,
+                _ = self.int.recv() => return,
+                _ = self.quit.recv() => return,
+                _ = self.hangup.recv() => reload_log_levels(log_reload.as_ref()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = log_reload;
+            let _ = tokio::signal::ctrl_c().await;
         }
     }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .context("Failed to listen for Ctrl-C")?;
-    Ok(())
+}
+
+fn reload_log_levels(log_reload: Option<&LogLevelReloadHandle>) {
+    let Some(handle) = log_reload else {
+        warn!("SIGHUP: log levels are fixed by --log-level/--debug/RUST_LOG; ignoring");
+        return;
+    };
+    tracing::info!("SIGHUP: reloading log levels from system.toml");
+    match handle.reload() {
+        Ok(()) => tracing::info!("log levels reloaded"),
+        Err(err) => warn!("failed to reload log levels; keeping current levels: {err}"),
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +686,30 @@ mod tests {
         for config in [no_external, interface, ca_without_tls, cert_without_key] {
             assert_eq!(external_mqtt(&config), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_broker_stops_on_sigquit_but_not_on_sighup() {
+        let signals = TerminationSignals::listen().unwrap();
+        let mut stopped = tokio::spawn(signals.wait(None));
+        let kill = |signal: &str| {
+            std::process::Command::new("kill")
+                .args([signal, &std::process::id().to_string()])
+                .status()
+                .unwrap()
+        };
+
+        assert!(kill("-HUP").success());
+        let hangup =
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut stopped).await;
+        assert!(hangup.is_err(), "the broker stopped on SIGHUP");
+
+        assert!(kill("-QUIT").success());
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+            .await
+            .expect("the broker did not stop on SIGQUIT")
+            .unwrap();
     }
 
     #[test]
