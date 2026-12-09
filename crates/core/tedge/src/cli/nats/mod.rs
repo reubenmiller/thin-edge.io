@@ -1,6 +1,8 @@
 //! `tedge nats`: publish, subscribe, send requests and replay streams over
 //! the NATS client protocol, against `tedge-broker` or nats-server
 
+mod stream;
+
 use crate::command::BuildCommand;
 use crate::command::Command;
 use crate::log::MaybeFancy;
@@ -167,6 +169,12 @@ enum TEdgeNatsCli {
         #[command(flatten)]
         output: OutputArgs,
     },
+
+    /// Manage JetStream streams, which keep the messages on their subjects for replay
+    Stream {
+        #[command(subcommand)]
+        command: stream::StreamCmd,
+    },
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -261,6 +269,7 @@ impl Command for NatsCommand {
                 format!("send a request to the NATS subject {subject:?}")
             }
             TEdgeNatsCli::Replay { subject, .. } => format!("replay the NATS subject {subject:?}"),
+            TEdgeNatsCli::Stream { command } => command.description(),
         }
     }
 
@@ -432,6 +441,8 @@ impl NatsCommand {
                 // The server also removes the consumer once it is idle.
                 let _ = client.end_replay(replay).await;
             }
+
+            TEdgeNatsCli::Stream { command } => command.run(&mut client).await?,
         }
         Ok(())
     }

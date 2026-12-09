@@ -211,6 +211,14 @@ tedge nats pub te.device.child1.m.env '{"temp":21}' -H 'Nats-Msg-Id: c1-1'
 tedge nats sub 'te.device.*.m.>' --count 10
 tedge nats req '$JS.API.STREAM.INFO.DEVICES' ''
 
+# Manage the streams that keep messages for replay
+tedge nats stream ls
+tedge nats stream add APP --subject 'app.>' --max-age 1d --max-bytes 10MiB
+tedge nats stream info APP
+tedge nats stream edit APP --max-age 7d     # keeps the settings not given
+tedge nats stream purge APP --subject 'app.orders.>'
+tedge nats stream rm APP
+
 # Replay what a stream holds for one device: everything, the last message
 # of each subject, from a sequence number or a time, or follow new ones
 tedge nats replay 'te.device.child1.>'

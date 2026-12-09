@@ -122,8 +122,7 @@ pub enum ClientError {
 
     #[error(
         "No stream stores messages on {0}. Messages are kept only on subjects that a JetStream stream \
-captures; create one first, for example: tedge nats req '$JS.API.STREAM.CREATE.TEDGE' \
-'{{\"name\":\"TEDGE\",\"subjects\":[\"te.>\"]}}'"
+captures; create one first, for example: tedge nats stream add TEDGE --subject 'te.>'"
     )]
     NoStream(String),
 
@@ -454,8 +453,10 @@ impl Client {
         Ok(reply)
     }
 
-    /// Sends a JetStream API request and returns the JSON reply
-    async fn js_api(&mut self, api: &str, body: Value) -> Result<Value, ClientError> {
+    /// Sends a JetStream API request, such as `STREAM.INFO.<name>` (the part
+    /// after `$JS.API.`), and returns the JSON reply; an error reply becomes
+    /// [ClientError::JetStream]
+    pub async fn jetstream_api(&mut self, api: &str, body: Value) -> Result<Value, ClientError> {
         let payload = if body.is_null() {
             Vec::new()
         } else {
@@ -489,16 +490,16 @@ impl Client {
             .ok_or_else(|| ClientError::JetStream("the stream has no name".into()))?
             .to_string();
         match self
-            .js_api(&format!("STREAM.INFO.{name}"), Value::Null)
+            .jetstream_api(&format!("STREAM.INFO.{name}"), Value::Null)
             .await
         {
             Ok(_) => {
-                self.js_api(&format!("STREAM.UPDATE.{name}"), config)
+                self.jetstream_api(&format!("STREAM.UPDATE.{name}"), config)
                     .await?;
                 Ok(false)
             }
             Err(ClientError::JetStream(_)) => {
-                self.js_api(&format!("STREAM.CREATE.{name}"), config)
+                self.jetstream_api(&format!("STREAM.CREATE.{name}"), config)
                     .await?;
                 Ok(true)
             }
@@ -509,7 +510,7 @@ impl Client {
     /// The one stream that stores messages on `subject`
     pub async fn stream_for(&mut self, subject: &str) -> Result<String, ClientError> {
         let reply = self
-            .js_api("STREAM.NAMES", json!({"subject": subject}))
+            .jetstream_api("STREAM.NAMES", json!({"subject": subject}))
             .await?;
         let names: Vec<String> = reply["streams"]
             .as_array()
@@ -561,7 +562,7 @@ impl Client {
             }
         }
         let reply = self
-            .js_api(
+            .jetstream_api(
                 &format!("CONSUMER.CREATE.{stream}"),
                 json!({"stream_name": stream, "config": config}),
             )
@@ -657,7 +658,7 @@ impl Client {
     /// Removes the replay's consumer (the server also removes it when idle)
     pub async fn end_replay(&mut self, replay: Replay) -> Result<(), ClientError> {
         self.unsubscribe(replay.sid, None).await?;
-        self.js_api(
+        self.jetstream_api(
             &format!("CONSUMER.DELETE.{}.{}", replay.stream, replay.consumer),
             Value::Null,
         )
