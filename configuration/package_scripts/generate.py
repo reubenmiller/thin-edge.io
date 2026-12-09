@@ -57,6 +57,9 @@ class Service:
     start: bool = True
     stop_on_upgrade: bool = True
     restart_after_upgrade: bool = True
+    # Without deb-systemd-helper, a service that is not enabled by default is still enabled
+    # unless this is false, in which case only an already enabled service stays enabled
+    enable_without_helper: bool = True
 
 
 def get_template(name, default=""):
@@ -152,9 +155,15 @@ def process_package(name: str, manifest: dict, package_type: str, out_dir: Path)
             True: "postinst-systemd-enable",
             False: "postinst-systemd-dont-enable",
         }[service.enable]
+        template = get_template(f"templates/{package_type}/{snippet}")
+        if not service.enable and not service.enable_without_helper:
+            template = get_template(
+                f"templates/{package_type}/postinst-systemd-dont-enable-without-helper",
+                template,
+            )
         postinst.append(
             replace_variables(
-                get_template(f"templates/{package_type}/{snippet}"),
+                template,
                 variables,
                 wrap=True,
             )

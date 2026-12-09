@@ -1,0 +1,25 @@
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ] ; then
+	if command -v deb-systemd-helper >/dev/null 2>&1; then
+		if deb-systemd-helper debian-installed #UNITFILE#; then
+			# This will only remove masks created by d-s-h on package removal.
+			deb-systemd-helper unmask #UNITFILE# >/dev/null || true
+
+			if deb-systemd-helper --quiet was-enabled #UNITFILE#; then
+				# Create new symlinks, if any.
+				deb-systemd-helper enable #UNITFILE# >/dev/null || true
+			fi
+		fi
+
+		# Update the statefile to add new symlinks (if any), which need to be cleaned
+		# up on purge. Also remove old symlinks.
+		deb-systemd-helper update-state #UNITFILE# >/dev/null || true
+	elif command -v systemctl >/dev/null 2>&1; then
+		# Use systemctl commands when deb-systemd-helper is not available
+		# Note: Yocto can have apt installed, but does not have the debian helper scripts
+		# Only refresh the links of a service that is already enabled, as deb-systemd-helper does:
+		# this service must not be enabled by the package
+		if systemctl --quiet is-enabled #UNITFILE# 2>/dev/null; then
+			systemctl reenable #UNITFILE# >/dev/null || true
+		fi
+	fi
+fi

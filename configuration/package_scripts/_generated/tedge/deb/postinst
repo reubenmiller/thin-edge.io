@@ -107,8 +107,11 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-decon
 	elif command -v systemctl >/dev/null 2>&1; then
 		# Use systemctl commands when deb-systemd-helper is not available
 		# Note: Yocto can have apt installed, but does not have the debian helper scripts
-		systemctl unmask tedge.service >/dev/null || true
-		systemctl enable tedge.service >/dev/null || true
+		# Only refresh the links of a service that is already enabled, as deb-systemd-helper does:
+		# this service must not be enabled by the package
+		if systemctl --quiet is-enabled tedge.service 2>/dev/null; then
+			systemctl reenable tedge.service >/dev/null || true
+		fi
 	fi
 fi
 # End automatically added section
@@ -131,8 +134,11 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-decon
 	elif command -v systemctl >/dev/null 2>&1; then
 		# Use systemctl commands when deb-systemd-helper is not available
 		# Note: Yocto can have apt installed, but does not have the debian helper scripts
-		systemctl unmask tedge-broker.service >/dev/null || true
-		systemctl enable tedge-broker.service >/dev/null || true
+		# Only refresh the links of a service that is already enabled, as deb-systemd-helper does:
+		# this service must not be enabled by the package
+		if systemctl --quiet is-enabled tedge-broker.service 2>/dev/null; then
+			systemctl reenable tedge-broker.service >/dev/null || true
+		fi
 	fi
 fi
 # End automatically added section

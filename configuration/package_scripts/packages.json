@@ -9,10 +9,12 @@
         "tedge": {
             "services": [
                 // tedge.service (tedge run all) runs the agent, which runs the OTA update of this package:
-                // restarting the service would kill the maintainer scripts mid-execution, as for tedge-agent
-                {"name": "tedge", "enable": false, "start": false, "restart_after_upgrade": false, "stop_on_upgrade": false},
+                // restarting the service would kill the maintainer scripts mid-execution, as for tedge-agent.
+                // tedge.service and tedge-broker.service are never enabled by the package, even without deb-systemd-helper:
+                // they conflict with the per-component services and with mosquitto, which an existing device uses
+                {"name": "tedge", "enable": false, "enable_without_helper": false, "start": false, "restart_after_upgrade": false, "stop_on_upgrade": false},
                 // The broker keeps serving during the upgrade, then is restarted only if it was running
-                {"name": "tedge-broker", "enable": false, "start": false, "restart_after_upgrade": true, "stop_on_upgrade": false}
+                {"name": "tedge-broker", "enable": false, "enable_without_helper": false, "start": false, "restart_after_upgrade": true, "stop_on_upgrade": false}
             ]
         },
         "c8y-remote-access-plugin": {
