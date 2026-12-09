@@ -1149,7 +1149,13 @@ impl ConnectCommand {
             return Err(err.into());
         }
 
-        let broker = crate::cli::common::mqtt_broker_service(service_manager.as_ref()).await;
+        let Some(broker) =
+            crate::cli::common::mqtt_broker_service(service_manager.as_ref(), tedge_config).await
+        else {
+            // The broker runs in `tedge run all`, which is restarted with the mapper
+            chown_certificate_and_key(bridge_config, tedge_config).await;
+            return Ok(());
+        };
         restart_mosquitto(
             bridge_config,
             service_manager.as_ref(),

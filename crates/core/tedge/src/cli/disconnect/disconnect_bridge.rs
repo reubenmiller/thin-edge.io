@@ -166,7 +166,16 @@ impl DisconnectBridgeCommand {
     // Deviation from specification:
     // Check if mosquitto is running, restart only if it was active before, if not don't do anything.
     async fn apply_changes_to_mosquitto(&self) -> Result<bool, Fancy<DisconnectBridgeError>> {
-        let broker = crate::cli::common::mqtt_broker_service(&*self.service_manager).await;
+        let broker = match tedge_config::TEdgeConfig::load(&self.config_dir).await {
+            Ok(config) => {
+                crate::cli::common::mqtt_broker_service(&*self.service_manager, &config).await
+            }
+            Err(_) => Some("mosquitto"),
+        };
+        // A broker inside `tedge run all` has no bridge to reload
+        let Some(broker) = broker else {
+            return Ok(false);
+        };
         restart_service_if_running(&*self.service_manager, SystemService::new(broker))
             .await
             .map_err(<_>::into)

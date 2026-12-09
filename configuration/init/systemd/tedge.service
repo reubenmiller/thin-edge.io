@@ -1,0 +1,19 @@
+[Unit]
+Description=thin-edge.io components running in one process (tedge run all): the agent, the configured mappers and, with broker.enable, tedge-broker
+After=syslog.target network.target mosquitto.service tedge-broker.service
+# The same components as separate services; only one of the two can run
+Conflicts=tedge-agent.service tedge-mapper-c8y.service tedge-mapper-aws.service tedge-mapper-az.service tedge-mapper-collectd.service tedge-mapper-local.service
+
+[Service]
+User=tedge
+RuntimeDirectory=tedge-agent
+ExecStartPre=+-/usr/bin/tedge init
+ExecStart=/usr/bin/tedge run all
+Restart=on-failure
+RestartPreventExitStatus=255
+RestartSec=5
+# The embedded broker (broker.enable) serves a connection per client
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

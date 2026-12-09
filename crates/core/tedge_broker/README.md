@@ -176,8 +176,14 @@ MQTT is served on `mqtt.bind.address` and `mqtt.bind.port`.
 
 ```sh
 tedge config set broker.enable true
-tedge run all c8y
+systemctl disable --now mosquitto tedge-agent tedge-mapper-c8y
+systemctl enable --now tedge     # runs `tedge run all`
 ```
+
+The `tedge` service (packaged, disabled by default) runs `tedge run all`, in
+place of the separate `tedge-agent` and `tedge-mapper-*` services; it conflicts
+with them. With the broker inside it, `tedge connect` restarts the `tedge`
+service and leaves mosquitto alone.
 
 The container image holds `/etc/tedge/tedge-broker.conf` for a broker
 container; `containers/tedge/docker-compose.tedge-broker.yaml` runs the broker,

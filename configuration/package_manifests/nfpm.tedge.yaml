@@ -126,6 +126,19 @@ contents:
       mode: 0644
     packager: rpm
   
+  # tedge run all as a service, disabled by default
+  - src: ./configuration/init/systemd/tedge.service
+    dst: /lib/systemd/system/tedge.service
+    file_info:
+      mode: 0644
+    packager: deb
+
+  - src: ./configuration/init/systemd/tedge.service
+    dst: /lib/systemd/system/tedge.service
+    file_info:
+      mode: 0644
+    packager: rpm
+
   # Experimental broker (tedge-broker), disabled by default
   - src: ./configuration/init/systemd/tedge-broker.service
     dst: /lib/systemd/system/tedge-broker.service

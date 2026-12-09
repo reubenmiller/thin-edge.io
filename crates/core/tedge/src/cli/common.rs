@@ -425,14 +425,21 @@ pub const RUN_ALL_SERVICE: &str = "tedge";
 pub const TEDGE_BROKER_SERVICE: &str = "tedge-broker";
 
 /// The service of the local MQTT broker: `tedge-broker` when it is running,
-/// otherwise mosquitto
-pub async fn mqtt_broker_service(service_manager: &dyn SystemServiceManager) -> &'static str {
+/// otherwise mosquitto. `None` when the broker runs inside `tedge run all`
+/// (`broker.enable`), which restarts with the [RUN_ALL_SERVICE].
+pub async fn mqtt_broker_service(
+    service_manager: &dyn SystemServiceManager,
+    config: &TEdgeConfig,
+) -> Option<&'static str> {
+    if config.broker.enable && is_run_all_active(service_manager).await {
+        return None;
+    }
     match service_manager
         .is_service_running(SystemService::new(TEDGE_BROKER_SERVICE))
         .await
     {
-        Ok(true) => TEDGE_BROKER_SERVICE,
-        _ => "mosquitto",
+        Ok(true) => Some(TEDGE_BROKER_SERVICE),
+        _ => Some("mosquitto"),
     }
 }
 
