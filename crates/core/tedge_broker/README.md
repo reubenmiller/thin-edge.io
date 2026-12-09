@@ -171,8 +171,18 @@ mappers, configured from `tedge.toml` (or `TEDGE_BROKER_*` variables):
 | `broker.nats.bind.port` | `4222` | NATS port, on `mqtt.bind.address` |
 | `broker.state.path` | `/var/tedge/broker` | Streams, MQTT sessions and retained messages |
 | `broker.config_file` | none | A nats-server style file, used instead of the settings above |
+| `broker.stream.enable` | `true` | Keep the messages on `mqtt.topic_root` (`te.>`) in the TEDGE stream, for `tedge nats replay` |
+| `broker.stream.max_age` | `7d` | Drop stored messages older than this |
+| `broker.stream.max_bytes` | `67108864` | Drop the oldest stored messages beyond this size |
 
 MQTT is served on `mqtt.bind.address` and `mqtt.bind.port`.
+
+The TEDGE stream is created, or updated to the current limits, each time
+`tedge run all` starts the broker; with `broker.config_file` the file's owner
+manages the streams. Messages published over MQTT are stored too. Empty MQTT
+topic levels become the token `/`, so `te/device/child1///m/env` is stored as
+`te.device.child1././.m.env`; `tedge nats replay 'te.device.child1.>'` covers
+both forms.
 
 ```sh
 tedge config set broker.enable true

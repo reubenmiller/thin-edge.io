@@ -1445,6 +1445,21 @@ define_tedge_config! {
             },
         },
 
+        stream: {
+            /// Keep the messages on the thin-edge.io topics (mqtt.topic_root) in a JetStream stream named TEDGE,
+            /// so `tedge nats replay` can read them back. Created or updated when `tedge run all` starts the broker
+            #[tedge_config(example = "true", default(value = true))]
+            enable: bool,
+
+            /// Drop stored messages older than this
+            #[tedge_config(example = "7d", default(from_str = "7d"))]
+            max_age: SecondsOrHumanTime,
+
+            /// Drop the oldest stored messages once the stream holds more than this many bytes
+            #[tedge_config(example = "67108864", default(value = 67108864u64))]
+            max_bytes: u64,
+        },
+
         state: {
             /// The directory where tedge-broker stores its streams, MQTT sessions and retained messages
             #[tedge_config(example = "/var/tedge/broker", default(from_str = "/var/tedge/broker"))]

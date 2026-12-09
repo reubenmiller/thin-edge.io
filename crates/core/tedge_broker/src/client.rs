@@ -480,6 +480,32 @@ impl Client {
         Ok(value)
     }
 
+    /// Creates the stream described by `config` (a JetStream stream
+    /// configuration), or updates it to `config` if it exists; returns
+    /// whether it was created
+    pub async fn ensure_stream(&mut self, config: Value) -> Result<bool, ClientError> {
+        let name = config["name"]
+            .as_str()
+            .ok_or_else(|| ClientError::JetStream("the stream has no name".into()))?
+            .to_string();
+        match self
+            .js_api(&format!("STREAM.INFO.{name}"), Value::Null)
+            .await
+        {
+            Ok(_) => {
+                self.js_api(&format!("STREAM.UPDATE.{name}"), config)
+                    .await?;
+                Ok(false)
+            }
+            Err(ClientError::JetStream(_)) => {
+                self.js_api(&format!("STREAM.CREATE.{name}"), config)
+                    .await?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The one stream that stores messages on `subject`
     pub async fn stream_for(&mut self, subject: &str) -> Result<String, ClientError> {
         let reply = self
