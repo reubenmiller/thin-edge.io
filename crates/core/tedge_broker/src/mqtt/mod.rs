@@ -11,6 +11,7 @@
 //! [snapshot]).
 
 mod codec;
+mod journal;
 mod snapshot;
 mod topic;
 
@@ -24,6 +25,7 @@ use crate::security::User;
 use crate::server::deny_list;
 use crate::server::Broker;
 use crate::server::ClientHandle;
+use crate::server::DeliveryLog;
 use crate::server::Outbound;
 use crate::server::Subscription;
 use bytes::Bytes;
@@ -34,7 +36,7 @@ use codec::Connect;
 use codec::Packet;
 use codec::Publish;
 use codec::Reply;
-use snapshot::SavedMessage;
+use journal::Journal;
 use snapshot::SavedSession;
 use snapshot::Snapshot;
 use std::collections::BTreeMap;
@@ -73,6 +75,15 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
+/// Publish acks from JetStream waiting to be read, per connection
+const STORE_ACK_QUEUE: usize = 65_536;
+
+/// Where retained messages, sessions and the queues of persistent sessions are kept
+pub(crate) struct Persistence {
+    pub dir: Utf8PathBuf,
+    /// `fsync` before acknowledging a publish, as JetStream's `sync_interval: always`
+    pub sync_always: bool,
+}
 
 pub(crate) struct Mqtt {
     broker: Arc<Broker>,
@@ -91,6 +102,8 @@ pub(crate) struct Mqtt {
     stopping: CancellationToken,
     tls: Option<Tls>,
     auth: Authenticator,
+    /// QoS 1 and 2 messages owed to persistent sessions
+    journal: Option<Arc<Journal>>,
 }
 
 #[derive(Clone)]
@@ -127,6 +140,61 @@ struct Session {
     /// QoS 2 publishes received and not yet released, to drop duplicates
     incoming_qos2: HashSet<u16>,
     next_pid: u16,
+    /// Journal records of the messages owed to a persistent session
+    log: Option<Arc<dyn DeliveryLog>>,
+    /// PUBACKs and PUBRECs for the client's publishes, sent in order once
+    /// each publish is stored
+    acks: VecDeque<PendingAck>,
+    next_ack: u64,
+    /// `$MQTT.ack.<id>.`: JetStream sends store acks for this connection here
+    ack_prefix: Bytes,
+    /// Subscriptions changed: save them before answering
+    save_now: bool,
+    /// A publish added records to the journal since the last commit started
+    commit_now: bool,
+    /// Acks numbered below this have their journal records committed
+    committed_below: u64,
+}
+
+struct PendingAck {
+    n: u64,
+    pid: u16,
+    reply: Reply,
+    /// No stream stores the message, or one has
+    ready: bool,
+    /// Routing it added journal records, which must be committed first
+    journaled: bool,
+}
+
+/// Records the deliveries of a persistent session in the journal
+struct SessionLog {
+    journal: Arc<Journal>,
+    client_id: Bytes,
+}
+
+impl DeliveryLog for SessionLog {
+    fn record(&self, msg: &Message, qos: u8) -> Option<u64> {
+        let topic = topic::subject_to_topic(&msg.subject);
+        match self
+            .journal
+            .append(&self.client_id, &topic, &msg.payload, qos, false)
+        {
+            Ok(seq) => Some(seq),
+            Err(e) => {
+                error!(
+                    "Failed to queue a message for MQTT session {:?}: {e}",
+                    self.client_id
+                );
+                None
+            }
+        }
+    }
+
+    fn forget(&self, seq: u64) {
+        if let Err(e) = self.journal.remove(seq) {
+            error!("Failed to remove a delivered message from the MQTT queue: {e}");
+        }
+    }
 }
 
 struct Filter {
@@ -140,13 +208,15 @@ struct Outgoing {
     payload: Bytes,
     qos: u8,
     retain: bool,
+    /// Journal sequence, or 0 if not journaled
+    seq: u64,
 }
 
 enum Inflight {
     /// Waiting for PUBACK (QoS 1) or PUBREC (QoS 2)
     Sent(Outgoing),
-    /// PUBREL sent, waiting for PUBCOMP
-    Released,
+    /// PUBREL sent, waiting for PUBCOMP; holds the journal sequence
+    Released(u64),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,13 +247,26 @@ impl Mqtt {
     /// Starts the MQTT front end, restoring the state saved in `state_file`
     pub fn new(
         broker: Arc<Broker>,
-        state_file: Option<Utf8PathBuf>,
+        persistence: Option<Persistence>,
         autosave: Duration,
         tls: Option<Tls>,
         auth: Authenticator,
     ) -> Arc<Self> {
         let max_packet = broker.config.max_payload + 65_536 + 16;
-        let mqtt = Mqtt {
+        let state_file = persistence.as_ref().map(|p| p.dir.join("mqtt.dat"));
+        let (journal, owed) = match &persistence {
+            Some(p) => {
+                match Journal::open(&p.dir.join("mqtt-queue"), p.sync_always) {
+                    Ok((journal, owed)) => (Some(Arc::new(journal)), owed),
+                    Err(e) => {
+                        error!("Cannot open the MQTT session queue; queues are kept in memory only: {e}");
+                        (None, HashMap::new())
+                    }
+                }
+            }
+            None => (None, HashMap::new()),
+        };
+        let mut mqtt = Mqtt {
             broker,
             retained: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -195,17 +278,19 @@ impl Mqtt {
             stopping: CancellationToken::new(),
             tls,
             auth,
+            journal: None,
         };
+        mqtt.journal = journal;
         if let Some(path) = &mqtt.state_file {
             match Snapshot::load(path) {
-                Ok(snapshot) => mqtt.restore(snapshot),
+                Ok(snapshot) => mqtt.restore(snapshot, owed),
                 Err(e) => error!("Cannot read MQTT state from {path}; starting empty: {e}"),
             }
         }
         Arc::new(mqtt)
     }
 
-    fn restore(&self, snapshot: Snapshot) {
+    fn restore(&self, snapshot: Snapshot, mut owed: HashMap<String, Vec<journal::Owed>>) {
         let mut retained = self.retained.lock().unwrap();
         for (subject, payload, qos) in snapshot.retained {
             retained.insert(subject, Retained { payload, qos });
@@ -214,24 +299,34 @@ impl Mqtt {
         let mut persistent = self.persistent_filters.lock().unwrap();
         let count = snapshot.sessions.len();
         for saved in snapshot.sessions {
-            let mut session = Session::new(&self.broker, saved.client_id.clone(), true);
+            let mut session = self.new_session(saved.client_id.clone(), true);
             for (filter, qos) in &saved.filters {
                 if let Ok(subjects) = topic::filter_to_subjects(filter) {
                     session.subscribe(&self.broker, filter.clone(), &subjects, *qos);
                 }
             }
-            session.queued = saved
-                .queued
+            session.queued = owed
+                .remove(&saved.client_id)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|m| Outgoing {
                     topic: m.topic,
                     payload: m.payload,
                     qos: m.qos,
                     retain: m.retain,
+                    seq: m.seq,
                 })
                 .collect();
             persistent.insert(saved.client_id.clone(), saved.filters.into_iter().collect());
             sessions.insert(saved.client_id, Slot::Offline(Box::new(session)));
+        }
+        // Owed to sessions whose subscriptions were never saved
+        if let Some(journal) = &self.journal {
+            for m in owed.into_values().flatten() {
+                if let Err(e) = journal.remove(m.seq) {
+                    error!("Cannot clean up the MQTT session queue: {e}");
+                }
+            }
         }
         info!(
             "Restored {} retained MQTT message(s) and {count} session(s)",
@@ -239,8 +334,18 @@ impl Mqtt {
         );
     }
 
-    /// The state to save. Messages that reached offline sessions since the
-    /// last call are moved from their channels into their saved queues.
+    fn new_session(&self, client_id: String, persistent: bool) -> Session {
+        let log = match &self.journal {
+            Some(journal) if persistent => Some(Arc::new(SessionLog {
+                journal: journal.clone(),
+                client_id: Bytes::from(client_id.clone()),
+            }) as Arc<dyn DeliveryLog>),
+            _ => None,
+        };
+        Session::new(&self.broker, client_id, persistent, log)
+    }
+
+    /// The state to save; the messages queued for sessions are in the journal
     fn snapshot(&self) -> Snapshot {
         let retained = self
             .retained
@@ -249,33 +354,15 @@ impl Mqtt {
             .iter()
             .map(|(subject, r)| (subject.clone(), r.payload.clone(), r.qos))
             .collect();
-        let mut sessions = self.sessions.lock().unwrap();
         let persistent = self.persistent_filters.lock().unwrap();
-        let mut saved = Vec::with_capacity(persistent.len());
-        for (client_id, filters) in persistent.iter() {
-            let mut queued = Vec::new();
-            if let Some(Slot::Offline(session)) = sessions.get_mut(client_id) {
-                session.drain_offline();
-                let inflight = session.inflight.values().filter_map(|state| match state {
-                    Inflight::Sent(m) => Some(m),
-                    Inflight::Released => None,
-                });
-                queued = inflight
-                    .chain(&session.queued)
-                    .map(|m| SavedMessage {
-                        topic: m.topic.clone(),
-                        payload: m.payload.clone(),
-                        qos: m.qos,
-                        retain: m.retain,
-                    })
-                    .collect();
-            }
-            saved.push(SavedSession {
+        let saved = persistent
+            .iter()
+            .map(|(client_id, filters)| SavedSession {
                 client_id: client_id.clone(),
                 filters: filters.iter().map(|(f, q)| (f.clone(), *q)).collect(),
-                queued,
-            });
-        }
+                queued: Vec::new(),
+            })
+            .collect();
         Snapshot {
             retained,
             sessions: saved,
@@ -284,14 +371,15 @@ impl Mqtt {
 
     /// Whether the state changed since it was last saved
     fn needs_saving(&self) -> bool {
-        if self.dirty.load(Ordering::Relaxed) {
-            return true;
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    /// Hands pending journal syncs to a blocking thread
+    /// Syncs the journal on a timer, off the async runtime
+    async fn sync_journal(&self) {
+        if let Some(journal) = &self.journal {
+            journal.clone().sync().await;
         }
-        let sessions = self.sessions.lock().unwrap();
-        sessions.values().any(|slot| match slot {
-            Slot::Offline(session) => !session.rx.is_empty(),
-            Slot::Online { .. } => false,
-        })
     }
 
     async fn save(self: &Arc<Self>) {
@@ -330,6 +418,7 @@ impl Mqtt {
         if self.state_file.is_some() {
             self.save().await;
         }
+        self.sync_journal().await;
     }
 
     fn mark_dirty(&self) {
@@ -378,6 +467,7 @@ impl Mqtt {
                     if self.needs_saving() {
                         self.save().await;
                     }
+                    self.sync_journal().await;
                     continue;
                 }
                 _ = shutdown.cancelled() => return,
@@ -515,22 +605,33 @@ impl Mqtt {
         );
         codec::encode_connack(&mut wbuf, present, codec::CONNACK_ACCEPTED);
 
+        // JetStream acks the client's publishes on stream subjects to this connection.
+        let (ack_tx, mut ack_rx) = mpsc::channel(STORE_ACK_QUEUE);
+        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
+        session.ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
+        session.acks.clear();
+        let ack_subject = Bytes::from([&session.ack_prefix[..], b"*"].concat());
+        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
+        self.broker.add_subscription(&ack_sub);
+
         let result = self
             .run(
                 &mut session,
                 &connect,
                 &kick,
+                &mut ack_rx,
                 &mut reader,
                 &mut writer,
                 rbuf,
                 wbuf,
             )
             .await;
+        self.broker.remove_subscription(&ack_sub);
 
         let graceful = matches!(result, Ok(true));
         if !graceful {
             if let Some((will, subject)) = will {
-                self.route(&will, subject, session.handle.id);
+                self.route(&will, subject, session.handle.id, None);
             }
         }
         self.release(&connect, conn, session);
@@ -540,10 +641,11 @@ impl Mqtt {
     /// Serves a connected client; returns `true` if it sent DISCONNECT
     #[allow(clippy::too_many_arguments)]
     async fn run<R, W>(
-        &self,
+        self: &Arc<Self>,
         session: &mut Session,
         connect: &Connect,
         kick: &CancellationToken,
+        store_acks: &mut mpsc::Receiver<Outbound>,
         reader: &mut R,
         writer: &mut W,
         mut rbuf: BytesMut,
@@ -562,6 +664,8 @@ impl Mqtt {
         let keep_alive = Duration::from_millis(u64::from(connect.keep_alive) * 1500);
         let deadline = tokio::time::sleep(keep_alive);
         tokio::pin!(deadline);
+        let mut commit: Option<tokio::task::JoinHandle<()>> = None;
+        let mut committing_below = 0;
 
         loop {
             if rbuf.capacity() - rbuf.len() < READ_BUFFER / 2 {
@@ -576,14 +680,40 @@ impl Mqtt {
                     if connect.keep_alive > 0 {
                         deadline.as_mut().reset(tokio::time::Instant::now() + keep_alive);
                     }
+                    let mut disconnect = false;
                     while let Some(packet) = codec::decode(&mut rbuf, self.max_packet)? {
                         if self.handle(packet, session, &mut wbuf)? {
-                            writer.write_all(&wbuf).await?;
-                            return Ok(true);
+                            disconnect = true;
+                            break;
                         }
+                    }
+                    if std::mem::take(&mut session.save_now) {
+                        self.save().await;
+                    }
+                    if disconnect {
+                        if let Some(running) = commit.take() {
+                            let _ = running.await;
+                        }
+                        if let (Some(journal), true) = (&self.journal, session.commit_now) {
+                            journal.clone().commit().await;
+                        }
+                        session.committed_below = session.next_ack;
+                        session.flush_acks(&mut wbuf);
+                        writer.write_all(&wbuf).await?;
+                        return Ok(true);
                     }
                     if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE {
                         rbuf = BytesMut::with_capacity(READ_BUFFER);
+                    }
+                }
+                _ = async { commit.as_mut().expect("checked").await }, if commit.is_some() => {
+                    commit = None;
+                    session.committed_below = committing_below;
+                }
+                Some(ack) = store_acks.recv() => {
+                    session.stored(&ack);
+                    while let Ok(ack) = store_acks.try_recv() {
+                        session.stored(&ack);
                     }
                 }
                 Some(out) = session.rx.recv(), if room => {
@@ -597,7 +727,22 @@ impl Mqtt {
                 _ = kick.cancelled() => return Err(MqttError::TakenOver),
                 _ = self.stopping.cancelled() => return Ok(true),
             }
+            // What the client published is queued for persistent sessions
+            // before it is acknowledged. The connection keeps reading while a
+            // sync runs, and the next sync covers what arrived meanwhile.
+            // Deletes need no commit: a lost one only means a redelivery.
+            if let (Some(journal), true, None) = (&self.journal, session.commit_now, &commit) {
+                session.commit_now = false;
+                committing_below = session.next_ack;
+                if journal.sync_always() {
+                    commit = Some(tokio::spawn(journal.clone().commit()));
+                } else {
+                    journal.clone().commit().await;
+                    session.committed_below = committing_below;
+                }
+            }
             session.pump(&mut wbuf);
+            session.flush_acks(&mut wbuf);
             if !wbuf.is_empty() {
                 writer.write_all(&wbuf).await?;
                 wbuf.clear();
@@ -625,30 +770,56 @@ impl Mqtt {
                 if !allowed {
                     debug!("Dropping a publish to {subject:?}: not allowed");
                 }
+                let from = session.handle.id;
                 match publish.qos {
-                    0 if allowed => self.route(&publish, subject, session.handle.id),
-                    0 => {}
-                    1 => {
+                    0 => {
                         if allowed {
-                            self.route(&publish, subject, session.handle.id);
+                            self.route(&publish, subject, from, None);
                         }
-                        codec::encode_ack(wbuf, Reply::PubAck, publish.pid);
                     }
-                    _ => {
-                        // Routed once; a resent duplicate is only acknowledged.
-                        if session.incoming_qos2.insert(publish.pid) && allowed {
-                            self.route(&publish, subject, session.handle.id);
-                        }
-                        codec::encode_ack(wbuf, Reply::PubRec, publish.pid);
+                    qos => {
+                        // QoS 2 is routed once; a resent duplicate is only acknowledged.
+                        let first = qos == 1 || session.incoming_qos2.insert(publish.pid);
+                        let appended = self.journal.as_ref().map(|j| j.appended());
+                        let n = session.next_ack;
+                        session.next_ack += 1;
+                        let ack_subject = Bytes::from(format!(
+                            "{}{n}",
+                            String::from_utf8_lossy(&session.ack_prefix)
+                        ));
+                        // Acknowledged once a stream has stored it, if one does.
+                        let waits = allowed
+                            && first
+                            && self.route(&publish, subject, from, Some(ack_subject));
+                        let journaled = self.journal.as_ref().map(|j| j.appended()) != appended;
+                        session.commit_now |= journaled;
+                        session.acks.push_back(PendingAck {
+                            n,
+                            pid: publish.pid,
+                            reply: if qos == 1 {
+                                Reply::PubAck
+                            } else {
+                                Reply::PubRec
+                            },
+                            ready: !waits,
+                            journaled,
+                        });
                     }
                 }
             }
             Packet::PubAck(pid) | Packet::PubComp(pid) => {
-                session.inflight.remove(&pid);
+                let seq = match session.inflight.remove(&pid) {
+                    Some(Inflight::Sent(m)) => m.seq,
+                    Some(Inflight::Released(seq)) => seq,
+                    None => 0,
+                };
+                session.forget(seq);
             }
             Packet::PubRec(pid) => {
                 if let Some(state) = session.inflight.get_mut(&pid) {
-                    *state = Inflight::Released;
+                    if let Inflight::Sent(m) = state {
+                        *state = Inflight::Released(m.seq);
+                    }
                 }
                 codec::encode_ack(wbuf, Reply::PubRel, pid);
             }
@@ -681,6 +852,7 @@ impl Mqtt {
                 }
                 codec::encode_suback(wbuf, pid, &codes);
                 self.set_persistent_filters(session);
+                session.save_now |= session.persistent && self.state_file.is_some();
                 for (subjects, qos) in granted {
                     for message in self.retained_matching(&subjects, qos) {
                         session.enqueue(message, wbuf);
@@ -693,6 +865,7 @@ impl Mqtt {
                 }
                 codec::encode_ack(wbuf, Reply::UnsubAck, pid);
                 self.set_persistent_filters(session);
+                session.save_now |= session.persistent && self.state_file.is_some();
             }
             Packet::PingReq => codec::encode_pingresp(wbuf),
             Packet::Disconnect => return Ok(true),
@@ -700,8 +873,15 @@ impl Mqtt {
         Ok(false)
     }
 
-    /// Publishes an MQTT message (or will) to MQTT and NATS subscribers
-    fn route(&self, publish: &Publish, subject: Bytes, from: u64) {
+    /// Publishes an MQTT message (or will) to MQTT and NATS subscribers;
+    /// returns whether a store ack will be sent to `store_ack`
+    fn route(
+        &self,
+        publish: &Publish,
+        subject: Bytes,
+        from: u64,
+        store_ack: Option<Bytes>,
+    ) -> bool {
         if publish.retain {
             let mut retained = self.retained.lock().unwrap();
             if publish.payload.is_empty() {
@@ -723,7 +903,8 @@ impl Mqtt {
             headers: None,
             payload: publish.payload.clone(),
         };
-        self.broker.publish(msg, from, false, publish.qos);
+        self.broker
+            .publish_and_store(msg, from, false, publish.qos, store_ack)
     }
 
     fn retained_matching(&self, subjects: &[Bytes], qos: u8) -> Vec<Outgoing> {
@@ -736,6 +917,7 @@ impl Mqtt {
                 payload: r.payload.clone(),
                 qos: r.qos.min(qos),
                 retain: true,
+                seq: 0,
             })
             .collect()
     }
@@ -779,12 +961,11 @@ impl Mqtt {
                             },
                         );
                         let persistent = !connect.clean_session;
-                        let new =
-                            || Session::new(&self.broker, connect.client_id.clone(), persistent);
+                        let new = || self.new_session(connect.client_id.clone(), persistent);
                         return match previous {
                             Some(Slot::Offline(session)) if persistent => (*session, true),
                             Some(Slot::Offline(session)) => {
-                                session.remove_subscriptions(&self.broker);
+                                session.discard(&self.broker);
                                 self.forget_session(&connect.client_id);
                                 (new(), false)
                             }
@@ -821,14 +1002,14 @@ impl Mqtt {
             Some(Slot::Online { conn: c, .. }) if *c == conn
         );
         if !ours {
-            session.remove_subscriptions(&self.broker);
+            session.discard(&self.broker);
             return;
         }
         let Some(Slot::Online { released, .. }) = sessions.remove(&connect.client_id) else {
             return;
         };
         if connect.clean_session {
-            session.remove_subscriptions(&self.broker);
+            session.discard(&self.broker);
         } else {
             self.mark_dirty();
             sessions.insert(connect.client_id.clone(), Slot::Offline(Box::new(session)));
@@ -846,7 +1027,12 @@ fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
 }
 
 impl Session {
-    fn new(broker: &Broker, client_id: String, persistent: bool) -> Session {
+    fn new(
+        broker: &Broker,
+        client_id: String,
+        persistent: bool,
+        log: Option<Arc<dyn DeliveryLog>>,
+    ) -> Session {
         let (tx, rx) = mpsc::channel(SESSION_QUEUE);
         Session {
             client_id,
@@ -860,6 +1046,75 @@ impl Session {
             queued: VecDeque::new(),
             incoming_qos2: HashSet::new(),
             next_pid: 0,
+            log,
+            acks: VecDeque::new(),
+            next_ack: 0,
+            ack_prefix: Bytes::new(),
+            save_now: false,
+            commit_now: false,
+            committed_below: 0,
+        }
+    }
+
+    /// The message with this journal sequence is no longer owed
+    fn forget(&self, seq: u64) {
+        if let (Some(log), true) = (&self.log, seq > 0) {
+            log.forget(seq);
+        }
+    }
+
+    /// Ends the session: removes its subscriptions and what it was owed
+    fn discard(mut self, broker: &Broker) {
+        self.remove_subscriptions(broker);
+        self.rx.close();
+        while let Ok(out) = self.rx.try_recv() {
+            self.forget(out.seq);
+        }
+        for m in &self.queued {
+            self.forget(m.seq);
+        }
+        for state in self.inflight.values() {
+            self.forget(match state {
+                Inflight::Sent(m) => m.seq,
+                Inflight::Released(seq) => *seq,
+            });
+        }
+    }
+
+    /// JetStream stored one of the client's publishes
+    fn stored(&mut self, ack: &Outbound) {
+        let subject = &ack.msg.subject;
+        let Some(n) = subject
+            .strip_prefix(&self.ack_prefix[..])
+            .and_then(|n| std::str::from_utf8(n).ok())
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return;
+        };
+        if ack.msg.payload.windows(8).any(|w| w == b"\"error\"") {
+            // MQTT 3.1.1 has no way to report it; the publish is acknowledged anyway.
+            warn!(
+                "A stream refused a publish from MQTT client {:?}: {}",
+                self.client_id,
+                String::from_utf8_lossy(&ack.msg.payload)
+            );
+        }
+        if let Some(pending) = self.acks.iter_mut().find(|a| a.n == n) {
+            pending.ready = true;
+        }
+    }
+
+    /// Sends the acks that are due, in the order the publishes arrived
+    fn flush_acks(&mut self, wbuf: &mut BytesMut) {
+        let committed_below = self.committed_below;
+        while self
+            .acks
+            .front()
+            .is_some_and(|a| a.ready && (!a.journaled || a.n < committed_below))
+        {
+            if let Some(ack) = self.acks.pop_front() {
+                codec::encode_ack(wbuf, ack.reply, ack.pid);
+            }
         }
     }
 
@@ -867,7 +1122,15 @@ impl Session {
         self.unsubscribe(broker, &filter);
         let subs: Vec<Arc<Subscription>> = subjects
             .iter()
-            .map(|s| Subscription::new(self.handle.clone(), s.clone(), qos, self.deny.clone()))
+            .map(|s| {
+                Subscription::new(
+                    self.handle.clone(),
+                    s.clone(),
+                    qos,
+                    self.deny.clone(),
+                    self.log.clone(),
+                )
+            })
             .collect();
         for sub in &subs {
             broker.add_subscription(sub);
@@ -902,6 +1165,7 @@ impl Session {
         // Only filters that start with `$` see `$JS...`, `$KV...` and the like.
         let subject = &out.msg.subject;
         if subject.first() == Some(&b'$') && !self.filters.keys().any(|f| f.starts_with(b"$")) {
+            self.forget(out.seq);
             return None;
         }
         Some(Outgoing {
@@ -909,24 +1173,8 @@ impl Session {
             payload: out.msg.payload.clone(),
             qos: out.qos,
             retain: false,
+            seq: out.seq,
         })
-    }
-
-    /// Moves messages routed to an offline session into its queue, so they
-    /// can be saved; the queue keeps at most [SESSION_QUEUE] of them
-    fn drain_offline(&mut self) {
-        while let Ok(out) = self.rx.try_recv() {
-            if self.queued.len() >= SESSION_QUEUE {
-                debug!(
-                    "Queue of MQTT session {:?} is full; dropping a message",
-                    self.client_id
-                );
-                continue;
-            }
-            if let Some(message) = self.outgoing(&out) {
-                self.queued.push_back(message);
-            }
-        }
     }
 
     fn enqueue(&mut self, message: Outgoing, wbuf: &mut BytesMut) {
@@ -970,7 +1218,7 @@ impl Session {
                 Inflight::Sent(m) => {
                     codec::encode_publish(wbuf, &m.topic, &m.payload, m.qos, m.retain, true, *pid)
                 }
-                Inflight::Released => codec::encode_ack(wbuf, Reply::PubRel, *pid),
+                Inflight::Released(_) => codec::encode_ack(wbuf, Reply::PubRel, *pid),
             }
         }
     }
@@ -998,7 +1246,7 @@ mod tests {
     #[tokio::test]
     async fn retained_messages_and_offline_queues_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let state = Utf8Path::from_path(dir.path()).unwrap().join("mqtt.dat");
+        let state = Utf8Path::from_path(dir.path()).unwrap().to_owned();
 
         let mqtt = start(&state);
         let mut device = TestClient::connect(&mqtt, "device", false).await;
@@ -1030,6 +1278,44 @@ mod tests {
             observer.read().await,
             Packet::Publish("status/main".into(), "up".into(), 0, true)
         );
+    }
+
+    #[tokio::test]
+    async fn acknowledged_messages_for_offline_sessions_survive_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Utf8Path::from_path(dir.path()).unwrap().to_owned();
+
+        let crashed = start(&state);
+        let mut device = TestClient::connect(&crashed, "device", false).await;
+        device.read().await;
+        device.subscribe(1, "cmd/+", 2).await;
+        // Saved before the SUBACK
+        assert_eq!(device.read().await, Packet::SubAck(1, vec![2]));
+        device.disconnect().await;
+        let mut service = TestClient::connect(&crashed, "service", true).await;
+        service.read().await;
+        for pid in 1..=3 {
+            service
+                .publish("cmd/restart", &pid.to_string(), 1, false, pid)
+                .await;
+            assert_eq!(service.read().await, Packet::PubAck(pid));
+        }
+
+        // No shutdown: a second broker reads what the first one left.
+        let mqtt = start(&state);
+        let mut device = TestClient::connect(&mqtt, "device", false).await;
+        assert_eq!(device.read().await, Packet::ConnAck(true, 0));
+        let mut received = Vec::new();
+        for _ in 1..=3 {
+            match device.read().await {
+                Packet::Publish(topic, payload, 1, false) if topic == "cmd/restart" => {
+                    received.push(payload)
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(received, vec!["1", "2", "3"]);
+        drop(crashed);
     }
 
     #[tokio::test]
@@ -1085,7 +1371,10 @@ mod tests {
     fn start(state: &Utf8Path) -> Arc<Mqtt> {
         Mqtt::new(
             Broker::new(BrokerConfig::default()),
-            Some(state.to_owned()),
+            Some(Persistence {
+                dir: state.to_owned(),
+                sync_always: false,
+            }),
             Duration::from_secs(1),
             None,
             Authenticator::open(),

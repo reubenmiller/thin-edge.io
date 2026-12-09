@@ -265,7 +265,7 @@ pub(crate) fn encode_ack(out: &mut BytesMut, kind: Reply, pid: u16) {
     out.put_u16(pid);
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reply {
     PubAck,
     PubRec,

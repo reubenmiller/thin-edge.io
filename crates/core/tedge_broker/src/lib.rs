@@ -119,8 +119,15 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         None => None,
     };
     let serve = tokio::spawn(broker.clone().serve(listener, shutdown.clone()));
-    // With JetStream, MQTT state is saved next to the streams.
-    let mqtt_state = js_store_dir(&broker).map(|dir| dir.join("mqtt.dat"));
+    // With JetStream, MQTT state is saved next to the streams, and synced as they are.
+    let mqtt_state = js_store_dir(&broker).map(|dir| mqtt::Persistence {
+        dir,
+        sync_always: broker
+            .config
+            .jetstream
+            .as_ref()
+            .is_some_and(|js| js.sync_interval.is_none()),
+    });
     let mqtt_autosave = broker
         .config
         .jetstream

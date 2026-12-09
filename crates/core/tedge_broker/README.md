@@ -75,11 +75,23 @@ Messages from NATS clients reach MQTT subscribers at QoS 0.
 MQTT subscribers only see subjects that start with `$` (such as `$JS.API...`)
 if one of their filters starts with `$`.
 
-With JetStream configured, retained messages and persistent sessions
-(subscriptions and queued messages) are saved to `<store_dir>/mqtt.dat`, like
-mosquitto's `persistence`: rewritten when changed, at most once per
-`sync_interval`, and on shutdown. A crash loses at most that interval of
-changes. Each session queues up to 10,000 messages and keeps up to 20 QoS 1/2
+With JetStream configured, MQTT QoS 1 and 2 survive a crash of the broker:
+
+- A PUBACK (or PUBREC) is sent only once every stream that captures the topic
+  has stored the message. PUBACKs keep the order of the publishes.
+- QoS 1 and 2 messages for a persistent session are appended to a journal,
+  `<store_dir>/mqtt-queue/`, before the publisher is acknowledged, and removed
+  when the subscriber acknowledges them. On start, what is left is queued
+  again for its session.
+- Subscriptions of persistent sessions are saved to `<store_dir>/mqtt.dat`
+  before the SUBACK. Retained messages are saved there too, at most once per
+  `sync_interval` and on shutdown, so a crash can lose the latest ones.
+
+Without `sync_interval: always`, "stored" means written to the operating
+system, which survives a crash of the broker but not a power cut. With it,
+the broker syncs to disk before acknowledging.
+
+Each session queues up to 10,000 messages and keeps up to 20 QoS 1/2
 messages in flight; when the queue is full, new messages are dropped instead
 of disconnecting the client.
 
@@ -137,6 +149,10 @@ mqtt {
 - MQTT connections (`src/mqtt/`) use the same subscription index and
   per-connection channels as NATS connections. A persistent session keeps its
   subscriptions and its channel while the client is offline, so messages for
-  it queue up without any extra routing.
+  it queue up without any extra routing. Its subscriptions also write each
+  QoS 1/2 delivery to the session journal as it is routed. An MQTT publish to
+  a stream subject carries an internal reply subject, `$MQTT.ack.<id>.<n>`,
+  so JetStream's publish ack comes back to the connection, which then sends
+  the PUBACK.
 - The broker reports nats-server version 2.11.0 in `INFO` because client
   libraries choose API variants by server version.

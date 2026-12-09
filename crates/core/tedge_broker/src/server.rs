@@ -86,6 +86,8 @@ pub(crate) struct Subscription {
     qos: u8,
     /// Subjects the subscriber's user must not receive
     deny: Option<Arc<Vec<Bytes>>>,
+    /// Records QoS 1 and 2 deliveries durably (persistent MQTT sessions)
+    log: Option<Arc<dyn DeliveryLog>>,
     delivered: AtomicU64,
     /// Auto-unsubscribe after this many messages; 0 means no limit
     max: AtomicU64,
@@ -98,6 +100,7 @@ impl Subscription {
         subject: Bytes,
         qos: u8,
         deny: Option<Arc<Vec<Bytes>>>,
+        log: Option<Arc<dyn DeliveryLog>>,
     ) -> Arc<Self> {
         Arc::new(Subscription {
             client,
@@ -106,10 +109,21 @@ impl Subscription {
             sid: Bytes::new(),
             qos,
             deny,
+            log,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         })
     }
+}
+
+/// Durable record of the QoS 1 and 2 messages owed to a subscriber, written
+/// before the publisher is acknowledged
+pub(crate) trait DeliveryLog: Send + Sync {
+    /// Records a delivery; returns its sequence, or `None` if it failed
+    fn record(&self, msg: &Message, qos: u8) -> Option<u64>;
+
+    /// The delivery was acknowledged or dropped
+    fn forget(&self, seq: u64);
 }
 
 pub(crate) struct ClientHandle {
@@ -140,6 +154,8 @@ pub(crate) struct Outbound {
     /// QoS to deliver an MQTT message with: the lower of the publisher's and
     /// the subscriber's
     pub(crate) qos: u8,
+    /// Sequence in the subscription's [DeliveryLog], or 0
+    pub(crate) seq: u64,
 }
 
 impl Broker {
@@ -283,12 +299,32 @@ impl Broker {
 
     /// Routes a message; `qos` is the MQTT QoS it was published with (0 for NATS)
     pub(crate) fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool, qos: u8) {
+        self.publish_and_store(msg, from, from_wants_no_responders, qos, None);
+    }
+
+    /// Routes a message, and asks JetStream to send its publish ack to
+    /// `store_ack` (instead of the message's own reply subject) if a stream
+    /// stores it; returns whether such an ack will come
+    pub(crate) fn publish_and_store(
+        &self,
+        msg: Message,
+        from: u64,
+        from_wants_no_responders: bool,
+        qos: u8,
+        store_ack: Option<Bytes>,
+    ) -> bool {
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
+        let mut acked = false;
         if let Some(js) = self.jetstream.get() {
             if js.claims(&msg.subject) {
-                js.submit(msg.clone());
+                let mut stored = msg.clone();
+                let wants_ack = store_ack.is_some();
+                if wants_ack {
+                    stored.reply = store_ack;
+                }
+                acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
                 claimed = true;
             }
         }
@@ -301,6 +337,7 @@ impl Broker {
                 self.send_no_responders(reply, from);
             }
         }
+        acked
     }
 
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
@@ -365,10 +402,21 @@ impl Broker {
                 self.subs.write().unwrap().remove(&sub.subject, sub);
             }
         }
+        let qos = qos.min(sub.qos);
+        let seq = match &sub.log {
+            Some(log) if qos > 0 => log.record(msg, qos).unwrap_or(0),
+            _ => 0,
+        };
         let out = Outbound {
             msg: msg.clone(),
             sid: sub.sid.clone(),
-            qos: qos.min(sub.qos),
+            qos,
+            seq,
+        };
+        let forget = || {
+            if let (Some(log), true) = (&sub.log, seq > 0) {
+                log.forget(seq);
+            }
         };
         match sub.client.tx.try_send(out) {
             Ok(()) => true,
@@ -377,6 +425,7 @@ impl Broker {
                     "Queue of client {} is full; dropping a message",
                     sub.client.id
                 );
+                forget();
                 false
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -388,7 +437,10 @@ impl Broker {
                 false
             }
             // The connection is closing; its subscriptions are being removed.
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                forget();
+                false
+            }
         }
     }
 
@@ -661,6 +713,7 @@ impl Connection {
             sid: sid.clone(),
             qos: 0,
             deny: self.deny.clone(),
+            log: None,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
@@ -696,6 +749,12 @@ impl Connection {
             index.remove(&sub.subject, &sub);
         }
     }
+}
+
+/// Whether JetStream answers a message on this subject with a publish ack
+/// (API requests and consumer acks are claimed too, but answered otherwise)
+fn stored_ack_expected(subject: &[u8]) -> bool {
+    !subject.starts_with(b"$JS.")
 }
 
 /// Subjects a user must not receive, if any
@@ -869,6 +928,7 @@ mod tests {
             sid: Bytes::from_static(b"1"),
             qos: 0,
             deny: None,
+            log: None,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });

@@ -120,18 +120,21 @@ impl JetStream {
             || !self.subjects.read().unwrap().matches(subject).is_empty()
     }
 
-    pub fn submit(&self, msg: Message) {
+    /// Queues a message for the engine; returns `false` if it was dropped
+    pub fn submit(&self, msg: Message) -> bool {
         if self.queued.fetch_add(1, Ordering::Relaxed) >= QUEUE {
             self.queued.fetch_sub(1, Ordering::Relaxed);
             warn!(
                 "JetStream is not keeping up; dropping a message on {:?}",
                 msg.subject
             );
-            return;
+            return false;
         }
         if self.tx.send(Request::Msg(msg)).is_err() {
             warn!("JetStream engine has stopped; dropping a message");
+            return false;
         }
+        true
     }
 
     pub fn shutdown(&self) {
