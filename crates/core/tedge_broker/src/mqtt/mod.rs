@@ -6,12 +6,13 @@
 //! publishes reach MQTT subscribers (at QoS 0, as nats-server does).
 //!
 //! A session's subscriptions stay in the index while its client is offline;
-//! messages for it then wait in the session's bounded queue. With a state
-//! file, retained messages and persistent sessions survive a restart (see
-//! [snapshot]).
+//! messages for it then wait in the session's bounded queue. With
+//! persistence, retained messages ([retained]), the queues of persistent
+//! sessions ([journal]) and their subscriptions ([snapshot]) survive a crash.
 
 mod codec;
 mod journal;
+mod retained;
 mod snapshot;
 mod topic;
 
@@ -38,6 +39,7 @@ use codec::Packet;
 use codec::Publish;
 use codec::Reply;
 use journal::Journal;
+use retained::RetainedStore;
 use snapshot::SavedSession;
 use snapshot::Snapshot;
 use std::collections::BTreeMap;
@@ -88,8 +90,7 @@ pub(crate) struct Persistence {
 
 pub(crate) struct Mqtt {
     broker: Arc<Broker>,
-    /// Retained messages by NATS subject
-    retained: Mutex<BTreeMap<Bytes, Retained>>,
+    retained: Mutex<RetainedStore>,
     sessions: Mutex<HashMap<String, Slot>>,
     /// Subscriptions of every persistent session, online or not, so they
     /// can be saved without waiting for the client to disconnect
@@ -105,12 +106,10 @@ pub(crate) struct Mqtt {
     auth: Authenticator,
     /// QoS 1 and 2 messages owed to persistent sessions
     journal: Option<Arc<Journal>>,
-}
-
-#[derive(Clone)]
-struct Retained {
-    payload: Bytes,
-    qos: u8,
+    /// The journals to commit before acknowledging a publish
+    logs: Vec<Arc<Journal>>,
+    /// Commits sync to disk (`sync_interval: always`)
+    sync_always: bool,
 }
 
 enum Slot {
@@ -269,9 +268,18 @@ impl Mqtt {
             }
             None => (None, HashMap::new()),
         };
+        let retained = match &persistence {
+            Some(p) => RetainedStore::open(&p.dir.join("mqtt-retained"), p.sync_always)
+                .unwrap_or_else(|e| {
+                    error!("Cannot open the retained MQTT messages; saving them periodically instead: {e}");
+                    RetainedStore::default()
+                }),
+            None => RetainedStore::default(),
+        };
+        let logs = journal.iter().chain(retained.log()).cloned().collect();
         let mut mqtt = Mqtt {
             broker,
-            retained: Mutex::new(BTreeMap::new()),
+            retained: Mutex::new(retained),
             sessions: Mutex::new(HashMap::new()),
             persistent_filters: Mutex::new(HashMap::new()),
             max_packet,
@@ -282,6 +290,8 @@ impl Mqtt {
             tls,
             auth,
             journal: None,
+            logs,
+            sync_always: persistence.as_ref().is_some_and(|p| p.sync_always),
         };
         mqtt.journal = journal;
         if let Some(path) = &mqtt.state_file {
@@ -295,8 +305,12 @@ impl Mqtt {
 
     fn restore(&self, snapshot: Snapshot, mut owed: HashMap<String, Vec<journal::Owed>>) {
         let mut retained = self.retained.lock().unwrap();
-        for (subject, payload, qos) in snapshot.retained {
-            retained.insert(subject, Retained { payload, qos });
+        // Retained messages saved by a version without their own log, or
+        // while it could not be opened
+        if retained.is_empty() {
+            for (subject, payload, qos) in snapshot.retained {
+                retained.set(subject, payload, qos);
+            }
         }
         let mut sessions = self.sessions.lock().unwrap();
         let mut persistent = self.persistent_filters.lock().unwrap();
@@ -348,15 +362,16 @@ impl Mqtt {
         Session::new(&self.broker, client_id, persistent, log)
     }
 
-    /// The state to save; the messages queued for sessions are in the journal
+    /// The state to save; queued and retained messages have their own logs
     fn snapshot(&self) -> Snapshot {
-        let retained = self
-            .retained
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(subject, r)| (subject.clone(), r.payload.clone(), r.qos))
-            .collect();
+        let retained = self.retained.lock().unwrap();
+        let retained = match retained.log() {
+            Some(_) => Vec::new(),
+            None => retained
+                .iter()
+                .map(|(subject, r)| (subject.clone(), r.payload.clone(), r.qos))
+                .collect(),
+        };
         let persistent = self.persistent_filters.lock().unwrap();
         let saved = persistent
             .iter()
@@ -377,12 +392,26 @@ impl Mqtt {
         self.dirty.load(Ordering::Relaxed)
     }
 
-    /// Hands pending journal syncs to a blocking thread
-    /// Syncs the journal on a timer, off the async runtime
+    /// Syncs the journals on a timer, off the async runtime
     async fn sync_journal(&self) {
-        if let Some(journal) = &self.journal {
-            journal.clone().sync().await;
+        for log in &self.logs {
+            log.clone().sync().await;
         }
+    }
+
+    /// Commits every journal; see [Journal::commit]
+    fn commit_logs(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let logs = self.logs.clone();
+        async move {
+            for log in logs {
+                log.commit().await;
+            }
+        }
+    }
+
+    /// Writes to the journals so far, to tell whether routing a message wrote any
+    fn log_writes(&self) -> u64 {
+        self.logs.iter().map(|log| log.writes()).sum()
     }
 
     async fn save(self: &Arc<Self>) {
@@ -707,8 +736,8 @@ impl Mqtt {
                         if let Some(running) = commit.take() {
                             let _ = running.await;
                         }
-                        if let (Some(journal), true) = (&self.journal, session.commit_now) {
-                            journal.clone().commit().await;
+                        if session.commit_now {
+                            self.commit_logs().await;
                         }
                         session.committed_below = session.next_ack;
                         session.flush_acks(&mut wbuf);
@@ -743,17 +772,17 @@ impl Mqtt {
                 _ = kick.cancelled() => return Err(MqttError::TakenOver),
                 _ = self.stopping.cancelled() => return Ok(true),
             }
-            // What the client published is queued for persistent sessions
-            // before it is acknowledged. The connection keeps reading while a
-            // sync runs, and the next sync covers what arrived meanwhile.
-            // Deletes need no commit: a lost one only means a redelivery.
-            if let (Some(journal), true, None) = (&self.journal, session.commit_now, &commit) {
+            // What the client published is queued for persistent sessions,
+            // or retained, before it is acknowledged. The connection keeps
+            // reading while a sync runs, and the next sync covers what
+            // arrived meanwhile.
+            if session.commit_now && commit.is_none() {
                 session.commit_now = false;
                 committing_below = session.next_ack;
-                if journal.sync_always() {
-                    commit = Some(tokio::spawn(journal.clone().commit()));
+                if self.sync_always {
+                    commit = Some(tokio::spawn(self.commit_logs()));
                 } else {
-                    journal.clone().commit().await;
+                    self.commit_logs().await;
                     session.committed_below = committing_below;
                 }
             }
@@ -790,13 +819,16 @@ impl Mqtt {
                 match publish.qos {
                     0 => {
                         if allowed {
+                            let writes = self.log_writes();
                             self.route(&publish, subject, from, None, Some(&mut session.blocked));
+                            // A retained message: written out soon, though not acknowledged
+                            session.commit_now |= self.log_writes() != writes;
                         }
                     }
                     qos => {
                         // QoS 2 is routed once; a resent duplicate is only acknowledged.
                         let first = qos == 1 || session.incoming_qos2.insert(publish.pid);
-                        let appended = self.journal.as_ref().map(|j| j.appended());
+                        let writes = self.log_writes();
                         let n = session.next_ack;
                         session.next_ack += 1;
                         let ack_subject = Bytes::from(format!(
@@ -813,7 +845,7 @@ impl Mqtt {
                                 Some(ack_subject),
                                 Some(&mut session.blocked),
                             );
-                        let journaled = self.journal.as_ref().map(|j| j.appended()) != appended;
+                        let journaled = self.log_writes() != writes;
                         session.commit_now |= journaled;
                         session.acks.push_back(PendingAck {
                             n,
@@ -907,18 +939,10 @@ impl Mqtt {
     ) -> bool {
         if publish.retain {
             let mut retained = self.retained.lock().unwrap();
-            if publish.payload.is_empty() {
-                retained.remove(&subject);
-            } else {
-                retained.insert(
-                    subject.clone(),
-                    Retained {
-                        payload: publish.payload.clone(),
-                        qos: publish.qos,
-                    },
-                );
+            retained.set(subject.clone(), publish.payload.clone(), publish.qos);
+            if retained.log().is_none() {
+                self.mark_dirty();
             }
-            self.mark_dirty();
         }
         let msg = Message {
             subject,

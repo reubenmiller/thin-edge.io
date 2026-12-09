@@ -83,9 +83,17 @@ With JetStream configured, MQTT QoS 1 and 2 survive a crash of the broker:
   `<store_dir>/mqtt-queue/`, before the publisher is acknowledged, and removed
   when the subscriber acknowledges them. On start, what is left is queued
   again for its session.
+- Retained messages are kept in a log too, `<store_dir>/mqtt-retained/`:
+  setting one appends a record and deletes the one it replaces, clearing one
+  deletes its record, and the PUBACK waits for these writes.
 - Subscriptions of persistent sessions are saved to `<store_dir>/mqtt.dat`
-  before the SUBACK. Retained messages are saved there too, at most once per
-  `sync_interval` and on shutdown, so a crash can lose the latest ones.
+  before the SUBACK.
+
+A log frees a segment only once everything before it is deleted, so one
+old record (a message owed to a device that stays offline, a retained
+message that never changes) would keep all later segments. Both logs
+therefore move their oldest record to the end once they span more than
+twice the live records plus 1,024; moved records keep their original order.
 
 Without `sync_interval: always`, "stored" means written to the operating
 system, which survives a crash of the broker but not a power cut. With it,

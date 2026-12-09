@@ -324,11 +324,13 @@ fn appended_messages_can_be_read_before_they_are_written() {
 fn sync_work_covers_segments_closed_since_the_last_sync() {
     let t = TestStore::new();
     let mut store = t.open(small_segments());
-    for i in 0..40 {
+    // Record sizes vary with the time between appends; 80 messages fill
+    // at least 5 segments of 256 bytes.
+    for i in 0..80 {
         append(&mut store, "s", &format!("message {i}"));
     }
     let segments = t.segment_files().len();
-    assert!(segments > 3);
+    assert!(segments > 3, "{segments} segments");
     let work = store.take_sync_work().unwrap().unwrap();
     // Every closed segment plus the active one, and the directory.
     assert_eq!(work.files.len(), segments);
