@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
 pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
 pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
 /// nats-server's defaults for the TLS handshake and for CONNECT to arrive
-const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -122,6 +122,17 @@ pub(crate) struct MqttConfig {
     pub tls: Option<TlsConfig>,
     /// MQTT's own credentials; the broker's `authorization` applies otherwise
     pub auth: Option<AuthConfig>,
+    /// A second listener, as mosquitto's for `mqtt.external.*` in tedge.toml
+    pub external: Option<ExternalMqttConfig>,
+}
+
+/// An MQTT listener for clients outside the device, such as child devices:
+/// clients with a certificate signed by `tls.ca_file` when it is set,
+/// any client otherwise
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalMqttConfig {
+    pub listen: SocketAddr,
+    pub tls: Option<TlsConfig>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -249,6 +260,7 @@ fn read_mqtt(
         listen: socket_addr("mqtt.listen", &host, port)?,
         tls,
         auth,
+        external: None,
     })
 }
 

@@ -5827,6 +5827,7 @@ dependencies = [
  "fastrand",
  "portable-atomic",
  "pretty_assertions",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",

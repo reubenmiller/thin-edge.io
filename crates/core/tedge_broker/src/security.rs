@@ -10,6 +10,7 @@ use crate::config::Rules;
 use crate::config::TlsConfig;
 use crate::jetstream::api::subject_matches;
 use anyhow::Context;
+use camino::Utf8Path;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::PrivateKeyDer;
@@ -47,8 +48,7 @@ impl Tls {
         let builder = match (&config.ca_file, verify) {
             (Some(ca_file), true) => {
                 let mut roots = RootCertStore::empty();
-                let cas = CertificateDer::pem_file_iter(ca_file)
-                    .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+                let cas = read_ca_certificates(ca_file)
                     .with_context(|| format!("Cannot read the CA certificates {ca_file}"))?;
                 let (added, _) = roots.add_parsable_certificates(cas);
                 anyhow::ensure!(added > 0, "No CA certificate found in {ca_file}");
@@ -69,6 +69,29 @@ impl Tls {
             map_to_user: config.verify_and_map,
         })
     }
+}
+
+/// The PEM encoded certificates in a file, or in the files of a directory
+/// (as mosquitto's `capath`, such as /etc/ssl/certs)
+fn read_ca_certificates(path: &Utf8Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    if !path.is_dir() {
+        return Ok(CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?);
+    }
+    let mut cas = Vec::new();
+    for entry in path.read_dir_utf8()? {
+        let file = entry?.into_path();
+        if !file.is_file() {
+            continue;
+        }
+        // Skip what is not a certificate, as mosquitto and OpenSSL do
+        match CertificateDer::pem_file_iter(&file)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        {
+            Ok(certs) => cas.extend(certs),
+            Err(e) => tracing::debug!("Ignoring {file}: {e}"),
+        }
+    }
+    Ok(cas)
 }
 
 /// Names a client certificate can be mapped to a user by, in nats-server's
@@ -309,7 +332,42 @@ pub(crate) fn covers(pattern: &[u8], subject: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::config::UserConfig;
+    use camino::Utf8PathBuf;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn client_certificates_can_be_checked_against_a_directory_of_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = Utf8Path::from_path(dir.path()).unwrap();
+        let ca = rcgen::generate_simple_self_signed(vec!["ca".into()]).unwrap();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cas = dir_path.join("cas");
+        std::fs::create_dir(&cas).unwrap();
+        std::fs::write(cas.join("ca.pem"), ca.cert.pem()).unwrap();
+        std::fs::write(cas.join("README"), "not a certificate").unwrap();
+        std::fs::write(dir_path.join("server.pem"), server.cert.pem()).unwrap();
+        std::fs::write(
+            dir_path.join("server.key"),
+            server.signing_key.serialize_pem(),
+        )
+        .unwrap();
+        let config = |ca_file: Utf8PathBuf| TlsConfig {
+            cert_file: dir_path.join("server.pem"),
+            key_file: dir_path.join("server.key"),
+            ca_file: Some(ca_file),
+            verify: true,
+            verify_and_map: false,
+            timeout: Duration::from_secs(2),
+        };
+
+        assert_eq!(read_ca_certificates(&cas).unwrap().len(), 1);
+        assert!(Tls::load(&config(cas)).unwrap().verify);
+
+        let empty = dir_path.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let err = Tls::load(&config(empty)).err().unwrap();
+        assert!(format!("{err:#}").contains("No CA certificate"), "{err:#}");
+    }
 
     fn rules(allow: &[&str], deny: &[&str]) -> Rules {
         Rules {

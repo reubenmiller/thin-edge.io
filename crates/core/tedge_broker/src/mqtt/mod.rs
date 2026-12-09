@@ -102,8 +102,8 @@ pub(crate) struct Mqtt {
     dirty: AtomicBool,
     /// Closes every connection without publishing wills, on shutdown
     stopping: CancellationToken,
-    tls: Option<Tls>,
-    auth: Authenticator,
+    /// The TLS and authentication of the main listener
+    security: Arc<Security>,
     /// QoS 1 and 2 messages owed to persistent sessions
     journal: Option<Arc<Journal>>,
     /// The journals to commit before acknowledging a publish
@@ -245,6 +245,12 @@ enum MqttError {
     TakenOver,
 }
 
+/// The TLS and authentication of a listener
+struct Security {
+    tls: Option<Tls>,
+    auth: Authenticator,
+}
+
 impl Mqtt {
     /// Starts the MQTT front end, restoring the state saved in `state_file`
     pub fn new(
@@ -287,8 +293,7 @@ impl Mqtt {
             autosave,
             dirty: AtomicBool::new(false),
             stopping: CancellationToken::new(),
-            tls,
-            auth,
+            security: Arc::new(Security { tls, auth }),
             journal: None,
             logs,
             sync_always: persistence.as_ref().is_some_and(|p| p.sync_always),
@@ -485,17 +490,44 @@ impl Mqtt {
         }
     }
 
+    /// Serves the main listener, and saves the MQTT state periodically
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
+        let security = self.security.clone();
+        self.serve_listener(listener, security, true, shutdown)
+            .await
+    }
+
+    /// Serves another listener, with its own TLS and authentication, sharing
+    /// the sessions and retained messages of the main listener
+    pub async fn serve_external(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<Tls>,
+        auth: Authenticator,
+        shutdown: CancellationToken,
+    ) {
+        self.serve_listener(listener, Arc::new(Security { tls, auth }), false, shutdown)
+            .await
+    }
+
+    async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        security: Arc<Security>,
+        save: bool,
+        shutdown: CancellationToken,
+    ) {
         info!(
             target: "tedge-broker",
-            "Listening for MQTT clients on {}",
-            listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string())
+            "Listening for MQTT clients on {}{}",
+            listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string()),
+            if security.tls.is_some() { " (TLS)" } else { "" }
         );
         let mut autosave = tokio::time::interval(self.autosave);
         loop {
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
-                _ = autosave.tick(), if self.state_file.is_some() => {
+                _ = autosave.tick(), if save && self.state_file.is_some() => {
                     if self.needs_saving() {
                         self.save().await;
                     }
@@ -510,8 +542,9 @@ impl Mqtt {
                         debug!("Cannot set TCP_NODELAY for {peer}: {e}");
                     }
                     let mqtt = self.clone();
+                    let security = security.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = mqtt.serve_socket(stream).await {
+                        if let Err(e) = mqtt.serve_socket(stream, &security).await {
                             debug!("MQTT client {peer} closed: {e}");
                         }
                     });
@@ -525,9 +558,15 @@ impl Mqtt {
     }
 
     /// Serves a TCP client, over TLS if it is configured
-    async fn serve_socket(self: Arc<Self>, stream: tokio::net::TcpStream) -> Result<(), MqttError> {
-        let Some(tls) = &self.tls else {
-            return self.serve_connection(stream, Vec::new()).await;
+    async fn serve_socket(
+        self: Arc<Self>,
+        stream: tokio::net::TcpStream,
+        security: &Security,
+    ) -> Result<(), MqttError> {
+        let Some(tls) = &security.tls else {
+            return self
+                .serve_connection(stream, Vec::new(), &security.auth)
+                .await;
         };
         let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
             .await
@@ -539,13 +578,15 @@ impl Mqtt {
             .and_then(|certs| certs.first())
             .map(|cert| certificate_identities(cert))
             .unwrap_or_default();
-        self.serve_connection(stream, identities).await
+        self.serve_connection(stream, identities, &security.auth)
+            .await
     }
 
     async fn serve_connection<S>(
         self: Arc<Self>,
         stream: S,
         certificate: Vec<String>,
+        auth: &Authenticator,
     ) -> Result<(), MqttError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -591,7 +632,7 @@ impl Mqtt {
             token: password.filter(|_| connect.username.is_none()),
             certificate: &certificate,
         };
-        let user = match self.auth.authenticate(&creds) {
+        let user = match auth.authenticate(&creds) {
             Ok(user) => user,
             Err(_) => {
                 info!(
@@ -1489,7 +1530,10 @@ mod tests {
             let (client, server) = duplex(64 * 1024);
             let mqtt = mqtt.clone();
             tokio::spawn(async move {
-                let _ = mqtt.serve_connection(server, Vec::new()).await;
+                let security = mqtt.security.clone();
+                let _ = mqtt
+                    .serve_connection(server, Vec::new(), &security.auth)
+                    .await;
             });
             TestClient {
                 stream: client,
