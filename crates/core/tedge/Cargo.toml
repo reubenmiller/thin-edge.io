@@ -76,7 +76,7 @@ tedge_supervisor = { workspace = true }
 tedge_system_services = { workspace = true }
 tedge_utils = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = [
     "io-std",
     "macros",

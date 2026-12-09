@@ -5,6 +5,7 @@
 //! (streams, consumers, key/value), and MQTT 3.1.1 on the same subjects.
 //! TLS, users, tokens and permissions follow nats-server.
 
+pub mod client;
 mod conf;
 mod config;
 mod jetstream;

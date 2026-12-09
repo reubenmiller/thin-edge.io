@@ -155,6 +155,24 @@ fn publishes_are_acknowledged_with_their_sequence_and_deduplicated() {
 }
 
 #[test]
+fn stream_names_can_be_filtered_by_subject() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "DEVICES", "subjects": ["te.device.>"]}),
+    );
+    create_stream(&mut t, json!({"name": "EVENTS", "subjects": ["events.*"]}));
+    let names = |t: &mut TestEngine, subject: &str| {
+        t.request("STREAM.NAMES", json!({"subject": subject}))["streams"].clone()
+    };
+    assert_eq!(names(&mut t, "te.device.child1.>"), json!(["DEVICES"]));
+    assert_eq!(names(&mut t, "events.boot"), json!(["EVENTS"]));
+    assert_eq!(names(&mut t, ">"), json!(["DEVICES", "EVENTS"]));
+    assert_eq!(names(&mut t, "other"), json!([]));
+    assert_eq!(t.request("STREAM.NAMES", Value::Null)["total"], 2);
+}
+
+#[test]
 fn unknown_streams_and_overlapping_subjects_are_errors() {
     let mut t = TestEngine::new();
     assert_eq!(

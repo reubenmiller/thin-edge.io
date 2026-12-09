@@ -198,6 +198,8 @@ pub(crate) struct PurgeRequest {
 #[serde(default)]
 pub(crate) struct PagedRequest {
     pub offset: usize,
+    /// `STREAM.NAMES`: only streams whose subjects overlap this one
+    pub subject: Option<String>,
 }
 
 /// An error reply in the shape nats-server uses
@@ -252,6 +254,20 @@ impl ApiError {
 impl From<crate::store::StoreError> for ApiError {
     fn from(e: crate::store::StoreError) -> Self {
         ApiError::internal(e)
+    }
+}
+
+/// Whether some subject matches both `a` and `b`, which may hold wildcards
+pub(crate) fn subjects_overlap(a: &[u8], b: &[u8]) -> bool {
+    let mut a = a.split(|c| *c == b'.');
+    let mut b = b.split(|c| *c == b'.');
+    loop {
+        match (a.next(), b.next()) {
+            (Some(b">"), Some(_)) | (Some(_), Some(b">")) => return true,
+            (Some(x), Some(y)) if x == y || x == b"*" || y == b"*" => {}
+            (None, None) => return true,
+            _ => return false,
+        }
     }
 }
 
@@ -354,6 +370,19 @@ fn is_false(v: &bool) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn overlapping_subjects() {
+        assert!(subjects_overlap(b"a.b", b"a.b"));
+        assert!(subjects_overlap(b"a.*", b"a.b"));
+        assert!(subjects_overlap(b"a.b", b"*.b"));
+        assert!(subjects_overlap(b"a.>", b"a.b.c"));
+        assert!(subjects_overlap(b"a.b.>", b"a.>"));
+        assert!(subjects_overlap(b">", b"x"));
+        assert!(!subjects_overlap(b"a.>", b"a"));
+        assert!(!subjects_overlap(b"a.*", b"b.*"));
+        assert!(!subjects_overlap(b"a.b", b"a.b.c"));
+    }
 
     #[test]
     fn matches_subjects_with_wildcards() {

@@ -638,15 +638,26 @@ impl Engine {
 
     fn stream_names(&self, payload: &[u8]) -> Result<Value, ApiError> {
         let request: PagedRequest = parse_or_default(payload)?;
-        let names: Vec<&String> = self
+        let matching: Vec<&String> = self
             .streams
-            .keys()
+            .values()
+            .filter(|stream| match &request.subject {
+                Some(subject) => stream
+                    .config
+                    .subjects
+                    .iter()
+                    .any(|s| api::subjects_overlap(s.as_bytes(), subject.as_bytes())),
+                None => true,
+            })
+            .map(|stream| &stream.name)
+            .collect();
+        let total = matching.len();
+        let names: Vec<&String> = matching
+            .into_iter()
             .skip(request.offset)
             .take(PAGE)
             .collect();
-        Ok(
-            json!({"total": self.streams.len(), "offset": request.offset, "limit": PAGE, "streams": names}),
-        )
+        Ok(json!({"total": total, "offset": request.offset, "limit": PAGE, "streams": names}))
     }
 
     fn stream_list(&mut self, payload: &[u8]) -> Result<Value, ApiError> {

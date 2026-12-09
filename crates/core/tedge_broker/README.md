@@ -148,6 +148,35 @@ mqtt {
 }
 ```
 
+## Command-line client
+
+`tedge nats` talks to the broker (or nats-server) over the NATS protocol, as
+`tedge mqtt` does over MQTT. The client is `src/client.rs`; it needs no
+extra dependencies.
+
+```sh
+tedge nats pub te.device.child1.m.env '{"temp":21}' -H 'Nats-Msg-Id: c1-1'
+tedge nats sub 'te.device.*.m.>' --count 10
+tedge nats req '$JS.API.STREAM.INFO.DEVICES' ''
+
+# Replay what a stream holds for one device: everything, the last message
+# of each subject, from a sequence number or a time, or follow new ones
+tedge nats replay 'te.device.child1.>'
+tedge nats replay 'te.device.child1.>' --last-per-subject
+tedge nats replay 'te.device.child1.>' --since 1h --show-seq
+tedge nats replay 'te.device.child1.>' --follow
+```
+
+The server is `nats://127.0.0.1:4222` unless `--server` or `NATS_URL` says
+otherwise (`tls://host:port` for TLS). `--user`/`--password`, `--token`, and
+`--ca-file` with `--cert-file`/`--key-file` give credentials.
+
+`replay` finds the stream that stores the subject (or takes `--stream`),
+creates a temporary consumer filtered to the subject, pulls from it and
+deletes it at the end. Replay works by subject, so messages for one device
+can be replayed because thin-edge.io topics name the device; NATS does not
+record which connection published a message.
+
 ## Design
 
 - One tokio task per client connection, reading client operations and writing outbound messages.

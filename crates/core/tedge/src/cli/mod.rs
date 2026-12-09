@@ -35,6 +35,7 @@ mod init;
 pub mod log;
 mod mapper;
 mod mqtt;
+mod nats;
 mod reconnect;
 mod refresh_bridges;
 mod service;
@@ -167,6 +168,9 @@ pub enum TEdgeOpt {
     #[clap(subcommand)]
     Mqtt(mqtt::TEdgeMqttCli),
 
+    /// Publish, subscribe, send requests and replay streams over NATS
+    Nats(Box<nats::TEdgeNatsOpt>),
+
     /// Send HTTP requests to local thin-edge HTTP servers
     #[clap(subcommand)]
     Http(http::TEdgeHttpCli),
@@ -259,6 +263,7 @@ impl BuildCommand for TEdgeOpt {
             TEdgeOpt::Disconnect(opt) => opt.build_command(config).await,
             TEdgeOpt::RefreshBridges => RefreshBridgesCmd::new(config).map(Command::into_boxed),
             TEdgeOpt::Mqtt(opt) => opt.build_command(config).await,
+            TEdgeOpt::Nats(opt) => (*opt).build_command(config).await,
             TEdgeOpt::Http(opt) => opt.build_command(config).await,
             TEdgeOpt::Reconnect(opt) => opt.build_command(config).await,
             TEdgeOpt::Flows(opt) => opt.build_command(config).await,
