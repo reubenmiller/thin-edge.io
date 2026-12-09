@@ -121,10 +121,15 @@ cargo run --release -p tedge_broker --example store_tool -- bench /tmp/s 1000 10
 ## Running
 
 ```sh
-tedge run tedge-broker --listen 127.0.0.1:4222
+tedge run tedge-broker           # configured by tedge.toml, as tedge run all
 # or with a nats-server style configuration file
 tedge run tedge-broker -c broker.conf
 ```
+
+Without `-c`, the broker takes the same `tedge.toml` settings as `tedge run all`
+with `broker.enable` (see below), including the TEDGE stream and the external
+listener. SIGTERM, SIGINT and SIGQUIT stop it and save its state; SIGHUP reloads
+the log levels from `system.toml`.
 
 The binary can also run as `tedge-broker` through a symlink to `tedge`.
 
@@ -151,7 +156,10 @@ mqtt {
 ## Installing and running it in place of mosquitto
 
 The `tedge` package installs the broker (as the `tedge-broker` symlink made by
-`tedge init`), a disabled systemd service and `/etc/tedge/tedge-broker.conf`:
+`tedge init`), a disabled systemd service, configured by `tedge.toml`, and an
+example configuration file, `/etc/tedge/tedge-broker.conf`, for `broker.config_file`.
+The package never enables the `tedge-broker` or `tedge` services itself.
+`tedge-full` still depends on mosquitto, so disable it when switching:
 
 ```sh
 systemctl disable --now mosquitto
@@ -160,7 +168,12 @@ systemctl enable --now tedge-broker
 
 `tedge connect`, `tedge disconnect`, `tedge reconnect` and `tedge refresh-bridges` restart
 `tedge-broker` instead of mosquitto while it is running. Use the built-in
-bridge (`mqtt.bridge.built_in true`), as there is no mosquitto bridge.
+bridge (`mqtt.bridge.built_in true`): there is no mosquitto bridge, so these
+commands refuse to run with `mqtt.bridge.built_in false`, and the broker warns
+about it at start.
+
+If the port is taken (for example mosquitto is still running), the broker exits
+with status 255, which systemd does not restart, and `systemctl status` shows why.
 
 `tedge run all` can run the broker in the same process as the agent and the
 mappers, configured from `tedge.toml` (or `TEDGE_BROKER_*` variables):
@@ -168,14 +181,26 @@ mappers, configured from `tedge.toml` (or `TEDGE_BROKER_*` variables):
 | Setting | Default | |
 |---|---|---|
 | `broker.enable` | `false` | Run the broker in `tedge run all` |
-| `broker.nats.bind.port` | `4222` | NATS port, on `mqtt.bind.address` |
+| `broker.nats.bind.address` | `127.0.0.1` | NATS address. NATS has no authentication from `tedge.toml`, so open it to other hosts with care |
+| `broker.nats.bind.port` | `4222` | NATS port |
 | `broker.state.path` | `/var/tedge/broker` | Streams, MQTT sessions and retained messages |
 | `broker.config_file` | none | A nats-server style file, used instead of the settings above |
 | `broker.stream.enable` | `true` | Keep the messages on `mqtt.topic_root` (`te.>`) in the TEDGE stream, for `tedge nats replay` |
 | `broker.stream.max_age` | `7d` | Drop stored messages older than this |
 | `broker.stream.max_bytes` | `67108864` | Drop the oldest stored messages beyond this size |
 
-MQTT is served on `mqtt.bind.address` and `mqtt.bind.port`.
+MQTT is served on `mqtt.bind.address` and `mqtt.bind.port`, and, as with
+mosquitto, on the external listener for child devices when `mqtt.external.bind.port`
+is set: `mqtt.external.bind.address` (default `0.0.0.0`), with TLS from
+`cert_file` and `key_file`, and client certificates checked against `ca_path` (a
+file or a directory). Both listeners share sessions and retained messages.
+`mqtt.external.bind.interface` is not supported; the broker warns and does not
+open the external listener when it is set, or when the TLS settings are
+incomplete. With `broker.config_file`, that file configures the listeners.
+
+MQTT packets can be as large as the protocol allows (256 MiB), as with
+mosquitto. A topic level that is exactly `*` or `>` is refused, as it would be a
+NATS wildcard.
 
 The TEDGE stream is created, or updated to the current limits, each time
 `tedge run all` starts the broker; with `broker.config_file` the file's owner
@@ -192,8 +217,28 @@ systemctl enable --now tedge     # runs `tedge run all`
 
 The `tedge` service (packaged, disabled by default) runs `tedge run all`, in
 place of the separate `tedge-agent` and `tedge-mapper-*` services; it conflicts
-with them. With the broker inside it, `tedge connect` restarts the `tedge`
-service and leaves mosquitto alone.
+with them. With `broker.enable`, `tedge connect` restarts and enables the
+`tedge` service and never touches mosquitto; when you run `tedge run all` by
+hand, restart it yourself after `tedge connect`. Upgrading the package does not
+restart the `tedge` service (the agent inside it may be running the upgrade);
+restart it to use the new binary.
+
+Inside `tedge run all`:
+
+- A service control `restart` of `tedge-agent` (from the cloud or
+  `tedge service restart tedge-agent`) rebuilds only the agent; the broker and
+  mappers stay up. Only after a self-update, when the `tedge` binary on disk has
+  changed, does the whole process exit so that systemd starts the new one.
+- A component that keeps crashing is retried every minute instead of being
+  left down; SIGUSR1 restarts the mappers and retries such a component at once.
+- `tedge service restart tedge-mapper-<cloud>` restarts the mappers (Linux
+  only); `start`, `restart` and `is_active` of other components act on the
+  `tedge` service, and `stop`, `enable` or `disable` of one component are refused.
+
+Not covered yet: the templated `tedge-mapper-*@` units do not conflict with the
+`tedge` service, and if `tedge-broker.service` is enabled but failed, `tedge connect`
+still restarts mosquitto. The collectd mapper is not part of the `tedge`
+service, and `tedge-watchdog` does not watch it. Only systemd units are packaged.
 
 The container image holds `/etc/tedge/tedge-broker.conf` for a broker
 container; `containers/tedge/docker-compose.tedge-broker.yaml` runs the broker,
@@ -207,6 +252,8 @@ agent and Cumulocity mapper as separate containers, or all of them in one with
 extra dependencies.
 
 ```sh
+# --ack waits for the stream's acknowledgement and fails if no stream stores
+# the message; it is on whenever a Nats-* header is given
 tedge nats pub te.device.child1.m.env '{"temp":21}' -H 'Nats-Msg-Id: c1-1'
 tedge nats sub 'te.device.*.m.>' --count 10
 tedge nats req '$JS.API.STREAM.INFO.DEVICES' ''
