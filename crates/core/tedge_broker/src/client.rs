@@ -120,7 +120,11 @@ pub enum ClientError {
     #[error("JetStream: {0}")]
     JetStream(String),
 
-    #[error("No stream stores messages on {0}")]
+    #[error(
+        "No stream stores messages on {0}. Messages are kept only on subjects that a JetStream stream \
+captures; create one first, for example: tedge nats req '$JS.API.STREAM.CREATE.TEDGE' \
+'{{\"name\":\"TEDGE\",\"subjects\":[\"te.>\"]}}'"
+    )]
     NoStream(String),
 
     #[error("Several streams store messages on {subject}: {streams}; pick one with --stream")]
