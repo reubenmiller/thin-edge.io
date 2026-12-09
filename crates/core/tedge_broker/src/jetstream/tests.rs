@@ -155,6 +155,40 @@ fn publishes_are_acknowledged_with_their_sequence_and_deduplicated() {
 }
 
 #[test]
+fn message_ids_are_deduplicated_after_a_restart() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.>"]}));
+    let id = Some("NATS/1.0\r\nNats-Msg-Id: m-1\r\n\r\n");
+    assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 1}));
+    t.restart();
+
+    assert_eq!(
+        t.publish("s.a", id, "x"),
+        json!({"stream": "S", "seq": 1, "duplicate": true})
+    );
+    let other = Some("NATS/1.0\r\nNats-Msg-Id: m-2\r\n\r\n");
+    assert_eq!(
+        t.publish("s.a", other, "y"),
+        json!({"stream": "S", "seq": 2})
+    );
+}
+
+#[test]
+fn message_ids_outside_the_duplicate_window_are_forgotten_on_restart() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "S", "subjects": ["s.>"], "duplicate_window": 1_000_000}),
+    );
+    let id = Some("NATS/1.0\r\nNats-Msg-Id: m-1\r\n\r\n");
+    assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 1}));
+    std::thread::sleep(Duration::from_millis(5));
+    t.restart();
+
+    assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 2}));
+}
+
+#[test]
 fn stream_names_can_be_filtered_by_subject() {
     let mut t = TestEngine::new();
     create_stream(

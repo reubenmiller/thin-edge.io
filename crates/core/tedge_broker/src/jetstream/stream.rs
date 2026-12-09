@@ -95,9 +95,29 @@ impl Stream {
 
         let mut last_by_subject = HashMap::new();
         let mut per_subject: HashMap<Bytes, VecDeque<u64>> = HashMap::new();
+        // Message ids published within the duplicate window are still
+        // duplicates after a restart, as with nats-server.
+        let mut dedupe = HashMap::new();
+        let mut dedupe_order = VecDeque::new();
+        let (now, now_ts) = (Instant::now(), now_nanos());
+        let window = nanos(saved.config.duplicate_window).unwrap_or(Duration::ZERO);
+        let dedupe_from = now_ts.saturating_sub(window.as_nanos().try_into().unwrap_or(i64::MAX));
         let mut seq = 0;
         while let Some(msg) = store.next_from(seq + 1)? {
             seq = msg.seq;
+            if msg.timestamp > dedupe_from {
+                if let Some(id) = msg
+                    .headers
+                    .as_deref()
+                    .and_then(|h| header(h, "Nats-Msg-Id"))
+                {
+                    let age =
+                        Duration::from_nanos(now_ts.saturating_sub(msg.timestamp).max(0) as u64);
+                    let at = now.checked_sub(age).unwrap_or(now);
+                    dedupe.insert(id.to_string(), seq);
+                    dedupe_order.push_back((at, id.to_string()));
+                }
+            }
             let subject = msg.subject;
             if saved.config.max_msgs_per_subject > 0 {
                 per_subject
@@ -135,8 +155,8 @@ impl Stream {
             store,
             last_by_subject,
             per_subject,
-            dedupe: HashMap::new(),
-            dedupe_order: VecDeque::new(),
+            dedupe,
+            dedupe_order,
             consumers,
         })
     }
