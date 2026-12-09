@@ -421,6 +421,21 @@ async fn profile_completions_for_config_dir(dir: impl AsRef<Path>) -> Vec<Comple
 /// The init service that runs all the thin-edge components in one process (`tedge run all`)
 pub const RUN_ALL_SERVICE: &str = "tedge";
 
+/// The service of the experimental `tedge-broker`, which replaces mosquitto
+pub const TEDGE_BROKER_SERVICE: &str = "tedge-broker";
+
+/// The service of the local MQTT broker: `tedge-broker` when it is running,
+/// otherwise mosquitto
+pub async fn mqtt_broker_service(service_manager: &dyn SystemServiceManager) -> &'static str {
+    match service_manager
+        .is_service_running(SystemService::new(TEDGE_BROKER_SERVICE))
+        .await
+    {
+        Ok(true) => TEDGE_BROKER_SERVICE,
+        _ => "mosquitto",
+    }
+}
+
 /// Returns true when the thin-edge components run inside `tedge run all`,
 /// i.e. when the [RUN_ALL_SERVICE] init service is active.
 ///

@@ -1389,6 +1389,32 @@ define_tedge_config! {
         path: AbsolutePath,
     },
 
+    broker: {
+        /// Run the experimental tedge-broker inside `tedge run all`, in place of mosquitto.
+        /// It serves MQTT on mqtt.bind.address and mqtt.bind.port, and NATS on mqtt.bind.address and broker.nats.bind.port
+        #[tedge_config(example = "true", default(value = false))]
+        enable: bool,
+
+        /// A nats-server style configuration file for tedge-broker, used in place of the broker.* and mqtt.bind.* settings
+        #[tedge_config(example = "/etc/tedge/tedge-broker.conf")]
+        config_file: AbsolutePath,
+
+        nats: {
+            bind: {
+                /// The port tedge-broker listens on for NATS clients
+                #[tedge_config(example = "4222", default(function = "default_nats_port"))]
+                #[doku(as = "u16")]
+                port: NonZeroU16,
+            },
+        },
+
+        state: {
+            /// The directory where tedge-broker stores its streams, MQTT sessions and retained messages
+            #[tedge_config(example = "/var/tedge/broker", default(from_str = "/var/tedge/broker"))]
+            path: AbsolutePath,
+        },
+    },
+
     data: {
         /// The directory used to store data like cached files, runtime metadata, etc.
         #[tedge_config(example = "/var/tedge", default(from_str = "/var/tedge"))]
@@ -1806,6 +1832,10 @@ fn default_credentials_path(location: &TEdgeConfigLocation) -> AbsolutePath {
 
 fn default_mqtt_port() -> NonZeroU16 {
     NonZeroU16::try_from(1883).unwrap()
+}
+
+fn default_nats_port() -> NonZeroU16 {
+    NonZeroU16::try_from(4222).unwrap()
 }
 
 fn default_find_objects_batch_size() -> NonZeroU16 {

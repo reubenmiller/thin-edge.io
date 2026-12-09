@@ -1149,13 +1149,22 @@ impl ConnectCommand {
             return Err(err.into());
         }
 
-        restart_mosquitto(bridge_config, service_manager.as_ref(), tedge_config).await?;
+        let broker = crate::cli::common::mqtt_broker_service(service_manager.as_ref()).await;
+        restart_mosquitto(
+            bridge_config,
+            service_manager.as_ref(),
+            tedge_config,
+            broker,
+        )
+        .await?;
 
-        let spinner = Spinner::start("Waiting for mosquitto to be listening for connections");
+        let spinner = Spinner::start(format!(
+            "Waiting for {broker} to be listening for connections"
+        ));
         spinner.finish(wait_for_mosquitto_listening(&tedge_config.mqtt).await)?;
 
         if let Err(err) = service_manager
-            .enable_service(SystemService::new("mosquitto"))
+            .enable_service(SystemService::new(broker))
             .await
         {
             clean_up(tedge_config, bridge_config)?;
@@ -1204,10 +1213,11 @@ async fn restart_mosquitto(
     bridge_config: &BridgeConfig,
     service_manager: &dyn SystemServiceManager,
     config: &TEdgeConfig,
+    broker: &str,
 ) -> Result<(), Fancy<ConnectError>> {
-    let spinner = Spinner::start("Restarting mosquitto");
+    let spinner = Spinner::start(format!("Restarting {broker}"));
     spinner
-        .finish(restart_mosquitto_inner(bridge_config, service_manager, config).await)
+        .finish(restart_mosquitto_inner(bridge_config, service_manager, config, broker).await)
         .inspect_err(|_| {
             // We want to preserve existing errors and therefore discard result of this function.
             let _ = clean_up(config, bridge_config);
@@ -1217,13 +1227,14 @@ async fn restart_mosquitto_inner(
     bridge_config: &BridgeConfig,
     service_manager: &dyn SystemServiceManager,
     config: &TEdgeConfig,
+    broker: &str,
 ) -> Result<(), ConnectError> {
     service_manager
-        .stop_service(SystemService::new("mosquitto"))
+        .stop_service(SystemService::new(broker))
         .await?;
     chown_certificate_and_key(bridge_config, config).await;
     service_manager
-        .restart_service(SystemService::new("mosquitto"))
+        .restart_service(SystemService::new(broker))
         .await?;
 
     Ok(())

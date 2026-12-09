@@ -51,20 +51,67 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     log_init("tedge-broker", &opt.common.log_args, &opt.common.config_dir)?;
 
     let mut config = match &opt.config {
-        Some(path) => tokio::fs::read_to_string(path)
+        Some(path) => Config::from_file(path).await?,
+        None => Config(BrokerConfig::default()),
+    };
+    if let Some(listen) = opt.listen {
+        config.0.listen = listen;
+    }
+    let broker = start(config).await?;
+    wait_for_termination().await?;
+    broker.stop().await
+}
+
+/// The broker's configuration
+#[derive(Debug)]
+pub struct Config(BrokerConfig);
+
+impl Config {
+    /// Reads a nats-server style configuration file
+    pub async fn from_file(path: &camino::Utf8Path) -> anyhow::Result<Config> {
+        let config = tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("Failed to read broker configuration {path}"))?
             .parse::<BrokerConfig>()
-            .with_context(|| format!("Invalid broker configuration {path}"))?,
-        None => BrokerConfig::default(),
-    };
-    if let Some(listen) = opt.listen {
-        config.listen = listen;
+            .with_context(|| format!("Invalid broker configuration {path}"))?;
+        Ok(Config(config))
     }
+
+    /// A broker for the local thin-edge.io components: NATS and MQTT on the
+    /// given addresses, without authentication, with JetStream and the MQTT
+    /// state stored in `store_dir`
+    pub fn local(nats: SocketAddr, mqtt: SocketAddr, store_dir: Utf8PathBuf) -> Config {
+        Config(BrokerConfig {
+            listen: nats,
+            jetstream: Some(config::JetStreamConfig {
+                store_dir,
+                ..config::JetStreamConfig::default()
+            }),
+            mqtt: Some(config::MqttConfig {
+                listen: mqtt,
+                tls: None,
+                auth: None,
+            }),
+            ..BrokerConfig::default()
+        })
+    }
+}
+
+/// A running broker; see [start]
+pub struct RunningBroker {
+    shutdown: CancellationToken,
+    broker: Arc<server::Broker>,
+    serve: tokio::task::JoinHandle<()>,
+    mqtt: Option<(Arc<mqtt::Mqtt>, tokio::task::JoinHandle<()>)>,
+    engine: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Binds the listeners and starts serving clients
+pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
+    let config = config.0;
     for key in &config.ignored {
         warn!("Ignoring unsupported configuration: {key}");
     }
-
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("Failed to listen on {}", config.listen))?;
@@ -143,21 +190,33 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
             (mqtt, task)
         });
 
-    wait_for_termination().await?;
-    shutdown.cancel();
-    serve.await.context("Broker task failed")?;
-    if let Some((mqtt, task)) = mqtt {
-        task.await.context("MQTT task failed")?;
-        mqtt.shutdown().await;
+    Ok(RunningBroker {
+        shutdown,
+        broker,
+        serve,
+        mqtt,
+        engine,
+    })
+}
+
+impl RunningBroker {
+    /// Stops serving clients and saves the broker's state
+    pub async fn stop(self) -> anyhow::Result<()> {
+        self.shutdown.cancel();
+        self.serve.await.context("Broker task failed")?;
+        if let Some((mqtt, task)) = self.mqtt {
+            task.await.context("MQTT task failed")?;
+            mqtt.shutdown().await;
+        }
+        if let (Some(js), Some(thread)) = (self.broker.jetstream(), self.engine) {
+            js.shutdown();
+            tokio::task::spawn_blocking(move || thread.join())
+                .await
+                .context("JetStream shutdown failed")?
+                .map_err(|_| anyhow::anyhow!("JetStream engine panicked"))?;
+        }
+        Ok(())
     }
-    if let (Some(js), Some(thread)) = (broker.jetstream(), engine) {
-        js.shutdown();
-        tokio::task::spawn_blocking(move || thread.join())
-            .await
-            .context("JetStream shutdown failed")?
-            .map_err(|_| anyhow::anyhow!("JetStream engine panicked"))?;
-    }
-    Ok(())
 }
 
 /// The JetStream store directory, created if needed

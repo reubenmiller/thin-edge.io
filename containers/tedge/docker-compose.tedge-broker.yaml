@@ -1,0 +1,78 @@
+# thin-edge.io with the experimental tedge-broker in place of mosquitto
+#
+#   export THINEDGE_IMAGE=ghcr.io/<owner>/tedge-main:<tag>   # the image built by the fork
+#   export DEVICE_ID=my-device-001
+#   export TEDGE_C8Y_URL=example.cumulocity.com
+#
+#   # once: create the device certificate and upload it to Cumulocity
+#   docker compose -f docker-compose.tedge-broker.yaml run --rm tedge \
+#       tedge cert create --device-id "$DEVICE_ID"
+#   docker compose -f docker-compose.tedge-broker.yaml run --rm -it tedge \
+#       tedge cert upload c8y --user <cumulocity user>
+#
+#   # one container per component:
+#   docker compose -f docker-compose.tedge-broker.yaml up -d
+#   # or everything in one container (tedge run all, with broker.enable):
+#   docker compose -f docker-compose.tedge-broker.yaml --profile all up -d tedge-all
+#
+# Then, from the host (NATS and MQTT on localhost only; change the ports with
+# BROKER_NATS_PORT and BROKER_MQTT_PORT if mosquitto already uses 1883):
+#   tedge nats --server nats://127.0.0.1:4222 sub 'te.>'
+#   mosquitto_sub -p 1883 -t 'te/#' -v
+#
+# The broker keeps its streams, MQTT sessions and retained messages in the
+# broker-data volume, so they survive a restart of the container.
+
+x-tedge: &tedge
+  image: ${THINEDGE_IMAGE:-ghcr.io/thin-edge/tedge-main:latest}
+  restart: unless-stopped
+  environment:
+    TEDGE_C8Y_URL: ${TEDGE_C8Y_URL:-}
+    TEDGE_MQTT_CLIENT_HOST: mqtt-broker
+    TEDGE_MQTT_CLIENT_PORT: "1883"
+    # The mapper connects to Cumulocity itself (there is no mosquitto bridge)
+    TEDGE_MQTT_BRIDGE_BUILT_IN: "true"
+  volumes:
+    - device-certs:/etc/tedge/device-certs
+
+services:
+  mqtt-broker:
+    <<: *tedge
+    command: ["tedge-broker", "-c", "/etc/tedge/tedge-broker.conf"]
+    volumes:
+      - broker-data:/var/lib/tedge-broker
+    ports: &broker-ports
+      - "127.0.0.1:${BROKER_MQTT_PORT:-1883}:1883"
+      - "127.0.0.1:${BROKER_NATS_PORT:-4222}:4222"
+
+  tedge:
+    <<: *tedge
+    command: ["tedge-agent"]
+    depends_on: [mqtt-broker]
+
+  tedge-mapper-c8y:
+    <<: *tedge
+    command: ["tedge-mapper", "c8y"]
+    depends_on: [mqtt-broker]
+
+  # The agent, the Cumulocity mapper and the broker in one process
+  tedge-all:
+    <<: *tedge
+    profiles: [all]
+    command: ["tedge", "run", "all", "c8y"]
+    environment:
+      TEDGE_C8Y_URL: ${TEDGE_C8Y_URL:-}
+      TEDGE_MQTT_BRIDGE_BUILT_IN: "true"
+      TEDGE_BROKER_ENABLE: "true"
+      TEDGE_BROKER_STATE_PATH: /var/lib/tedge-broker
+      TEDGE_MQTT_CLIENT_HOST: 127.0.0.1
+      TEDGE_HTTP_CLIENT_HOST: 127.0.0.1
+      TEDGE_C8Y_PROXY_CLIENT_HOST: 127.0.0.1
+    volumes:
+      - device-certs:/etc/tedge/device-certs
+      - broker-data:/var/lib/tedge-broker
+    ports: *broker-ports
+
+volumes:
+  broker-data:
+  device-certs:

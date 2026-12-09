@@ -59,10 +59,15 @@ RUN addgroup -g "$USER_GID" -S "$USERNAME" \
     && adduser -u "$USER_UID" -g '' -H -D "$USERNAME" -G "$USERNAME" \
     && /usr/bin/tedge init \
     && /usr/bin/c8y-remote-access-plugin --init \
-    && ln -s $(which tedge-flows-plugin) /etc/tedge/sm-plugins/flow
+    && ln -s $(which tedge-flows-plugin) /etc/tedge/sm-plugins/flow \
+    && mkdir -p /var/lib/tedge-broker \
+    && chown "$USER_UID:$USER_GID" /var/lib/tedge-broker
 
 # Add custom config
 COPY system.toml /etc/tedge/
+# The experimental broker, which can replace mosquitto: run the image with
+# the command `tedge-broker -c /etc/tedge/tedge-broker.conf`
+COPY tedge-broker.conf /etc/tedge/
 
 ENV TEDGE_MQTT_BIND_ADDRESS=0.0.0.0
 ENV TEDGE_C8Y_PROXY_BIND_ADDRESS=0.0.0.0

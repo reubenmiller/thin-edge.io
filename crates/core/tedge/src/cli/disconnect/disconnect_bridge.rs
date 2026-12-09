@@ -166,7 +166,8 @@ impl DisconnectBridgeCommand {
     // Deviation from specification:
     // Check if mosquitto is running, restart only if it was active before, if not don't do anything.
     async fn apply_changes_to_mosquitto(&self) -> Result<bool, Fancy<DisconnectBridgeError>> {
-        restart_service_if_running(&*self.service_manager, SystemService::new("mosquitto"))
+        let broker = crate::cli::common::mqtt_broker_service(&*self.service_manager).await;
+        restart_service_if_running(&*self.service_manager, SystemService::new(broker))
             .await
             .map_err(<_>::into)
     }
@@ -177,7 +178,10 @@ async fn restart_service_if_running(
     service: SystemService<'_>,
 ) -> Result<bool, Fancy<SystemServiceError>> {
     if manager.is_service_running(service).await? {
-        let spinner = Spinner::start("Restarting mosquitto to apply configuration");
+        let spinner = Spinner::start(format!(
+            "Restarting {} to apply configuration",
+            service.name
+        ));
         spinner.finish(manager.restart_service(service).await)?;
         Ok(true)
     } else {

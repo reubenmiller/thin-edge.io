@@ -75,9 +75,10 @@ impl RefreshBridgesCmd {
             }
         }
 
-        eprintln!("Restarting mosquitto service.\n");
+        let broker = crate::cli::common::mqtt_broker_service(&*self.service_manager).await;
+        eprintln!("Restarting {broker} service.\n");
         self.service_manager
-            .restart_service(SystemService::new("mosquitto"))
+            .restart_service(SystemService::new(broker))
             .await?;
 
         Ok(())

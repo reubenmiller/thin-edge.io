@@ -126,6 +126,25 @@ contents:
       mode: 0644
     packager: rpm
   
+  # Experimental broker (tedge-broker), disabled by default
+  - src: ./configuration/init/systemd/tedge-broker.service
+    dst: /lib/systemd/system/tedge-broker.service
+    file_info:
+      mode: 0644
+    packager: deb
+
+  - src: ./configuration/init/systemd/tedge-broker.service
+    dst: /lib/systemd/system/tedge-broker.service
+    file_info:
+      mode: 0644
+    packager: rpm
+
+  - src: ./configuration/contrib/tedge-broker/tedge-broker.conf
+    dst: /etc/tedge/tedge-broker.conf
+    type: config
+    file_info:
+      mode: 0644
+
   # preset software management plugins
   # flow management
   - src: /usr/bin/tedge-flows-plugin

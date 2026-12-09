@@ -19,5 +19,8 @@ disable tedge-mapper-collectd.service
 # Misc
 disable tedge-watchdog.service
 
+# Experimental broker replacing mosquitto
+disable tedge-broker.service
+
 # pkcs11 server for HSM support
 disable tedge-p11-server.socket

@@ -148,6 +148,42 @@ mqtt {
 }
 ```
 
+## Installing and running it in place of mosquitto
+
+The `tedge` package installs the broker (as the `tedge-broker` symlink made by
+`tedge init`), a disabled systemd service and `/etc/tedge/tedge-broker.conf`:
+
+```sh
+systemctl disable --now mosquitto
+systemctl enable --now tedge-broker
+```
+
+`tedge connect`, `tedge disconnect`, `tedge reconnect` and `tedge refresh-bridges` restart
+`tedge-broker` instead of mosquitto while it is running. Use the built-in
+bridge (`mqtt.bridge.built_in true`), as there is no mosquitto bridge.
+
+`tedge run all` can run the broker in the same process as the agent and the
+mappers, configured from `tedge.toml` (or `TEDGE_BROKER_*` variables):
+
+| Setting | Default | |
+|---|---|---|
+| `broker.enable` | `false` | Run the broker in `tedge run all` |
+| `broker.nats.bind.port` | `4222` | NATS port, on `mqtt.bind.address` |
+| `broker.state.path` | `/var/tedge/broker` | Streams, MQTT sessions and retained messages |
+| `broker.config_file` | none | A nats-server style file, used instead of the settings above |
+
+MQTT is served on `mqtt.bind.address` and `mqtt.bind.port`.
+
+```sh
+tedge config set broker.enable true
+tedge run all c8y
+```
+
+The container image holds `/etc/tedge/tedge-broker.conf` for a broker
+container; `containers/tedge/docker-compose.tedge-broker.yaml` runs the broker,
+agent and Cumulocity mapper as separate containers, or all of them in one with
+`tedge run all` (`--profile all`).
+
 ## Command-line client
 
 `tedge nats` talks to the broker (or nats-server) over the NATS protocol, as

@@ -48,6 +48,13 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         &opt.common.config_dir,
     )?;
 
+    // The broker starts first, so the agent and mappers can connect to it.
+    let broker = if tedge_config.broker.enable {
+        Some(start_broker(&tedge_config).await?)
+    } else {
+        None
+    };
+
     let mut units: Vec<Unit> = Vec::new();
 
     // Agent unit — spawned first (best-effort ordering).
@@ -94,10 +101,34 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         units.push(Unit::new(name, UnitKind::Mapper, factory, lock));
     }
 
-    Supervisor::new(units)
+    let result = Supervisor::new(units)
         .with_log_reload(log_reload)
         .run()
+        .await;
+    if let Some(broker) = broker {
+        // Saves the MQTT sessions and retained messages
+        broker.stop().await.context("stopping tedge-broker")?;
+    }
+    result
+}
+
+/// Starts tedge-broker as configured by `broker.*` (or `broker.config_file`)
+async fn start_broker(config: &TEdgeConfig) -> anyhow::Result<tedge_broker::RunningBroker> {
+    let broker_config = match config.broker.config_file.or_none() {
+        Some(path) => tedge_broker::Config::from_file(path).await?,
+        None => {
+            let address = config.mqtt.bind.address;
+            tedge_broker::Config::local(
+                std::net::SocketAddr::new(address, config.broker.nats.bind.port.get()),
+                std::net::SocketAddr::new(address, config.mqtt.bind.port.get()),
+                config.broker.state.path.clone().into(),
+            )
+        }
+    };
+    tracing::info!("Starting tedge-broker");
+    tedge_broker::start(broker_config)
         .await
+        .context("starting tedge-broker")
 }
 
 /// Parses the mapper name args given on the command line, rejecting any mapper that is

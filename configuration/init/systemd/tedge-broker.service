@@ -1,0 +1,17 @@
+[Unit]
+Description=tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto
+After=syslog.target network.target
+Conflicts=mosquitto.service
+
+[Service]
+User=tedge
+StateDirectory=tedge-broker
+ExecStartPre=+-/usr/bin/tedge init
+ExecStart=/usr/bin/tedge-broker -c /etc/tedge/tedge-broker.conf
+Restart=on-failure
+RestartPreventExitStatus=255
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
