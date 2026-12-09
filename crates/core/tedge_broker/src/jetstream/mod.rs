@@ -778,7 +778,22 @@ impl Engine {
         if !valid_name(&consumer_name) {
             return Err(ApiError::new(400, 10103, "invalid consumer name"));
         }
-        let exists = self.stream(stream)?.consumers.contains_key(&consumer_name);
+        let s = self.stream(stream)?;
+        for filter in config.filter_subject.iter().chain(&config.filter_subjects) {
+            let overlaps = s
+                .config
+                .subjects
+                .iter()
+                .any(|subject| api::subjects_overlap(filter.as_bytes(), subject.as_bytes()));
+            if !overlaps {
+                return Err(ApiError::new(
+                    400,
+                    10093,
+                    "consumer filter subject is not a valid subset of the interest subjects",
+                ));
+            }
+        }
+        let exists = s.consumers.contains_key(&consumer_name);
         match request.action.as_str() {
             "create" if exists => return Err(ApiError::new(400, 10148, "consumer already exists")),
             "update" if !exists => {

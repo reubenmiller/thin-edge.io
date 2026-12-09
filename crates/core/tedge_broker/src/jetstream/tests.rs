@@ -449,6 +449,34 @@ fn last_per_subject_consumer_keeps_its_undelivered_messages_over_a_restart() {
 }
 
 #[test]
+fn consumer_filters_must_overlap_the_stream_subjects() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["te.>"]}));
+    for filter in ["te/device/main/#", "other.>", "te"] {
+        let reply = create_consumer(
+            &mut t,
+            "S",
+            json!({"durable_name": "c", "filter_subject": filter}),
+        );
+        assert_eq!(reply["error"]["err_code"], 10093, "{filter}: {reply}");
+    }
+    let reply = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "c", "filter_subjects": ["te.device.>", "nope"]}),
+    );
+    assert_eq!(reply["error"]["err_code"], 10093, "{reply}");
+    for filter in ["te.device.>", "*.device", ">", "te.*.main.m.temp"] {
+        let reply = create_consumer(
+            &mut t,
+            "S",
+            json!({"durable_name": "c", "filter_subject": filter}),
+        );
+        assert!(reply.get("error").is_none(), "{filter}: {reply}");
+    }
+}
+
+#[test]
 fn push_consumer_delivers_while_someone_listens() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S"}));
