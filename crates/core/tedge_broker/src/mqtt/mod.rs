@@ -23,6 +23,7 @@ use crate::security::Credentials;
 use crate::security::Tls;
 use crate::security::User;
 use crate::server::deny_list;
+use crate::server::Blocked;
 use crate::server::Broker;
 use crate::server::ClientHandle;
 use crate::server::DeliveryLog;
@@ -154,6 +155,8 @@ struct Session {
     commit_now: bool,
     /// Acks numbered below this have their journal records committed
     committed_below: u64,
+    /// Published messages waiting for room in a subscriber's queue
+    blocked: Vec<Blocked>,
 }
 
 struct PendingAck {
@@ -597,6 +600,7 @@ impl Mqtt {
         let kick = CancellationToken::new();
         let (mut session, present) = self.take_session(&connect, conn, &kick).await;
         session.deny = user.as_ref().and_then(|u| deny_list(u));
+        session.handle.set_backpressure(true);
         session.user = user;
         self.set_persistent_filters(&session);
         debug!(
@@ -631,7 +635,7 @@ impl Mqtt {
         let graceful = matches!(result, Ok(true));
         if !graceful {
             if let Some((will, subject)) = will {
-                self.route(&will, subject, session.handle.id, None);
+                self.route(&will, subject, session.handle.id, None, None);
             }
         }
         self.release(&connect, conn, session);
@@ -687,6 +691,15 @@ impl Mqtt {
                             break;
                         }
                     }
+                    // Read no more until the subscribers have room
+                    if !session.blocked.is_empty() {
+                        for blocked in std::mem::take(&mut session.blocked) {
+                            blocked.wait().await;
+                        }
+                        if connect.keep_alive > 0 {
+                            deadline.as_mut().reset(tokio::time::Instant::now() + keep_alive);
+                        }
+                    }
                     if std::mem::take(&mut session.save_now) {
                         self.save().await;
                     }
@@ -721,6 +734,9 @@ impl Mqtt {
                     while wbuf.len() < 64 * 1024 && session.inflight.len() < MAX_INFLIGHT {
                         let Ok(out) = session.rx.try_recv() else { break };
                         session.deliver(out, &mut wbuf);
+                    }
+                    if session.rx.is_empty() {
+                        session.handle.caught_up();
                     }
                 }
                 _ = &mut deadline, if connect.keep_alive > 0 => return Err(MqttError::KeepAlive),
@@ -774,7 +790,7 @@ impl Mqtt {
                 match publish.qos {
                     0 => {
                         if allowed {
-                            self.route(&publish, subject, from, None);
+                            self.route(&publish, subject, from, None, Some(&mut session.blocked));
                         }
                     }
                     qos => {
@@ -790,7 +806,13 @@ impl Mqtt {
                         // Acknowledged once a stream has stored it, if one does.
                         let waits = allowed
                             && first
-                            && self.route(&publish, subject, from, Some(ack_subject));
+                            && self.route(
+                                &publish,
+                                subject,
+                                from,
+                                Some(ack_subject),
+                                Some(&mut session.blocked),
+                            );
                         let journaled = self.journal.as_ref().map(|j| j.appended()) != appended;
                         session.commit_now |= journaled;
                         session.acks.push_back(PendingAck {
@@ -881,6 +903,7 @@ impl Mqtt {
         subject: Bytes,
         from: u64,
         store_ack: Option<Bytes>,
+        blocked: Option<&mut Vec<Blocked>>,
     ) -> bool {
         if publish.retain {
             let mut retained = self.retained.lock().unwrap();
@@ -904,7 +927,7 @@ impl Mqtt {
             payload: publish.payload.clone(),
         };
         self.broker
-            .publish_and_store(msg, from, false, publish.qos, store_ack)
+            .publish_and_store(msg, from, false, publish.qos, store_ack, blocked)
     }
 
     fn retained_matching(&self, subjects: &[Bytes], qos: u8) -> Vec<Outgoing> {
@@ -996,6 +1019,8 @@ impl Mqtt {
 
     /// Keeps the session for the next connection unless it is a clean one
     fn release(&self, connect: &Connect, conn: u64, session: Session) {
+        // Nobody drains an offline session's queue: drop what does not fit.
+        session.handle.set_backpressure(false);
         let mut sessions = self.sessions.lock().unwrap();
         let ours = matches!(
             sessions.get(&connect.client_id),
@@ -1053,6 +1078,7 @@ impl Session {
             save_now: false,
             commit_now: false,
             committed_below: 0,
+            blocked: Vec::new(),
         }
     }
 
@@ -1316,6 +1342,37 @@ mod tests {
         }
         assert_eq!(received, vec!["1", "2", "3"]);
         drop(crashed);
+    }
+
+    #[tokio::test]
+    async fn a_publisher_waits_for_a_slow_subscriber_instead_of_dropping_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mqtt = start(Utf8Path::from_path(dir.path()).unwrap());
+        let mut device = TestClient::connect(&mqtt, "device", true).await;
+        device.read().await;
+        device.subscribe(1, "t", 0).await;
+        assert_eq!(device.read().await, Packet::SubAck(1, vec![0]));
+        let mut service = TestClient::connect(&mqtt, "service", true).await;
+        service.read().await;
+
+        // Far more than the session queue and the pipe hold, while the
+        // device reads nothing
+        let n = SESSION_QUEUE + 2_000;
+        let payload = |i: usize| format!("{i:0100}");
+        let publisher = tokio::spawn(async move {
+            for i in 0..n {
+                service.publish("t", &payload(i), 0, false, 0).await;
+            }
+            service
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for i in 0..n {
+            assert_eq!(
+                device.read().await,
+                Packet::Publish("t".into(), payload(i), 0, false)
+            );
+        }
+        publisher.await.unwrap();
     }
 
     #[tokio::test]

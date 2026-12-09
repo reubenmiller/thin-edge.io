@@ -50,6 +50,11 @@ use tracing::warn;
 /// until a client actually falls behind.
 const OUTBOUND_QUEUE: usize = 65_536;
 
+/// How long a publisher waits for room in an online MQTT session's queue.
+/// After that the message is dropped and the session counts as lagging:
+/// its messages are dropped without waiting until it empties its queue.
+const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Initial size of a connection's read buffer; it grows for large messages
 /// and shrinks back once drained, so idle connections stay small
 const READ_BUFFER: usize = 512;
@@ -134,6 +139,11 @@ pub(crate) struct ClientHandle {
     /// Drop messages for a full queue instead of disconnecting the client:
     /// what MQTT clients expect, and the only option for offline sessions
     drop_when_full: bool,
+    /// Publishers wait for room in a full queue instead of dropping the
+    /// message: set while an MQTT session is online
+    backpressure: AtomicBool,
+    /// Did not make room within [BACKPRESSURE_TIMEOUT]; set until it catches up
+    lagging: AtomicBool,
 }
 
 impl ClientHandle {
@@ -144,7 +154,81 @@ impl ClientHandle {
             echo: AtomicBool::new(true),
             closed: CancellationToken::new(),
             drop_when_full,
+            backpressure: AtomicBool::new(false),
+            lagging: AtomicBool::new(false),
         })
+    }
+
+    /// Makes publishers wait for room in this client's queue (on), or drop
+    /// messages that do not fit (off)
+    pub(crate) fn set_backpressure(&self, on: bool) {
+        self.backpressure.store(on, Ordering::Relaxed);
+        self.lagging.store(false, Ordering::Relaxed);
+    }
+
+    /// The client emptied its queue
+    pub(crate) fn caught_up(&self) {
+        if self.lagging.load(Ordering::Relaxed) {
+            self.lagging.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A message for a full queue, held by its publisher's connection, which
+/// stops reading until there is room (back-pressure)
+pub(crate) struct Blocked {
+    client: Arc<ClientHandle>,
+    out: Option<Outbound>,
+    log: Option<Arc<dyn DeliveryLog>>,
+}
+
+impl Blocked {
+    /// Waits for room in the queue. Drops the message if the client goes
+    /// offline or makes no room within [BACKPRESSURE_TIMEOUT].
+    pub(crate) async fn wait(mut self) {
+        let client = self.client.clone();
+        let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), client.tx.reserve()).await {
+                Ok(Ok(permit)) => {
+                    if let Some(out) = self.out.take() {
+                        permit.send(out);
+                    }
+                    return;
+                }
+                Ok(Err(_)) => return,
+                Err(_) if !client.backpressure.load(Ordering::Relaxed) => break,
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    warn!(
+                        "Client {} made no room for {BACKPRESSURE_TIMEOUT:?}; dropping its messages until it catches up",
+                        client.id
+                    );
+                    client.lagging.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(out) = self.out.take() {
+            match client.tx.try_send(out) {
+                Ok(()) => {}
+                Err(e) => {
+                    debug!("Queue of client {} is full; dropping a message", client.id);
+                    self.out = Some(e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Blocked {
+    /// A message that was not queued is no longer owed
+    fn drop(&mut self) {
+        if let (Some(log), Some(out)) = (&self.log, &self.out) {
+            if out.seq > 0 {
+                log.forget(out.seq);
+            }
+        }
     }
 }
 
@@ -288,6 +372,7 @@ impl Broker {
             user: None,
             deny: None,
             certificate,
+            blocked: Vec::new(),
         };
         debug!("Client {id} connected from {peer}");
         match conn.run(stream, send_info).await {
@@ -298,13 +383,16 @@ impl Broker {
     }
 
     /// Routes a message; `qos` is the MQTT QoS it was published with (0 for NATS)
+    #[cfg(test)]
     pub(crate) fn publish(&self, msg: Message, from: u64, from_wants_no_responders: bool, qos: u8) {
-        self.publish_and_store(msg, from, from_wants_no_responders, qos, None);
+        self.publish_and_store(msg, from, from_wants_no_responders, qos, None, None);
     }
 
     /// Routes a message, and asks JetStream to send its publish ack to
     /// `store_ack` (instead of the message's own reply subject) if a stream
-    /// stores it; returns whether such an ack will come
+    /// stores it; returns whether such an ack will come. Messages for full
+    /// queues of online MQTT sessions are put in `blocked`, if given, for the
+    /// publisher to wait on.
     pub(crate) fn publish_and_store(
         &self,
         msg: Message,
@@ -312,6 +400,7 @@ impl Broker {
         from_wants_no_responders: bool,
         qos: u8,
         store_ack: Option<Bytes>,
+        blocked: Option<&mut Vec<Blocked>>,
     ) -> bool {
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
@@ -330,7 +419,8 @@ impl Broker {
         }
         let subject = msg.subject.clone();
         let reply = msg.reply.clone();
-        let delivered = self.fan_out(&subject, Arc::new(msg), from, qos) + usize::from(claimed);
+        let delivered =
+            self.fan_out(&subject, Arc::new(msg), from, qos, blocked) + usize::from(claimed);
 
         if delivered == 0 && from_wants_no_responders {
             if let Some(reply) = reply {
@@ -342,7 +432,14 @@ impl Broker {
 
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
     /// always the message's own subject; returns how many got it
-    fn fan_out(&self, route: &[u8], msg: Arc<Message>, from: u64, qos: u8) -> usize {
+    fn fan_out(
+        &self,
+        route: &[u8],
+        msg: Arc<Message>,
+        from: u64,
+        qos: u8,
+        mut blocked: Option<&mut Vec<Blocked>>,
+    ) -> usize {
         let matches = self.subs.read().unwrap().matches(route);
         let mut delivered = 0usize;
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
@@ -353,7 +450,10 @@ impl Broker {
             }
             match &sub.queue {
                 Some(queue) => groups.entry(queue).or_default().push(sub),
-                None => delivered += usize::from(self.deliver(sub, &msg, qos)),
+                None => {
+                    delivered +=
+                        usize::from(self.deliver(sub, &msg, qos, from, blocked.as_deref_mut()))
+                }
             }
         }
         for members in groups.values() {
@@ -362,7 +462,7 @@ impl Broker {
             let start = fastrand::usize(..members.len());
             let rotated = members[start..].iter().chain(&members[..start]);
             for sub in rotated {
-                if self.deliver(sub, &msg, qos) {
+                if self.deliver(sub, &msg, qos, from, blocked.as_deref_mut()) {
                     delivered += 1;
                     break;
                 }
@@ -381,12 +481,20 @@ impl Broker {
         });
         let matches = self.subs.read().unwrap().matches(&status.subject);
         for sub in matches.iter().filter(|s| s.client.id == to) {
-            self.deliver(sub, &status, 0);
+            self.deliver(sub, &status, 0, SERVER_CLIENT_ID, None);
         }
     }
 
-    /// Queues `msg` for one subscription; returns whether it was queued
-    fn deliver(&self, sub: &Arc<Subscription>, msg: &Arc<Message>, qos: u8) -> bool {
+    /// Queues `msg` for one subscription (or holds it in `blocked`); returns
+    /// whether it was queued
+    fn deliver(
+        &self,
+        sub: &Arc<Subscription>,
+        msg: &Arc<Message>,
+        qos: u8,
+        from: u64,
+        blocked: Option<&mut Vec<Blocked>>,
+    ) -> bool {
         if let Some(deny) = &sub.deny {
             if deny.iter().any(|d| subject_matches(d, &msg.subject)) {
                 return false;
@@ -418,6 +526,36 @@ impl Broker {
                 log.forget(seq);
             }
         };
+        // The publisher waits for an online MQTT session, but never for itself.
+        let client = &sub.client;
+        let held = blocked.filter(|_| {
+            client.backpressure.load(Ordering::Relaxed)
+                && !client.lagging.load(Ordering::Relaxed)
+                && client.id != from
+        });
+        if let Some(blocked) = held {
+            let hold = |out| Blocked {
+                client: client.clone(),
+                out: Some(out),
+                log: sub.log.clone(),
+            };
+            // Behind a message already held for this client, to keep the order
+            if blocked.iter().any(|b| b.client.id == client.id) {
+                blocked.push(hold(out));
+                return true;
+            }
+            return match client.tx.try_send(out) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(out)) => {
+                    blocked.push(hold(out));
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    forget();
+                    false
+                }
+            };
+        }
         match sub.client.tx.try_send(out) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) if sub.client.drop_when_full => {
@@ -467,7 +605,7 @@ impl Broker {
 
 impl Router for Broker {
     fn route(&self, to: &[u8], msg: Message) -> usize {
-        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID, 0)
+        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID, 0, None)
     }
 
     fn has_interest(&self, subject: &[u8]) -> bool {
@@ -490,6 +628,8 @@ struct Connection {
     deny: Option<Arc<Vec<Bytes>>>,
     /// Names from the client certificate, for `verify_and_map`
     certificate: Vec<String>,
+    /// Published messages waiting for room in a subscriber's queue
+    blocked: Vec<Blocked>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -544,7 +684,12 @@ impl Connection {
                     if read? == 0 {
                         break Ok(());
                     }
-                    if let Err(e) = self.process(&parser, &mut rbuf, &mut wbuf) {
+                    let processed = self.process(&parser, &mut rbuf, &mut wbuf);
+                    // Read no more until the subscribers have room
+                    for blocked in std::mem::take(&mut self.blocked) {
+                        blocked.wait().await;
+                    }
+                    if let Err(e) = processed {
                         wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
                         break Err(e);
                     }
@@ -640,7 +785,14 @@ impl Connection {
                 }
                 ClientOp::Pub(msg) => {
                     let no_responders = self.options.no_responders && self.options.headers;
-                    self.broker.publish(msg, self.client.id, no_responders, 0);
+                    self.broker.publish_and_store(
+                        msg,
+                        self.client.id,
+                        no_responders,
+                        0,
+                        None,
+                        Some(&mut self.blocked),
+                    );
                 }
                 ClientOp::Sub { subject, .. } if !self.may_subscribe(&subject) => {
                     wbuf.extend_from_slice(

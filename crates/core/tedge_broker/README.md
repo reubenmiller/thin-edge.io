@@ -92,8 +92,14 @@ system, which survives a crash of the broker but not a power cut. With it,
 the broker syncs to disk before acknowledging.
 
 Each session queues up to 10,000 messages and keeps up to 20 QoS 1/2
-messages in flight; when the queue is full, new messages are dropped instead
-of disconnecting the client.
+messages in flight. When the queue of a connected client is full, the
+publishing connection (MQTT or NATS) stops reading until there is room, so
+the publisher slows down instead of losing messages; its PUBACKs wait too.
+A client that makes no room for 5 seconds is marked as lagging, and messages
+for it are dropped until it empties its queue, so a stuck client cannot hold
+up publishers for long. An offline session's queue is not drained, so new
+messages for it are dropped once it is full (mosquitto's
+`max_queued_messages`, 1,000 by default).
 
 Streams are stored under `store_dir` in `src/store/`'s format: append-only
 segment files with a CRC per record, and recovery that truncates a write cut
