@@ -1,0 +1,220 @@
+name: broker-conformance
+
+# Black-box conformance of tedge-broker against nats-server and mosquitto
+# (tests/broker-conformance). Every test has to pass against the reference
+# broker and against tedge-broker.
+#
+# - pull requests and pushes: a pinned nats-server release, mosquitto from
+#   Ubuntu, and the client versions in go.mod
+# - weekly and on demand: the latest nats-server release and the latest
+#   nats.go and Paho clients, so upstream drift shows up as a red run
+#
+# Needs no secrets, so it runs the same on forks.
+
+on:
+  pull_request:
+    paths:
+      - "crates/core/tedge_broker/**"
+      - "crates/core/tedge/**"
+      - "tests/broker-conformance/**"
+      - ".github/workflows/broker-conformance.yml"
+      # dependency updates (rustls, tokio, ...) reach the broker too
+      - "Cargo.lock"
+  push:
+    branches: [main]
+    paths:
+      - "crates/core/tedge_broker/**"
+      - "crates/core/tedge/**"
+      - "tests/broker-conformance/**"
+      - ".github/workflows/broker-conformance.yml"
+      # dependency updates (rustls, tokio, ...) reach the broker too
+      - "Cargo.lock"
+  schedule:
+    # Mondays 04:17 UTC
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: Test against the latest nats-server release and the latest nats.go and Paho clients (otherwise the pinned versions)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # nats-server release the suite is pinned to for pull requests and pushes
+  NATS_SERVER_VERSION: v2.15.3
+  # schedule, and workflow_dispatch unless unticked: test against the latest upstream releases
+  UPSTREAM: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.upstream) }}
+
+jobs:
+  harness:
+    name: Harness checks
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tests/broker-conformance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-conformance/go.mod
+          cache-dependency-path: tests/broker-conformance/go.sum
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::not gofmt'ed: $unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: Harness self-tests (no broker)
+        run: go test -count=1 ./...
+
+  build-tedge:
+    name: Build tedge
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: broker-conformance
+      - name: Build tedge
+        # The release profile (opt-level "z", as shipped), without the slow
+        # fat LTO and single codegen unit
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo build --locked --release -p tedge --bin tedge
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tedge-broker-conformance-bin
+          path: target/release/tedge
+          retention-days: 3
+          if-no-files-found: error
+
+  conformance:
+    name: Conformance (${{ matrix.broker }})
+    needs: [build-tedge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # nats: every tier (it is the reference for NATS, JetStream and MQTT 3.1.1)
+        # mosquitto: the MQTT tiers (the reference for MQTT)
+        # tedge-broker: every tier; any failure fails the run
+        broker: [tedge-broker, nats, mosquitto]
+    defaults:
+      run:
+        working-directory: tests/broker-conformance
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Keep broker work directories under the runner's temp directory
+        # A failed run keeps the broker's directory (configuration, store,
+        # broker.log) for the upload below
+        run: |
+          mkdir -p "$RUNNER_TEMP/conformance"
+          echo "TMPDIR=$RUNNER_TEMP/conformance" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-conformance/go.mod
+          cache-dependency-path: tests/broker-conformance/go.sum
+
+      - name: Update nats.go and Paho to their latest releases
+        if: env.UPSTREAM == 'true'
+        run: |
+          go get -u github.com/nats-io/nats.go@latest github.com/eclipse/paho.mqtt.golang@latest
+          go mod tidy
+          git diff --no-ext-diff -- go.mod || true
+
+      - name: Install nats-server
+        if: matrix.broker == 'nats'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$NATS_SERVER_VERSION"
+          if [ "$UPSTREAM" = true ]; then
+            version=$(gh release view --repo nats-io/nats-server --json tagName --jq .tagName)
+          fi
+          echo "nats-server $version"
+          dl="$RUNNER_TEMP/nats-server-download"
+          mkdir -p "$dl"
+          gh release download "$version" --repo nats-io/nats-server --dir "$dl" \
+            --pattern "nats-server-$version-linux-amd64.tar.gz" --pattern SHA256SUMS
+          (cd "$dl" && sha256sum --check --ignore-missing --strict SHA256SUMS)
+          tar -xzf "$dl/nats-server-$version-linux-amd64.tar.gz" -C "$dl"
+          echo "BROKER_BIN=$dl/nats-server-$version-linux-amd64/nats-server" >> "$GITHUB_ENV"
+
+      - name: Install mosquitto
+        if: matrix.broker == 'mosquitto'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mosquitto
+          # The suite starts its own mosquitto on a free port
+          sudo systemctl disable --now mosquitto || true
+          echo "BROKER_BIN=$(command -v mosquitto || echo /usr/sbin/mosquitto)" >> "$GITHUB_ENV"
+
+      - name: Install tedge-broker
+        if: matrix.broker == 'tedge-broker'
+        uses: actions/download-artifact@v8
+        with:
+          name: tedge-broker-conformance-bin
+          path: ${{ runner.temp }}/tedge
+
+      - name: Link tedge-broker
+        if: matrix.broker == 'tedge-broker'
+        run: |
+          chmod +x "$RUNNER_TEMP/tedge/tedge"
+          # The multi-call binary runs the broker when called as tedge-broker
+          ln -sf "$RUNNER_TEMP/tedge/tedge" "$RUNNER_TEMP/tedge/tedge-broker"
+          echo "BROKER_BIN=$RUNNER_TEMP/tedge/tedge-broker" >> "$GITHUB_ENV"
+
+      - name: Versions
+        run: |
+          {
+            echo "### Versions ($MATRIX_BROKER, upstream=$UPSTREAM)"
+            echo '```'
+            case "$MATRIX_BROKER" in
+              nats) "$BROKER_BIN" --version ;;
+              mosquitto) "$BROKER_BIN" -h 2>&1 | head -n 1 || true ;;
+              tedge-broker) "$RUNNER_TEMP/tedge/tedge" --version ;;
+            esac
+            go version
+            go list -m github.com/nats-io/nats.go github.com/eclipse/paho.mqtt.golang
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          MATRIX_BROKER: ${{ matrix.broker }}
+
+      - name: Run the conformance suite
+        run: ./run.sh "$MATRIX_BROKER" "$BROKER_BIN" results
+        env:
+          MATRIX_BROKER: ${{ matrix.broker }}
+          GO_TEST_TIMEOUT: 20m
+
+      - name: Job summary
+        if: always()
+        run: cat results/*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: broker-conformance-${{ matrix.broker }}${{ env.UPSTREAM == 'true' && '-upstream' || '' }}
+          path: |
+            tests/broker-conformance/results/
+            ${{ runner.temp }}/conformance/broker-conformance-*/broker.log
+            ${{ runner.temp }}/conformance/broker-conformance-*/broker.conf
+          if-no-files-found: warn
+          retention-days: 14
