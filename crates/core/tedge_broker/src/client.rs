@@ -201,6 +201,23 @@ pub struct StreamMessage {
     pub time: OffsetDateTime,
     pub headers: Option<Headers>,
     pub payload: Bytes,
+    /// How many times the consumer has delivered this message (1 the first time)
+    pub delivered: u64,
+    /// Where to acknowledge the message; see [Client::ack]
+    pub ack_subject: Option<String>,
+}
+
+/// How to answer a message from a consumer that expects acknowledgements
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckKind {
+    /// Processed: do not deliver it again
+    Ack,
+    /// Not processed: deliver it again now
+    Nak,
+    /// Still being processed: restart the ack wait
+    InProgress,
+    /// Never deliver it again, even though it was not processed
+    Term,
 }
 
 /// Where a replay starts
@@ -579,9 +596,52 @@ impl Client {
             inbox,
             sid,
             follow,
+            batch: REPLAY_BATCH,
+            owned: true,
             remaining: 0,
             done: false,
         })
+    }
+
+    /// Starts pulling messages from an existing consumer of a stream, `batch`
+    /// at a time; read them with [Client::replay_next], and acknowledge them
+    /// with [Client::ack] if the consumer expects it. The consumer is kept
+    /// when the pull ends.
+    pub async fn consume(
+        &mut self,
+        stream: &str,
+        consumer: &str,
+        batch: u64,
+        follow: bool,
+    ) -> Result<Replay, ClientError> {
+        let inbox = new_inbox();
+        let sid = self.subscribe(&inbox, None).await?;
+        Ok(Replay {
+            stream: stream.to_string(),
+            consumer: consumer.to_string(),
+            inbox,
+            sid,
+            follow,
+            batch: batch.clamp(1, REPLAY_BATCH),
+            owned: false,
+            remaining: 0,
+            done: false,
+        })
+    }
+
+    /// Answers a message pulled from a consumer that expects acknowledgements
+    pub async fn ack(&mut self, msg: &StreamMessage, kind: AckKind) -> Result<(), ClientError> {
+        let Some(subject) = &msg.ack_subject else {
+            return Ok(());
+        };
+        let body: &[u8] = match kind {
+            AckKind::Ack => b"+ACK",
+            AckKind::Nak => b"-NAK",
+            AckKind::InProgress => b"+WPI",
+            AckKind::Term => b"+TERM",
+        };
+        let subject = subject.clone();
+        self.publish(&subject, None, None, body).await
     }
 
     /// The next replayed message, or `None` once the stream has no more
@@ -596,9 +656,9 @@ impl Client {
             }
             if replay.remaining == 0 {
                 let request = if replay.follow {
-                    json!({"batch": REPLAY_BATCH, "expires": FOLLOW_WAIT.as_nanos() as u64})
+                    json!({"batch": replay.batch, "expires": FOLLOW_WAIT.as_nanos() as u64})
                 } else {
-                    json!({"batch": REPLAY_BATCH, "no_wait": true})
+                    json!({"batch": replay.batch, "no_wait": true})
                 };
                 let subject = format!(
                     "$JS.API.CONSUMER.MSG.NEXT.{}.{}",
@@ -608,7 +668,7 @@ impl Client {
                 let inbox = replay.inbox.clone();
                 self.publish(&subject, Some(&inbox), None, body.as_bytes())
                     .await?;
-                replay.remaining = REPLAY_BATCH;
+                replay.remaining = replay.batch;
             }
             let msg = self.next_message_for(replay.sid).await?;
             if let Some(status) = msg.headers.as_ref().and_then(|h| h.status) {
@@ -651,6 +711,8 @@ impl Client {
                     .unwrap_or(OffsetDateTime::UNIX_EPOCH),
                 headers: msg.headers,
                 payload: msg.payload,
+                delivered: meta.delivered,
+                ack_subject: msg.reply,
             }));
         }
     }
@@ -658,6 +720,10 @@ impl Client {
     /// Removes the replay's consumer (the server also removes it when idle)
     pub async fn end_replay(&mut self, replay: Replay) -> Result<(), ClientError> {
         self.unsubscribe(replay.sid, None).await?;
+        if !replay.owned {
+            // Delivers the acknowledgements sent so far
+            return self.flush().await;
+        }
         self.jetstream_api(
             &format!("CONSUMER.DELETE.{}.{}", replay.stream, replay.consumer),
             Value::Null,
@@ -685,12 +751,17 @@ pub struct Replay {
     inbox: String,
     sid: u64,
     follow: bool,
+    /// Messages asked for in each pull request
+    batch: u64,
+    /// Whether the consumer was made for this replay, and is deleted at its end
+    owned: bool,
     /// Messages still to come for the last pull request
     remaining: u64,
     done: bool,
 }
 
 struct AckMetadata {
+    delivered: u64,
     stream_seq: u64,
     timestamp: u64,
     pending: u64,
@@ -707,6 +778,7 @@ fn ack_metadata(reply: &str) -> Option<AckMetadata> {
         _ => return None,
     };
     Some(AckMetadata {
+        delivered: numbers[0].parse().ok()?,
         stream_seq: numbers[1].parse().ok()?,
         timestamp: numbers[3].parse().ok()?,
         pending: numbers[4].parse().ok()?,

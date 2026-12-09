@@ -219,6 +219,16 @@ tedge nats stream edit APP --max-age 7d     # keeps the settings not given
 tedge nats stream purge APP --subject 'app.orders.>'
 tedge nats stream rm APP
 
+# Durable consumers remember how far a reader got: each message they hand
+# out is delivered again until it is acknowledged, and readers sharing one
+# consumer share its messages (a work queue)
+tedge nats consumer add TEDGE alarms --filter 'te.*.*.*.*.a.>'
+tedge nats consumer next TEDGE alarms --count 10       # take, print and ack
+tedge nats consumer next TEDGE alarms --follow --answer nak
+tedge nats consumer ls TEDGE
+tedge nats consumer info TEDGE alarms
+tedge nats consumer rm TEDGE alarms
+
 # Replay what a stream holds for one device: everything, the last message
 # of each subject, from a sequence number or a time, or follow new ones
 tedge nats replay 'te.device.child1.>'

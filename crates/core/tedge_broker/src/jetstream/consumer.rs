@@ -309,10 +309,12 @@ impl Consumer {
                     break;
                 }
             } else if delivered {
-                if let Some(w) = self.waiting.front_mut() {
+                // Take turns between the waiting requests, as nats-server
+                // does, so that readers sharing a consumer share the work.
+                if let Some(mut w) = self.waiting.pop_front() {
                     w.remaining -= 1;
-                    if w.remaining == 0 {
-                        self.waiting.pop_front();
+                    if w.remaining > 0 {
+                        self.waiting.push_back(w);
                     }
                 }
             } else {

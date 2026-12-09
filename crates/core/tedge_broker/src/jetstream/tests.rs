@@ -224,6 +224,44 @@ fn pull_consumer_delivers_with_ack_subjects_and_redelivers_unacked() {
 }
 
 #[test]
+fn waiting_pull_requests_take_turns() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "explicit"}),
+    );
+    // Two readers wait on the same consumer before any message arrives.
+    for inbox in ["inbox.a", "inbox.b"] {
+        t.send(
+            "$JS.API.CONSUMER.MSG.NEXT.S.w",
+            Some(inbox),
+            None,
+            &json!({"batch": 10}).to_string(),
+        );
+    }
+    t.take();
+    for p in ["1", "2", "3", "4"] {
+        t.send("s", Some("ack"), None, p);
+    }
+    let got: Vec<(String, String)> = t
+        .take()
+        .into_iter()
+        .filter(|(to, _)| to.starts_with("inbox."))
+        .map(|(to, m)| (to, String::from_utf8_lossy(&m.payload).into_owned()))
+        .collect();
+    let to = |inbox: &str| -> Vec<&str> {
+        got.iter()
+            .filter(|(to, _)| to == inbox)
+            .map(|(_, p)| p.as_str())
+            .collect()
+    };
+    assert_eq!(to("inbox.a"), vec!["1", "3"]);
+    assert_eq!(to("inbox.b"), vec!["2", "4"]);
+}
+
+#[test]
 fn an_empty_no_wait_pull_gets_404() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S"}));
