@@ -855,7 +855,13 @@ impl Mqtt {
         match packet {
             Packet::Connect(_) => return Err(MqttError::Reconnect),
             Packet::Publish(publish) => {
-                let subject = topic::topic_to_subject(&publish.topic)?;
+                let subject = topic::topic_to_subject(&publish.topic).inspect_err(|e| {
+                    warn!(
+                        "Disconnecting MQTT client {}: invalid publish topic {:?}: {e}",
+                        session.client_id,
+                        String::from_utf8_lossy(&publish.topic)
+                    )
+                })?;
                 // MQTT 3.1.1 cannot refuse a publish: like mosquitto, the
                 // broker acknowledges it and drops it.
                 let allowed = may_publish(&session.user, &subject);
@@ -944,6 +950,10 @@ impl Mqtt {
                             session.subscribe(&self.broker, filter, &subjects, qos);
                             codes.push(qos);
                             granted.push((subjects, qos));
+                        }
+                        Err(e @ TopicError::NatsWildcard) => {
+                            warn!("Refusing subscription to {filter:?}: {e}");
+                            codes.push(codec::SUBACK_FAILURE);
                         }
                         Err(e) => {
                             debug!("Refusing subscription to {filter:?}: {e}");

@@ -5,6 +5,8 @@
 //! - an empty level becomes the token `/`
 //! - the wildcards `+` and `#` become `*` and `>`; `a/#` also matches `a`
 //!   itself, so it maps to the two subjects `a` and `a.>`
+//! - a level that is exactly `*` or `>` is refused: as a NATS token it would
+//!   be a wildcard, not the literal topic level that MQTT means
 
 use bytes::Bytes;
 
@@ -13,8 +15,11 @@ pub(crate) enum TopicError {
     #[error("Empty topic")]
     Empty,
 
-    #[error("Topic contains a wildcard, a space or a NUL character")]
+    #[error("Topic contains a wildcard, whitespace, a DEL or a NUL character")]
     InvalidCharacter,
+
+    #[error("A topic level cannot be exactly * or >, as these are NATS wildcards")]
+    NatsWildcard,
 
     #[error("Wildcards must fill a whole level, and # must be the last level")]
     InvalidWildcard,
@@ -27,9 +32,12 @@ pub(crate) fn topic_to_subject(topic: &[u8]) -> Result<Bytes, TopicError> {
     }
     if topic
         .iter()
-        .any(|b| matches!(b, b'+' | b'#' | b' ' | b'\t' | 0))
+        .any(|b| *b == b'+' || *b == b'#' || unsupported(*b))
     {
         return Err(TopicError::InvalidCharacter);
+    }
+    if has_nats_wildcard_level(topic) {
+        return Err(TopicError::NatsWildcard);
     }
     Ok(convert(topic))
 }
@@ -40,8 +48,11 @@ pub(crate) fn filter_to_subjects(filter: &[u8]) -> Result<Vec<Bytes>, TopicError
     if filter.is_empty() {
         return Err(TopicError::Empty);
     }
-    if filter.iter().any(|b| matches!(b, b' ' | b'\t' | 0)) {
+    if filter.iter().any(|b| unsupported(*b)) {
         return Err(TopicError::InvalidCharacter);
+    }
+    if has_nats_wildcard_level(filter) {
+        return Err(TopicError::NatsWildcard);
     }
     let levels: Vec<&[u8]> = filter.split(|b| *b == b'/').collect();
     for (i, level) in levels.iter().enumerate() {
@@ -78,6 +89,20 @@ pub(crate) fn subject_to_topic(subject: &[u8]) -> Bytes {
         out.extend_from_slice(rest);
     }
     Bytes::from(out)
+}
+
+/// Characters that nats-server refuses in MQTT topics: whitespace would break
+/// the NATS protocol line, DEL is used internally by its subject tree
+fn unsupported(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x7f | 0)
+}
+
+/// NATS wildcards are whole tokens, so only a level of exactly `*` or `>`
+/// would change meaning; `a*` or `>b` stay literal
+fn has_nats_wildcard_level(topic: &[u8]) -> bool {
+    topic
+        .split(|b| *b == b'/')
+        .any(|level| level == b"*" || level == b">")
 }
 
 fn convert(topic: &[u8]) -> Bytes {
@@ -157,5 +182,37 @@ mod tests {
             filter_to_subjects(b"a/b+"),
             Err(TopicError::InvalidWildcard)
         );
+        assert_eq!(
+            topic_to_subject(b"a\r\nb"),
+            Err(TopicError::InvalidCharacter)
+        );
+        assert_eq!(
+            topic_to_subject(b"a\x7f"),
+            Err(TopicError::InvalidCharacter)
+        );
+    }
+
+    #[test]
+    fn rejects_levels_that_would_be_nats_wildcards() {
+        for topic in ["a/*", "*", ">", "a/>/b", "*/x"] {
+            assert_eq!(
+                topic_to_subject(topic.as_bytes()),
+                Err(TopicError::NatsWildcard),
+                "{topic}"
+            );
+            assert_eq!(
+                filter_to_subjects(topic.as_bytes()),
+                Err(TopicError::NatsWildcard),
+                "{topic}"
+            );
+        }
+        assert_eq!(filter_to_subjects(b"a/+/>"), Err(TopicError::NatsWildcard));
+    }
+
+    #[test]
+    fn keeps_star_and_gt_inside_a_level_literal() {
+        assert_eq!(subject("a*/>b/c>d"), "a*.>b.c>d");
+        assert_eq!(subject_to_topic(b"a*.>b"), &b"a*/>b"[..]);
+        assert_eq!(subjects("a*/#"), vec!["a*", "a*.>"]);
     }
 }
