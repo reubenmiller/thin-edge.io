@@ -8,8 +8,8 @@ use crate::bridge::BridgeConfig;
 use crate::bridge::BridgeLocation;
 use crate::bridge::CommonMosquittoConfig;
 use crate::bridge::TEDGE_BRIDGE_CONF_DIR_PATH;
+use crate::cli::common::components_run_in_run_all;
 use crate::cli::common::fail_if_mosquitto_bridge_is_unsupported;
-use crate::cli::common::is_run_all_active;
 use crate::cli::common::Cloud;
 use crate::cli::common::MaybeBorrowedCloud;
 use crate::cli::common::RUN_ALL_SERVICE;
@@ -264,7 +264,7 @@ impl ConnectCommand {
         }
 
         // When the components run inside `tedge run all`, the per-component services are not used
-        let run_all = is_run_all_active(&*self.service_manager).await;
+        let run_all = components_run_in_run_all(&*self.service_manager, tedge_config).await;
 
         if bridge_config.use_mapper && bridge_config.bridge_location == BridgeLocation::BuiltIn {
             // If the bridge is built in, the mapper needs to be running with the new configuration
@@ -1534,6 +1534,25 @@ mod tests {
                     "enable tedge-agent"
                 ]
             );
+        }
+
+        #[tokio::test]
+        async fn connecting_with_the_broker_in_run_all_restarts_tedge_even_when_it_is_not_active() {
+            // e.g. tedge.service waiting to be restarted: starting the agent or mapper services
+            // would cancel that restart (Conflicts=) and leave the device without any MQTT broker
+            let ttd = TempTedgeDir::new();
+            let config = c8y_config_with(&ttd, "broker.enable = true").await;
+            let manager = Arc::new(
+                RecordingServiceManager::with_active(&[])
+                    .with_installed(&["tedge-mapper", "tedge-agent"]),
+            );
+            let mut cmd = connect_command(manager.clone());
+            cmd.offline_mode = true;
+            let bridge_config = bridge_config(&config, &cmd.cloud).await.unwrap();
+
+            cmd.connect_bridge(&config, &bridge_config).await.unwrap();
+
+            assert_eq!(manager.actions(), ["restart tedge", "enable tedge"]);
         }
 
         #[tokio::test]

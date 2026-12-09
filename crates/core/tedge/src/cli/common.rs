@@ -488,6 +488,19 @@ pub async fn is_run_all_active(service_manager: &dyn SystemServiceManager) -> bo
     }
 }
 
+/// Returns true when the thin-edge components are to run inside `tedge run all`:
+/// when the [RUN_ALL_SERVICE] is active, or when it hosts the MQTT broker (`broker.enable`).
+///
+/// With `broker.enable`, the per-component services are never started, even when the [RUN_ALL_SERVICE]
+/// is not visibly running (waiting to be restarted, or `tedge run all` started from a terminal):
+/// they conflict with the [RUN_ALL_SERVICE], and none of them hosts the broker.
+pub async fn components_run_in_run_all(
+    service_manager: &dyn SystemServiceManager,
+    config: &TEdgeConfig,
+) -> bool {
+    config.broker.enable || is_run_all_active(service_manager).await
+}
+
 /// A [SystemServiceManager] recording the actions it is asked to run, for unit tests
 #[cfg(test)]
 pub(crate) mod test_service_manager {
@@ -595,6 +608,7 @@ mod tests {
     use tedge_test_utils::fs::TempTedgeDir;
     use test_case::test_case;
 
+    use crate::cli::common::components_run_in_run_all;
     use crate::cli::common::fail_if_mosquitto_bridge_is_unsupported;
     use crate::cli::common::is_run_all_active;
     use crate::cli::common::mapper_config_key_completions_for_config_dir;
@@ -625,6 +639,24 @@ mod tests {
     async fn checking_run_all_runs_no_service_action() {
         let manager = RecordingServiceManager::with_active(&["tedge"]);
         is_run_all_active(&manager).await;
+        assert!(manager.actions().is_empty());
+    }
+
+    #[test_case("broker.enable = true", &[], true; "broker in run all, not active")]
+    #[test_case("broker.enable = true", &["tedge"], true; "broker in run all, active")]
+    #[test_case("", &["tedge"], true; "run all active")]
+    #[test_case("", &["tedge-agent", "tedge-broker"], false; "component services")]
+    #[tokio::test]
+    async fn the_components_run_in_run_all_when_it_is_active_or_hosts_the_broker(
+        toml: &str,
+        active: &[&str],
+        expected: bool,
+    ) {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), toml);
+        let manager = RecordingServiceManager::with_active(active);
+
+        assert_eq!(components_run_in_run_all(&manager, &config).await, expected);
         assert!(manager.actions().is_empty());
     }
 
