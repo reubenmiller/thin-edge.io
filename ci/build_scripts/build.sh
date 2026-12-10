@@ -312,7 +312,19 @@ install_clang_if_required() {
             ./mk/install-build-tools.sh $TOOLCHAIN --target="$BINARY_TARGET"
         fi
     elif command -V brew >/dev/null 2>&1; then
-        # macOS
+        # macOS: Xcode, or its Command Line Tools, ship libclang. Prefer it, as
+        # Homebrew has no llvm bottle for every macOS (on Intel it builds llvm
+        # from source, which takes hours)
+        XCODE_DIR="$(xcode-select -p 2>/dev/null || true)"
+        for LIBCLANG_DIR in \
+            "$XCODE_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+            "$XCODE_DIR/usr/lib"; do
+            if [ -n "$XCODE_DIR" ] && [ -f "$LIBCLANG_DIR/libclang.dylib" ]; then
+                echo "Using libclang from $LIBCLANG_DIR"
+                export LIBCLANG_PATH="$LIBCLANG_DIR"
+                return
+            fi
+        done
         if ! brew list llvm >/dev/null 2>&1; then
             brew install llvm
         fi
