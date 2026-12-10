@@ -21,6 +21,7 @@ use tedge_write::bin::Args as TedgeWriteOpt;
 
 use self::init::TEdgeInitCmd;
 mod bridge;
+mod broker;
 mod certificate;
 mod common;
 mod completions;
@@ -168,6 +169,10 @@ pub enum TEdgeOpt {
     #[clap(subcommand)]
     Mqtt(mqtt::TEdgeMqttCli),
 
+    /// Show the local MQTT broker, or switch between mosquitto and tedge-broker
+    #[clap(subcommand)]
+    Broker(broker::TEdgeBrokerCli),
+
     /// Publish, subscribe, send requests and replay streams over NATS
     Nats(Box<nats::TEdgeNatsOpt>),
 
@@ -264,6 +269,7 @@ impl BuildCommand for TEdgeOpt {
             TEdgeOpt::RefreshBridges => RefreshBridgesCmd::new(config).map(Command::into_boxed),
             TEdgeOpt::Mqtt(opt) => opt.build_command(config).await,
             TEdgeOpt::Nats(opt) => (*opt).build_command(config).await,
+            TEdgeOpt::Broker(opt) => opt.build_command(config).await,
             TEdgeOpt::Http(opt) => opt.build_command(config).await,
             TEdgeOpt::Reconnect(opt) => opt.build_command(config).await,
             TEdgeOpt::Flows(opt) => opt.build_command(config).await,
