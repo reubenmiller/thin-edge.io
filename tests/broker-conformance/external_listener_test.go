@@ -77,6 +77,28 @@ func otherInterface() (string, string) {
 	return "", ""
 }
 
+// onlyIPv6LinkLocal reports whether the IPv6 addresses of the interface are
+// all link-local, and there is at least one.
+func onlyIPv6LinkLocal(name string) bool {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return false
+	}
+	addrs, _ := iface.Addrs()
+	linkLocal := false
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok || ipnet.IP.To4() != nil {
+			continue
+		}
+		if !ipnet.IP.IsLinkLocalUnicast() {
+			return false
+		}
+		linkLocal = true
+	}
+	return linkLocal
+}
+
 // startWithExternalListener starts a broker of the kind under test with an
 // external listener on port, bound to the given address and interface (each
 // optional), the way thin-edge.io configures each broker. It waits until the
@@ -92,6 +114,15 @@ func startWithExternalListener(t *testing.T, port int, address, iface, host stri
 		conf += "log_dest stdout\n"
 		if iface != "" {
 			conf += fmt.Sprintf("bind_interface %s\n", iface)
+			// mosquitto before 2.0.21 binds its IPv6 socket to the interface's
+			// link-local address without its scope, which fails with "Invalid
+			// argument" and stops the broker (mosquitto #2696). The tests
+			// connect over IPv4 only, so open the listener for IPv4 only.
+			if onlyIPv6LinkLocal(iface) && knownDeviationBefore(t,
+				"bind_interface fails on an interface whose only IPv6 address is link-local (mosquitto #2696): listener opened for IPv4 only",
+				KindMosquitto, 2, 0, 21) {
+				conf += "socket_domain ipv4\n"
+			}
 		}
 		path := filepath.Join(dir, "mosquitto.conf")
 		if err := os.WriteFile(path, []byte(conf), 0o644); err != nil {

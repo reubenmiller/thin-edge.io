@@ -127,7 +127,12 @@ feature (MQTT 5, for example), list only the kinds that have it, such as
 
 Where tedge-broker promises more than a reference broker, the check is relaxed
 for that reference only, with `knownDeviation` or `skipKnownDeviation` and the
-reason, which the test log shows. Currently:
+reason, which the test log shows. Where a later release of the reference fixed
+it, `knownDeviationBefore` and `skipKnownDeviationBefore` relax the check only
+for the releases before the fix (read from `mosquitto -h` or
+`nats-server --version`), so newer references are held to it. The summary of
+`cmd/summary` lists the tests that relaxed or skipped a check. tedge-broker
+always runs every check. Currently:
 
 | Test | Reference | Why |
 |---|---|---|
@@ -135,6 +140,9 @@ reason, which the test log shows. Currently:
 | `TestMQTTRestart_RetainedSurvivesCrash` (the cleared topic) | nats-server | a retained message cleared just before a crash can come back |
 | `TestMQTTFlow_SlowSubscriberLosesNothing` | mosquitto | it drops QoS 1 messages beyond `max_queued_messages` (1000) for a slow subscriber |
 | `TestMQTT5_SessionAndPropertiesSurviveACrash` | mosquitto | as for the `mqtt-restart` tier: a crash loses what was acknowledged since the last autosave |
+| `TestExternalListener_*` with `bind_interface` | mosquitto before 2.0.21 (Ubuntu 24.04 has 2.0.18) | on an interface whose only IPv6 address is link-local (as on GitHub's runners), bind fails with "Invalid argument" ([mosquitto #2696](https://github.com/eclipse-mosquitto/mosquitto/issues/2696)); the listener is opened for IPv4 only (`socket_domain ipv4`), which the tests use |
+| `TestMQTT5_SharedSubscriptionErrors` | mosquitto before 2.1.0 | it does not treat No Local on a shared subscription as a protocol error (MQTT-3.8.3-4); skipped |
+| `TestMQTTPasswd_HashedPasswords` (alice) | mosquitto before 2.1.0 | it reads only 12 byte password salts, not the 64 byte salts of `mosquitto_passwd` 2.1, so alice can not log in; the 2.0 hashes are checked |
 
 `BROKER_STRICT=1` enforces these checks against the references too.
 

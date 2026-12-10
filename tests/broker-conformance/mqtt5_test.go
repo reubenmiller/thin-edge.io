@@ -1027,6 +1027,8 @@ func TestMQTT5_SharedSubscriptionsAreSharedPerFilter(t *testing.T) {
 
 func TestMQTT5_SharedSubscriptionErrors(t *testing.T) {
 	requireTier(t, "mqtt5")
+	// mosquitto 2.0 accepts the subscription and keeps the connection open
+	skipKnownDeviationBefore(t, "it does not treat No Local on a shared subscription as a protocol error (MQTT-3.8.3-4)", KindMosquitto, 2, 1, 0)
 	c, _ := connectV5(t, broker, uniq("shareerr"), true, nil)
 	// No Local on a shared subscription is a protocol error.
 	c.send(&packets.Subscribe{PacketID: 1, Properties: &packets.Properties{},
