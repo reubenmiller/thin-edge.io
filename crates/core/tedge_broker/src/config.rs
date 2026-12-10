@@ -161,6 +161,9 @@ pub(crate) struct MqttConfig {
     /// `max_keepalive`: MQTT 5 clients are told to use it instead,
     /// MQTT 3.1.1 clients asking for more (or for none) are refused
     pub max_keepalive: Option<u16>,
+    /// A directory to write a record of each received message to, in the format
+    /// of mosquitto's message logger plugin (`broker.mqtt.message_log.path`)
+    pub message_log: Option<Utf8PathBuf>,
 }
 
 /// A websocket listener
@@ -371,6 +374,7 @@ fn read_mqtt(
         external: None,
         websocket,
         max_keepalive,
+        message_log: None,
     })
 }
 

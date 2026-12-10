@@ -121,6 +121,15 @@ pub async fn start_with_tedge_config(
             leaf::LeafConfig::default()
         });
     }
+    if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
+        mqtt.message_log = config
+            .broker
+            .mqtt
+            .message_log
+            .path
+            .or_none()
+            .map(|path| path.clone().into());
+    }
     if let Some(listen) = listen {
         broker_config.0.listen = listen;
     }
@@ -416,6 +425,7 @@ impl Config {
                     external: None,
                     websocket: None,
                     max_keepalive: None,
+                    message_log: None,
                 }),
                 ..BrokerConfig::default()
             },

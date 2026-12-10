@@ -1522,6 +1522,15 @@ define_tedge_config! {
                 #[tedge_config(example = "https://example.com,http://localhost:8080")]
                 allowed_origins: TemplatesSet,
             },
+
+            message_log: {
+                /// A directory where tedge-broker records every MQTT message it receives, one JSON line each,
+                /// in the files and format of mosquitto's message logger plugin (mqtt-messages-YYYYMMDD.log),
+                /// which the mqtt-log command reads. For tests and debugging: the files grow with every
+                /// message and are never removed. Not set means no record is kept
+                #[tedge_config(example = "/var/log/mosquitto")]
+                path: AbsolutePath,
+            },
         },
 
         leaf: {

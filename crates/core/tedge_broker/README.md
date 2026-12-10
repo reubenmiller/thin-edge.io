@@ -215,6 +215,14 @@ Websocket listeners are off unless a port is set: `broker.nats.websocket.bind.po
 and `allowed_origins`. `broker.leaf.*` connects the broker to a NATS hub as a
 leaf node; see `tedge config list --doc broker.leaf`.
 
+`broker.mqtt.message_log.path` makes the broker record every MQTT message it
+receives in that directory, as mosquitto's
+[message logger plugin](https://github.com/thin-edge/mosquitto-log) does: one
+JSON line per message in `mqtt-messages-YYYYMMDD.log`, which its `mqtt-log`
+command reads. It is meant for tests and debugging, as the files are never
+removed; the system tests use it in place of the plugin (see
+`.github/system-tests/tedge-broker`).
+
 MQTT packets can be as large as the protocol allows (256 MiB), as with
 mosquitto. A topic level that is exactly `*` or `>` is refused, as it would be a
 NATS wildcard.

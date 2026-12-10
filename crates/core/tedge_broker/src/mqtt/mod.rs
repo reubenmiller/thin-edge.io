@@ -19,6 +19,7 @@ mod codec;
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzzing;
 mod journal;
+mod message_log;
 mod meta;
 mod retained;
 mod snapshot;
@@ -141,6 +142,8 @@ pub(crate) struct Mqtt {
     sync_always: bool,
     /// How many filters, of any session, ask for Retain As Published
     rap_filters: Arc<AtomicUsize>,
+    /// Where received messages are recorded, if anywhere
+    message_log: Option<message_log::MessageLog>,
 }
 
 enum Slot {
@@ -558,6 +561,21 @@ impl Mqtt {
             None => RetainedStore::default(),
         };
         let logs = journal.iter().chain(retained.log()).cloned().collect();
+        let message_log = broker
+            .config
+            .mqtt
+            .as_ref()
+            .and_then(|m| m.message_log.clone())
+            .and_then(|dir| match message_log::MessageLog::start(dir.clone()) {
+                Ok(log) => {
+                    info!("Recording received MQTT messages in {dir}");
+                    Some(log)
+                }
+                Err(e) => {
+                    error!("Cannot record MQTT messages in {dir}: {e}");
+                    None
+                }
+            });
         let mut mqtt = Mqtt {
             broker,
             retained: Mutex::new(retained),
@@ -574,6 +592,7 @@ impl Mqtt {
             logs,
             sync_always: persistence.as_ref().is_some_and(|p| p.sync_always),
             rap_filters: Arc::new(AtomicUsize::new(0)),
+            message_log,
         };
         mqtt.journal = journal;
         if let Some(path) = &mqtt.state_file {
@@ -1494,6 +1513,7 @@ impl Mqtt {
         let from = session.handle.id;
         if publish.qos == 0 {
             if allowed {
+                self.log_message(&publish, session);
                 let writes = self.log_writes();
                 self.route(
                     &publish,
@@ -1524,6 +1544,9 @@ impl Mqtt {
             // Told before routing, as the publisher's own subscription counts
             code = reason::NO_MATCHING_SUBSCRIBERS;
         }
+        if allowed && first {
+            self.log_message(&publish, session);
+        }
         // Acknowledged once a stream has stored it, if one does.
         let waits = allowed
             && first
@@ -1550,6 +1573,20 @@ impl Mqtt {
             journaled,
         });
         Ok(())
+    }
+
+    /// Records a message received from a client, if received messages are recorded
+    fn log_message(&self, publish: &Publish, session: &Session) {
+        if let Some(log) = &self.message_log {
+            log.record(message_log::Record {
+                at: time::OffsetDateTime::now_utc(),
+                client_id: session.client_id.clone(),
+                topic: publish.topic.clone(),
+                qos: publish.qos,
+                retain: publish.retain,
+                payload: publish.payload.clone(),
+            });
+        }
     }
 
     /// Whether anything takes a message on this subject
@@ -2224,6 +2261,93 @@ mod tests {
     use tokio::io::duplex;
     use tokio::io::DuplexStream;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn records_each_received_message_once_when_asked_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = Utf8Path::from_path(dir.path()).unwrap().join("log");
+        let config = BrokerConfig {
+            mqtt: Some(crate::config::MqttConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                tls: None,
+                auth: None,
+                external: None,
+                websocket: None,
+                max_keepalive: None,
+                message_log: Some(log_dir.clone()),
+            }),
+            ..BrokerConfig::default()
+        };
+        let mqtt = Mqtt::new(
+            Broker::new(config),
+            None,
+            Duration::from_secs(1),
+            None,
+            Authenticator::open(),
+        );
+        let mut client = TestClient::connect(&mqtt, "sensor", true).await;
+        client.read().await;
+        client
+            .publish("te/device/main///m/", "{\"t\":1}", 0, false, 0)
+            .await;
+        client.publish("status/main", "up", 1, true, 1).await;
+        assert_eq!(client.read().await, Packet::PubAck(1));
+        // A resent QoS 2 publish is only acknowledged: not routed, nor recorded, again
+        client.publish("cmd/a", "x", 2, false, 2).await;
+        client.publish("cmd/a", "x", 2, false, 2).await;
+        client.disconnect().await;
+
+        let mut records = Vec::new();
+        for _ in 0..100 {
+            records = std::fs::read_dir(&log_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .flat_map(|s| {
+                    s.lines()
+                        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            if records.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let summary: Vec<_> = records
+            .iter()
+            .map(|r| {
+                (
+                    r["type"].as_str().unwrap().to_string(),
+                    r["client_id"].as_str().unwrap().to_string(),
+                    r["topic"].as_str().unwrap().to_string(),
+                    r["qos"].as_u64().unwrap(),
+                    r["retain"].as_u64().unwrap(),
+                    r["payload"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let row = |topic: &str, qos, retain, payload: &str| {
+            (
+                "publish_in".to_string(),
+                "sensor".to_string(),
+                topic.to_string(),
+                qos,
+                retain,
+                payload.to_string(),
+            )
+        };
+        assert_eq!(
+            summary,
+            vec![
+                row("te/device/main///m/", 0, 0, "{\"t\":1}"),
+                row("status/main", 1, 1, "up"),
+                row("cmd/a", 2, 0, "x"),
+            ]
+        );
+        assert_eq!(records[0]["payload_json"], serde_json::json!({"t": 1}));
+    }
 
     #[tokio::test]
     async fn retained_messages_and_offline_queues_survive_a_restart() {
