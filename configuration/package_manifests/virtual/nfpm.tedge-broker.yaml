@@ -17,9 +17,12 @@ vendor: "thin-edge.io"
 homepage: "https://thin-edge.io"
 license: "Apache-2.0"
 
-# Only the deb variants of tedge-full and tedge-minimal accept tedge-broker in place of mosquitto:
-# rpm boolean dependencies need rpm 4.13 or later, and apk has no alternative dependencies
+# The deb and rpm variants of tedge-full and tedge-minimal accept tedge-broker in place of
+# mosquitto. apk has no alternative dependencies, so this package is not built for apk.
 overrides:
+  rpm:
+    depends:
+        - tedge = ${RPM_VERSION}-1
   deb:
     depends:
         - tedge (= ${DEB_VERSION})

@@ -27,6 +27,7 @@ overrides:
   apk:
     depends:
         # Note: use the approximate apk version due to issues with the '+' sign
+        # apk has no alternative dependencies, so mosquitto is always installed
         - mosquitto
         - tedge~=${APK_VERSION_APPROXIMATE}
         - tedge-mapper~=${APK_VERSION_APPROXIMATE}
@@ -34,7 +35,9 @@ overrides:
     depends:
         # FIXME: Work out a better way to reference the full package specific version which includes the release number (-1) suffix
         # without having to manually add it
-        - mosquitto
+        # mosquitto, unless the tedge-broker package is installed to use tedge-broker instead
+        # (a boolean dependency: rpm 4.13 or later, so RHEL/Rocky 8 and later)
+        - (mosquitto or tedge-broker)
         - tedge = ${RPM_VERSION}-1
         - tedge-mapper = ${RPM_VERSION}-1
   deb:

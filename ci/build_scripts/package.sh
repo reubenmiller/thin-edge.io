@@ -411,6 +411,9 @@ case "$COMMAND" in
         prepare
         build_virtual_package "tedge-full"
         build_virtual_package "tedge-minimal"
+        # Lets tedge-full and tedge-minimal be installed without mosquitto. Not for apk,
+        # which has no alternative dependencies (bash scopes the assignment to the call)
+        PACKAGE_TYPES="${PACKAGE_TYPES//apk/}" build_virtual_package "tedge-broker"
         ;;
     *)
         echo "Unknown command. Accepted commands are: [build, build_virtual]"
