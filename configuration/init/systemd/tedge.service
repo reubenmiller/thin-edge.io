@@ -13,6 +13,9 @@ ExecStart=/usr/bin/tedge run all
 Restart=on-failure
 RestartPreventExitStatus=255
 RestartSec=5
+# tedge run all notifies the watchdog itself, every 15s, once the MQTT broker and every
+# component that is up have answered a health check; a stuck component restarts the service
+WatchdogSec=60
 # The embedded broker (broker.enable) serves a connection per client
 LimitNOFILE=65536
 
