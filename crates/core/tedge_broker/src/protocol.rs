@@ -11,6 +11,10 @@ use serde::Deserialize;
 /// Longest control line (everything before a payload) a client may send
 pub(crate) const MAX_CONTROL_LINE: usize = 4096;
 
+/// Most room made up front for a message that is still arriving: the size
+/// is the client's claim, so the buffer grows with the bytes that do arrive
+pub(crate) const MAX_PREALLOCATE: usize = 64 * 1024;
+
 /// Header block the server sends when a request has no responders
 pub(crate) const NO_RESPONDERS_HEADER: &[u8] = b"NATS/1.0 503\r\n\r\n";
 
@@ -150,7 +154,7 @@ impl Parser {
 
         let frame_len = line_len + total + 2;
         if buf.len() < frame_len {
-            buf.reserve(frame_len - buf.len());
+            buf.reserve((frame_len - buf.len()).min(MAX_PREALLOCATE));
             return Ok(None);
         }
         if &buf[line_len + total..frame_len] != b"\r\n" {
@@ -407,6 +411,17 @@ mod tests {
             parser().parse(&mut buf),
             Err(ProtocolError::PayloadTooLarge)
         );
+    }
+
+    #[test]
+    fn a_claimed_size_does_not_allocate_before_the_bytes_arrive() {
+        // Found by fuzzing: a short PUB line reserved the whole payload size.
+        let parser = Parser {
+            max_payload: 268_435_455,
+        };
+        let mut buf = BytesMut::from(&b"PUB a 268435455\r\n"[..]);
+        assert_eq!(parser.parse(&mut buf), Ok(None));
+        assert!(buf.capacity() <= 128 * 1024, "{} bytes", buf.capacity());
     }
 
     #[test]

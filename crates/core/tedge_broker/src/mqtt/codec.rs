@@ -74,7 +74,8 @@ pub(crate) fn decode(buf: &mut BytesMut, max_size: usize) -> Result<Option<Packe
         return Err(CodecError::TooLarge(len));
     }
     if buf.len() < header_len + len {
-        buf.reserve(header_len + len - buf.len());
+        // The length is the client's claim: room for more grows with the bytes that do arrive.
+        buf.reserve((header_len + len - buf.len()).min(crate::protocol::MAX_PREALLOCATE));
         return Ok(None);
     }
     let first = buf[0];
@@ -405,5 +406,14 @@ mod tests {
         );
         let mut buf = BytesMut::from(&[0x30u8, 0xff, 0xff, 0x7f][..]);
         assert_eq!(decode(&mut buf, 1024), Err(CodecError::TooLarge(2_097_151)));
+    }
+
+    #[test]
+    fn a_claimed_size_does_not_allocate_before_the_bytes_arrive() {
+        // Found by fuzzing: five bytes made the broker reserve 256 MiB,
+        // before the client had even authenticated.
+        let mut buf = BytesMut::from(&[0x30u8, 0xff, 0xff, 0xff, 0x7f][..]);
+        assert_eq!(decode(&mut buf, 268_435_455 + 65_552), Ok(None));
+        assert!(buf.capacity() <= 128 * 1024, "{} bytes", buf.capacity());
     }
 }
