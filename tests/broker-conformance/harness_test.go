@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -98,6 +99,9 @@ func TestHarness_KindAliases(t *testing.T) {
 	}
 }
 
+// The original tiers run by default for the kinds they were written for.
+// Tiers added later register themselves, so they are allowed on top; each
+// must still name its kinds.
 func TestHarness_DefaultTiers(t *testing.T) {
 	all := []string{"core", "interop", "js", "js-restart", "kv", "mqtt", "mqtt-flow", "mqtt-restart", "secure"}
 	mqttOnly := []string{"mqtt", "mqtt-flow", "mqtt-restart"}
@@ -108,8 +112,29 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindTedgeBroker: all,
 	}
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		got := DefaultTiers(kind)
+		have := map[string]bool{}
+		for _, tier := range got {
+			have[tier] = true
+		}
+		for _, tier := range w {
+			if !have[tier] {
+				t.Errorf("DefaultTiers(%s) = %v, missing %q", kind, got, tier)
+			}
+		}
+		for _, tier := range got {
+			reg, _ := LookupTier(tier)
+			if !slices.Contains(reg.Kinds, kind) {
+				t.Errorf("DefaultTiers(%s) has %q, which does not list that kind", kind, tier)
+			}
+		}
+	}
+	// NATS-only tiers never run against an MQTT-only broker
+	for _, tier := range DefaultTiers(KindMosquitto) {
+		if !slices.Contains(mqttOnly, tier) {
+			if reg, _ := LookupTier(tier); !reg.UsesMQTT {
+				t.Errorf("mosquitto runs %q, which does not use MQTT", tier)
+			}
 		}
 	}
 }

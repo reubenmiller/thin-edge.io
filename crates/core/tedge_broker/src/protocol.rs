@@ -3,6 +3,7 @@
 //! See <https://docs.nats.io/reference/reference-protocols/nats-protocol>.
 
 use crate::security::Secret;
+use bytes::Buf;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -98,16 +99,25 @@ impl Parser {
             return Err(ProtocolError::ControlLineTooLong);
         }
         let line_len = newline + 1;
-        let op = split_op(trim_cr(&buf[..newline])).0.to_ascii_uppercase();
+        let op = split_op(trim_cr(&buf[..newline])).0;
+        let is = |name: &[u8]| op.eq_ignore_ascii_case(name);
 
-        match op.as_slice() {
-            b"PUB" => self.parse_pub(buf, line_len, false),
-            b"HPUB" => self.parse_pub(buf, line_len, true),
-            b"SUB" | b"UNSUB" | b"CONNECT" | b"PING" | b"PONG" => {
-                let frame = buf.split_to(line_len).freeze();
-                parse_control(&frame, op.len()).map(Some)
-            }
-            _ => Err(ProtocolError::UnknownOperation),
+        if is(b"PUB") {
+            self.parse_pub(buf, line_len, false)
+        } else if is(b"HPUB") {
+            self.parse_pub(buf, line_len, true)
+        } else if [&b"SUB"[..], b"UNSUB", b"CONNECT", b"PING", b"PONG"]
+            .iter()
+            .any(|name| is(name))
+        {
+            let op_len = op.len();
+            // Copied: subscriptions keep their subject and sid for as long
+            // as they last, which must not pin the read buffer
+            let frame = Bytes::copy_from_slice(&buf[..line_len]);
+            buf.advance(line_len);
+            parse_control(&frame, op_len).map(Some)
+        } else {
+            Err(ProtocolError::UnknownOperation)
         }
     }
 
@@ -119,7 +129,17 @@ impl Parser {
     ) -> Result<Option<ClientOp>, ProtocolError> {
         let name = if with_headers { "HPUB" } else { "PUB" };
         let line = trim_cr(&buf[..line_len - 1]);
-        let tokens: Vec<&[u8]> = tokens(&line[name.len()..]).collect();
+        // At most 4 arguments; a fifth means the line is invalid
+        let mut args: [&[u8]; 5] = [&[]; 5];
+        let mut count = 0;
+        for token in tokens(&line[name.len()..]) {
+            if count == args.len() {
+                return Err(ProtocolError::InvalidArguments(name));
+            }
+            args[count] = token;
+            count += 1;
+        }
+        let tokens = &args[..count];
 
         // PUB <subject> [reply] <size>, HPUB <subject> [reply] <header size> <total size>
         let fixed = if with_headers { 3 } else { 2 };
@@ -157,7 +177,17 @@ impl Parser {
             return Err(ProtocolError::InvalidArguments(name));
         }
 
-        let frame = buf.split_to(frame_len).freeze();
+        // A message that is small next to the read buffer is copied out of
+        // it, so that the queued message does not keep the whole buffer
+        // alive and the buffer can be reused for the next read. A large one
+        // fills most of the buffer anyway and is taken without copying.
+        let frame = if frame_len * 2 < buf.capacity() {
+            let frame = Bytes::copy_from_slice(&buf[..frame_len]);
+            buf.advance(frame_len);
+            frame
+        } else {
+            buf.split_to(frame_len).freeze()
+        };
         let body = frame.slice(line_len..line_len + total);
 
         let subject = frame.slice(subject_range);
@@ -259,7 +289,18 @@ pub(crate) fn encode_msg(out: &mut BytesMut, msg: &Message, sid: &[u8]) {
 
 fn put_decimal(out: &mut BytesMut, n: usize) {
     out.put_u8(b' ');
-    out.put_slice(n.to_string().as_bytes());
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    let mut n = n;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.put_slice(&digits[start..]);
 }
 
 /// Checks a subject that messages are published to: non-empty tokens
@@ -446,6 +487,83 @@ mod tests {
         let mut out = BytesMut::new();
         encode_msg(&mut out, &msg, b"7");
         assert_eq!(&out[..], b"HMSG a 7 r 12 14\r\nNATS/1.0\r\n\r\nxy\r\n");
+    }
+
+    #[test]
+    fn operations_are_case_insensitive() {
+        let parser = parser();
+        let mut buf = BytesMut::from(
+            &b"pub a 1\r\nx\r\nHpUb b 12 13\r\nNATS/1.0\r\n\r\ny\r\nsub a 1\r\nPiNg\r\n"[..],
+        );
+        assert!(matches!(parser.parse(&mut buf), Ok(Some(ClientOp::Pub(_)))));
+        assert!(
+            matches!(parser.parse(&mut buf), Ok(Some(ClientOp::Pub(m))) if m.headers.is_some())
+        );
+        assert!(matches!(
+            parser.parse(&mut buf),
+            Ok(Some(ClientOp::Sub { .. }))
+        ));
+        assert_eq!(parser.parse(&mut buf), Ok(Some(ClientOp::Ping)));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn rejects_a_publish_with_too_many_arguments() {
+        let mut buf = BytesMut::from(&b"PUB a b c d e 1\r\nx\r\n"[..]);
+        assert_eq!(
+            parser().parse(&mut buf),
+            Err(ProtocolError::InvalidArguments("PUB"))
+        );
+    }
+
+    /// Whether `part` lies inside the memory of `whole`
+    fn inside(part: &[u8], whole: std::ops::Range<usize>) -> bool {
+        whole.contains(&(part.as_ptr() as usize))
+    }
+
+    #[test]
+    fn a_small_message_does_not_keep_the_read_buffer_alive() {
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        buf.extend_from_slice(b"PUB a 5\r\nhello\r\nSUB b 1\r\n");
+        let memory = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.capacity();
+
+        let Some(ClientOp::Pub(msg)) = parser().parse(&mut buf).unwrap() else {
+            panic!("expected PUB");
+        };
+        let Some(ClientOp::Sub { subject, sid, .. }) = parser().parse(&mut buf).unwrap() else {
+            panic!("expected SUB");
+        };
+
+        assert_eq!(&msg.payload[..], b"hello");
+        for part in [&msg.subject[..], &msg.payload[..], &subject[..], &sid[..]] {
+            assert!(!inside(part, memory.clone()), "points into the read buffer");
+        }
+    }
+
+    #[test]
+    fn a_message_filling_most_of_the_buffer_is_not_copied() {
+        let payload = vec![b'x'; 3000];
+        let mut buf = BytesMut::with_capacity(4096);
+        buf.extend_from_slice(b"PUB a 3000\r\n");
+        buf.extend_from_slice(&payload);
+        buf.extend_from_slice(b"\r\n");
+        let memory = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.capacity();
+
+        let Some(ClientOp::Pub(msg)) = parser().parse(&mut buf).unwrap() else {
+            panic!("expected PUB");
+        };
+
+        assert_eq!(msg.payload, payload);
+        assert!(inside(&msg.payload, memory));
+    }
+
+    #[test]
+    fn encodes_sizes_as_decimals() {
+        for n in [0, 7, 10, 99, 128, 65_536, usize::MAX] {
+            let mut out = BytesMut::new();
+            put_decimal(&mut out, n);
+            assert_eq!(out, format!(" {n}").as_bytes());
+        }
     }
 
     fn parser() -> Parser {

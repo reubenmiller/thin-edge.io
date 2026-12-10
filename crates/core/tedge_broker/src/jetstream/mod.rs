@@ -117,7 +117,7 @@ impl JetStream {
     pub fn claims(&self, subject: &[u8]) -> bool {
         subject.starts_with(API_PREFIX)
             || subject.starts_with(ACK_PREFIX)
-            || !self.subjects.read().unwrap().matches(subject).is_empty()
+            || self.subjects.read().unwrap().has_match(subject)
     }
 
     /// Queues a message for the engine; returns `false` if it was dropped
