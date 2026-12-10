@@ -1,0 +1,63 @@
+# Broker benchmark
+
+Measures the footprint and speed of tedge-broker (crate
+`crates/core/tedge_broker`) next to nats-server and mosquitto, with the
+official client libraries, and writes a Markdown table. Every broker gets
+the same nats-server style configuration file as in the conformance suite
+(`tests/broker-conformance`) and runs on free ports on 127.0.0.1 in a
+temporary directory, so a broker already running on the machine is not
+touched.
+
+## Running it
+
+On the machine itself (macOS gives RSS only; Linux also anonymous memory
+and threads):
+
+```sh
+cargo build --release -p tedge
+cd tests/broker-bench
+TEDGE=../../target/release/tedge \
+NATS_SERVER=/path/to/nats-server \
+MOSQUITTO=$(command -v mosquitto) \
+./run.sh                       # writes results/results.md and results.json
+./run.sh results -- -runs 5 -only idle,conns   # brokerbench flags after --
+```
+
+On Linux with musl, as on a device, in a container (`containers/broker-bench`):
+
+```sh
+tests/broker-bench/docker.sh                                 # this machine's architecture
+CPUS=2 MEMORY=512m tests/broker-bench/docker.sh              # limit the container like a small device
+PLATFORMS="linux/arm64 linux/amd64" tests/broker-bench/docker.sh
+```
+
+`docker.sh` cross-compiles `tedge` with `cargo zigbuild --release` (the
+packaged release profile) for each platform, builds nats-server from its
+tagged Go module and installs Alpine's mosquitto, then writes
+`results/<arch>/results.md`. A foreign platform runs under QEMU: its memory
+figures hold, its throughput figures do not.
+
+Throughput depends on the client as much as on the broker: the load runs
+in one Go process on the same machine. Compare brokers within one table, not
+across machines, and run on an otherwise idle machine; `-runs` (default 3)
+reports the median.
+
+## What is measured
+
+| Row | How |
+|---|---|
+| Idle RSS, idle anonymous memory, threads | 3 s after start, no clients. Anonymous memory (Linux `RssAnon`) leaves out the pages of the binary and shared libraries. |
+| Memory per NATS / MQTT client | 500 clients with 5 wildcard subscriptions each; growth of anonymous memory divided by 500 |
+| NATS publish, no subscriber | 1,000,000 128-byte messages from one connection; until a PING after the last is answered |
+| NATS 1 publisher, 1 subscriber / 4 subscribers | messages received per second, all subscribers together |
+| NATS request/reply | sequential round trips through a responder |
+| JetStream async publish | 100,000 messages to a file stream, at most 1,024 unacknowledged |
+| JetStream replay | the same 100,000 read back with an ordered consumer, 1,000 per fetch |
+| MQTT QoS 0 / QoS 1 | 200,000 / 50,000 messages, one publisher, one subscriber, clean sessions |
+| MQTT QoS 1, stored in a stream | as QoS 1, with a stream capturing the topic, so each PUBACK waits for the store |
+| MQTT messages dropped | messages a broker dropped for the subscriber (mosquitto's `max_queued_messages`) |
+| Peak RSS | sampled every 50 ms during the throughput runs |
+| `tedge-run-all` column | `tedge run all` with `broker.enable`: the broker in one process with the agent (no cloud configured), idle |
+
+JetStream stores use each broker's default sync interval (tedge-broker `1s`,
+nats-server `2m`); MQTT on nats-server needs JetStream, so it is on for both.
