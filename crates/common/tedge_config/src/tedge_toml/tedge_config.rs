@@ -29,6 +29,7 @@ use super::models::MqttPayloadLimit;
 use super::models::PositiveU16;
 use super::models::SecondsOrHumanTime;
 use super::models::SoftwareManagementApiFlag;
+use super::models::SyncInterval;
 use super::models::TemplatesSet;
 use super::models::TopicPrefix;
 use super::models::HTTPS_PORT;
@@ -1589,6 +1590,12 @@ define_tedge_config! {
             /// The directory where tedge-broker stores its streams, MQTT sessions and retained messages
             #[tedge_config(example = "/var/tedge/broker", default(from_str = "/var/tedge/broker"))]
             path: AbsolutePath,
+
+            /// How often tedge-broker syncs its store to disk: `always`, before every acknowledgement,
+            /// or at an interval such as `1s`
+            #[tedge_config(note = "An acknowledged message (MQTT PUBACK, JetStream publish ack) always survives a crash of the broker. With `always` it also survives a power cut, at a cost in throughput and flash wear; with an interval, messages acknowledged during the last interval can be lost on a power cut.")]
+            #[tedge_config(example = "always", default(from_str = "1s"))]
+            sync_interval: SyncInterval,
         },
     },
 

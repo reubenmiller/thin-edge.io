@@ -61,6 +61,7 @@ impl_append_remove_for_single_value!(
     CloudType,
     Cryptoki,
     ProxyUrl,
+    SyncInterval,
 );
 
 impl AppendRemoveItem for TemplatesSet {

@@ -35,6 +35,7 @@ use tedge_config::LogLevelReloadHandle;
 use tedge_config::TEdgeConfig;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tracing::info;
 use tracing::warn;
 
 #[derive(Debug, clap::Parser)]
@@ -119,6 +120,9 @@ pub async fn start_with_tedge_config(
         ),
     };
     if local {
+        if let Some(js) = broker_config.0.jetstream.as_mut() {
+            js.sync_interval = config.broker.state.sync_interval.interval();
+        }
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
             mqtt.external = external_mqtt(config);
             mqtt.websocket = mqtt_websocket(config);
@@ -634,6 +638,19 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         None => None,
     };
     let serve = tokio::spawn(broker.clone().serve(listener, shutdown.clone()));
+    match broker.config.jetstream.as_ref() {
+        Some(js) => match js.sync_interval {
+            None => info!(
+                "Storing in {}, synced to disk before each acknowledgement",
+                js.store_dir
+            ),
+            Some(interval) => info!(
+                "Storing in {}, synced to disk every {interval:?}",
+                js.store_dir
+            ),
+        },
+        None => warn!("No JetStream: MQTT sessions and retained messages are kept in memory only"),
+    }
     // With JetStream, MQTT state is saved next to the streams, and synced as they are.
     let mqtt_state = js_store_dir(&broker).map(|dir| mqtt::Persistence {
         dir,
@@ -861,6 +878,17 @@ mod tests {
             .await
             .unwrap();
         broker.stop().await.unwrap();
+    }
+
+    #[test]
+    fn the_sync_interval_is_set_in_tedge_toml() {
+        let config = TEdgeConfig::load_toml_str("broker.state.sync_interval = \"always\"");
+        assert_eq!(config.broker.state.sync_interval.interval(), None);
+        let config = TEdgeConfig::load_toml_str("");
+        assert_eq!(
+            config.broker.state.sync_interval.interval(),
+            Some(std::time::Duration::from_secs(1))
+        );
     }
 
     #[tokio::test]
