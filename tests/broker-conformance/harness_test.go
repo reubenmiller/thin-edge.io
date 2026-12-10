@@ -9,6 +9,8 @@ import (
 	"go/token"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,6 +101,8 @@ func TestHarness_KindAliases(t *testing.T) {
 }
 
 func TestHarness_DefaultTiers(t *testing.T) {
+	// The original tiers; tiers that other files register come on top, so
+	// this checks that they are there and that every default tier lists the kind.
 	all := []string{"core", "interop", "js", "js-restart", "kv", "mqtt", "mqtt-flow", "mqtt-restart", "secure"}
 	mqttOnly := []string{"mqtt", "mqtt-flow", "mqtt-restart"}
 	want := map[string][]string{
@@ -108,8 +112,19 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindTedgeBroker: all,
 	}
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		got := DefaultTiers(kind)
+		if !sort.StringsAreSorted(got) {
+			t.Errorf("DefaultTiers(%s) = %v, not sorted", kind, got)
+		}
+		for _, name := range w {
+			if !slices.Contains(got, name) {
+				t.Errorf("DefaultTiers(%s) = %v, missing %s", kind, got, name)
+			}
+		}
+		for _, name := range got {
+			if tier, _ := LookupTier(name); !slices.Contains(tier.Kinds, kind) {
+				t.Errorf("DefaultTiers(%s) has %s, which does not list %s", kind, name, kind)
+			}
 		}
 	}
 }

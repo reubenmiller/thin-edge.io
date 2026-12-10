@@ -1,0 +1,210 @@
+package conformance
+
+// jwt: decentralized authentication. The broker trusts an operator; accounts
+// are account JWTs signed by it (MEMORY resolver with resolver_preload), and
+// clients connect with user JWTs signed by an account, as `nsc` sets it up.
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
+)
+
+func init() {
+	RegisterTier(Tier{
+		Name:        "jwt",
+		Prefix:      "TestJWT_",
+		Kinds:       NATSKinds,
+		UsesMQTT:    false,
+		Description: "operator mode: account and user JWTs, signing keys, revocations, imports and JetStream from account JWTs",
+	})
+}
+
+type testOperator struct {
+	kp       nkeys.KeyPair
+	jwt      string
+	sysPub   string
+	accounts map[string]string // public key -> JWT
+}
+
+func newOperator(t *testing.T) *testOperator {
+	t.Helper()
+	op, _ := nkeys.CreateOperator()
+	opPub, _ := op.PublicKey()
+	sys, _ := nkeys.CreateAccount()
+	sysPub, _ := sys.PublicKey()
+	oc := jwt.NewOperatorClaims(opPub)
+	oc.SystemAccount = sysPub
+	opJWT, err := oc.Encode(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &testOperator{kp: op, jwt: opJWT, sysPub: sysPub, accounts: map[string]string{}}
+	o.addAccount(t, jwt.NewAccountClaims(sysPub))
+	return o
+}
+
+// newAccount creates an account key and its claims, for the test to fill
+// in and register with addAccount.
+func newAccount(t *testing.T) (nkeys.KeyPair, *jwt.AccountClaims) {
+	t.Helper()
+	kp, _ := nkeys.CreateAccount()
+	pub, _ := kp.PublicKey()
+	return kp, jwt.NewAccountClaims(pub)
+}
+
+func (o *testOperator) addAccount(t *testing.T, ac *jwt.AccountClaims) {
+	t.Helper()
+	encoded, err := ac.Encode(o.kp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.accounts[ac.Subject] = encoded
+}
+
+func (o *testOperator) config() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "operator: %q\nsystem_account: %s\nresolver: MEMORY\nresolver_preload: {\n", o.jwt, o.sysPub)
+	for pub, encoded := range o.accounts {
+		fmt.Fprintf(&b, "  %s: %q\n", pub, encoded)
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// newUser returns the credentials of a new user of the account whose key
+// (or signing key) is signer, after edit adjusted its claims.
+func newUser(t *testing.T, signer nkeys.KeyPair, edit func(*jwt.UserClaims)) nats.Option {
+	t.Helper()
+	kp, _ := nkeys.CreateUser()
+	pub, _ := kp.PublicKey()
+	uc := jwt.NewUserClaims(pub)
+	if edit != nil {
+		edit(uc)
+	}
+	encoded, err := uc.Encode(signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := kp.Seed()
+	return nats.UserJWTAndSeed(encoded, string(seed))
+}
+
+func TestJWT_UserCredentials(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	akp, ac := newAccount(t)
+	revokedKP, _ := nkeys.CreateUser()
+	revokedPub, _ := revokedKP.PublicKey()
+	ac.Revoke(revokedPub)
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+
+	if _, err := tryNATS(b); !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("no credentials: got %v", err)
+	}
+	device := mustNATS(t, b, newUser(t, akp, func(uc *jwt.UserClaims) {
+		uc.Pub.Allow.Add("te.>")
+		uc.Sub.Allow.Add("te.>", "_INBOX.>")
+	}))
+	roundTrip(t, device, "te."+uniq("jwt"))
+	expectSubscribeViolation(t, device, "other.>")
+	roundTrip(t, mustNATS(t, b, newUser(t, akp, nil)), uniq("any"))
+
+	// Signed by an account the operator does not know
+	stranger, _ := nkeys.CreateAccount()
+	if _, err := tryNATS(b, newUser(t, stranger, nil)); !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("user of an unknown account: got %v", err)
+	}
+	expired := newUser(t, akp, func(uc *jwt.UserClaims) { uc.Expires = time.Now().Add(-time.Minute).Unix() })
+	if _, err := tryNATS(b, expired); err == nil {
+		t.Fatal("expired user JWT accepted")
+	}
+	revokedUC := jwt.NewUserClaims(revokedPub)
+	revokedUC.IssuedAt = time.Now().Add(-time.Hour).Unix()
+	revokedJWT, _ := revokedUC.Encode(akp)
+	seed, _ := revokedKP.Seed()
+	if _, err := tryNATS(b, nats.UserJWTAndSeed(revokedJWT, string(seed))); err == nil {
+		t.Fatal("revoked user accepted")
+	}
+}
+
+func TestJWT_SigningKeysAndBearerTokens(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	akp, ac := newAccount(t)
+	signer, _ := nkeys.CreateAccount()
+	signerPub, _ := signer.PublicKey()
+	ac.SigningKeys.Add(signerPub)
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+
+	nc := mustNATS(t, b, newUser(t, signer, func(uc *jwt.UserClaims) { uc.IssuerAccount = ac.Subject }))
+	roundTrip(t, nc, uniq("signer"))
+	// A bearer token needs no signature of the nonce
+	kp, _ := nkeys.CreateUser()
+	pub, _ := kp.PublicKey()
+	uc := jwt.NewUserClaims(pub)
+	uc.BearerToken = true
+	bearer, _ := uc.Encode(akp)
+	nc = mustNATS(t, b, nats.UserJWT(
+		func() (string, error) { return bearer, nil },
+		func([]byte) ([]byte, error) { return nil, nil },
+	))
+	roundTrip(t, nc, uniq("bearer"))
+}
+
+func TestJWT_AccountsImportsAndJetStream(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	pkp, producer := newAccount(t)
+	producer.Exports.Add(
+		&jwt.Export{Subject: "events.>", Type: jwt.Stream},
+		&jwt.Export{Subject: "svc.time", Type: jwt.Service},
+	)
+	o.addAccount(t, producer)
+	ckp, consumer := newAccount(t)
+	consumer.Imports.Add(
+		&jwt.Import{Account: producer.Subject, Subject: "events.>", LocalSubject: "producer.events.>", Type: jwt.Stream},
+		&jwt.Import{Account: producer.Subject, Subject: "svc.time", LocalSubject: "time", Type: jwt.Service},
+	)
+	consumer.Limits.JetStreamLimits.DiskStorage = -1
+	consumer.Limits.JetStreamLimits.MemoryStorage = -1
+	o.addAccount(t, consumer)
+	b := startBroker(t, o.config(), "")
+
+	p := mustNATS(t, b, newUser(t, pkp, nil))
+	c := mustNATS(t, b, newUser(t, ckp, nil))
+	imported, _ := c.SubscribeSync("producer.events.>")
+	plain, _ := c.SubscribeSync("events.>")
+	c.Flush()
+	p.Subscribe("svc.time", func(m *nats.Msg) { m.Respond([]byte("noon")) })
+	p.Flush()
+
+	p.Publish("events.door", []byte("open"))
+	p.Flush()
+	if m, err := imported.NextMsg(3 * time.Second); err != nil || m.Subject != "producer.events.door" {
+		t.Fatalf("imported stream: %v %v", m, err)
+	}
+	if m, err := plain.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("unmapped subject %s delivered", m.Subject)
+	}
+	if m, err := c.Request("time", nil, 3*time.Second); err != nil || string(m.Data) != "noon" {
+		t.Fatalf("imported service: %v %v", m, err)
+	}
+
+	js, _ := c.JetStream()
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "EVENTS", Subjects: []string{"producer.events.>"}}); err != nil {
+		t.Fatalf("JetStream in the account with JetStream limits: %v", err)
+	}
+	pjs, _ := p.JetStream(nats.MaxWait(2 * time.Second))
+	if _, err := pjs.AccountInfo(); !errors.Is(err, nats.ErrJetStreamNotEnabledForAccount) {
+		t.Fatalf("account without JetStream limits: got %v", err)
+	}
+}
