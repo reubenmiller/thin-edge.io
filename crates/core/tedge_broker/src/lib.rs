@@ -12,6 +12,7 @@ mod config;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod health;
 mod interface;
 mod jetstream;
 mod leaf;
@@ -145,7 +146,7 @@ pub async fn start_with_tedge_config(
     }
     let nats_address = broker_config.0.listen;
     tracing::info!("Starting tedge-broker");
-    let broker = start(broker_config).await.map_err(|err| {
+    let mut broker = start(broker_config).await.map_err(|err| {
         let in_use = is_port_in_use(&err);
         let err = err.context("starting tedge-broker");
         if in_use {
@@ -164,6 +165,10 @@ or set broker.enable to false to use the other broker",
         if let Err(err) = ensure_stream(config, nats_address).await {
             warn!("Cannot set up the TEDGE stream; tedge nats replay will not work: {err:#}");
         }
+    }
+    // Up once ready, as the other services of the device
+    if let Some(health) = health::ServiceHealth::from_tedge_config(config) {
+        broker.publish_health(health);
     }
     Ok(broker)
 }
@@ -502,6 +507,7 @@ pub struct RunningBroker {
     websockets: Vec<tokio::task::JoinHandle<()>>,
     engine: Option<std::thread::JoinHandle<()>>,
     leaf: Vec<tokio::task::JoinHandle<()>>,
+    health: Option<health::HealthResponder>,
 }
 
 /// Binds the listeners and starts serving clients
@@ -698,12 +704,31 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         websockets,
         engine,
         leaf,
+        health: None,
     })
 }
 
 impl RunningBroker {
+    /// Registers the broker as a service of the device, publishes its health
+    /// status, and answers health checks until it is stopped, as the other
+    /// thin-edge.io services do. Without MQTT, there is no status to keep.
+    pub fn publish_health(&mut self, health: health::ServiceHealth) {
+        let Some((mqtt, _)) = &self.mqtt else {
+            return;
+        };
+        if self.health.is_some() {
+            warn!("The health status of tedge-broker is already published");
+            return;
+        }
+        self.health = Some(health::HealthResponder::start(mqtt.clone(), health));
+    }
+
     /// Stops serving clients and saves the broker's state
     pub async fn stop(self) -> anyhow::Result<()> {
+        // While the clients are still connected, to tell them
+        if let Some(health) = self.health {
+            health.stop().await;
+        }
         self.shutdown.cancel();
         self.serve.await.context("Broker task failed")?;
         for task in self.websockets {
@@ -843,6 +868,90 @@ mod tests {
             config.broker.nats.bind.address,
             std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
         );
+    }
+
+    /// Subscribes to `topic` with a new MQTT 3.1.1 connection, and returns
+    /// the payload of the first message received, if any within a second
+    async fn first_message(mqtt: u16, topic: &str) -> Option<serde_json::Value> {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mqtt))
+            .await
+            .unwrap();
+        // CONNECT, MQTT 3.1.1, clean session, client id "c"
+        client
+            .write_all(&[
+                0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 60, 0, 1, b'c',
+            ])
+            .await
+            .unwrap();
+        let mut connack = [0; 4];
+        client.read_exact(&mut connack).await.unwrap();
+        assert_eq!(connack, [0x20, 2, 0, 0]);
+        let mut subscribe = vec![0x82, (topic.len() + 5) as u8, 0, 1];
+        subscribe.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        subscribe.extend_from_slice(topic.as_bytes());
+        subscribe.push(1);
+        client.write_all(&subscribe).await.unwrap();
+        let mut suback = [0; 5];
+        client.read_exact(&mut suback).await.unwrap();
+        assert_eq!(suback[0], 0x90);
+
+        let read = async {
+            let mut header = [0; 1];
+            client.read_exact(&mut header).await.unwrap();
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let mut byte = [0; 1];
+                client.read_exact(&mut byte).await.unwrap();
+                len |= usize::from(byte[0] & 0x7f) << shift;
+                shift += 7;
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            client.read_exact(&mut body).await.unwrap();
+            (header[0], body)
+        };
+        let (header, body) = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+            .await
+            .ok()?;
+        assert_eq!(header & 0xf0, 0x30, "a PUBLISH");
+        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        assert_eq!(&body[2..2 + topic_len], topic.as_bytes());
+        let qos = (header >> 1) & 3;
+        let payload = &body[2 + topic_len + if qos > 0 { 2 } else { 0 }..];
+        Some(serde_json::from_slice(payload).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_broker_keeps_its_health_status_as_the_other_services() {
+        let state = tempfile::tempdir().unwrap();
+        let (nats, mqtt) = (free_port(), free_port());
+        let config = tedge_config(state.path(), nats, mqtt);
+        let health = "te/device/main/service/tedge-broker/status/health";
+
+        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let registration = first_message(mqtt, "te/device/main/service/tedge-broker")
+            .await
+            .expect("the service is registered");
+        assert_eq!(registration["@type"], "service");
+        let status = first_message(mqtt, health).await.expect("a status");
+        assert_eq!(status["status"], "up");
+        assert_eq!(status["pid"], std::process::id());
+        broker.stop().await.unwrap();
+
+        // The last status is kept: started without tedge.toml, the broker publishes no status
+        let local = Config::local(
+            SocketAddr::from(([127, 0, 0, 1], nats)),
+            SocketAddr::from(([127, 0, 0, 1], mqtt)),
+            Utf8PathBuf::from_path_buf(state.path().to_owned()).unwrap(),
+        );
+        let broker = start(local).await.unwrap();
+        let status = first_message(mqtt, health).await.expect("a status");
+        assert_eq!(status["status"], "down");
+        broker.stop().await.unwrap();
     }
 
     #[tokio::test]

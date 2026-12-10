@@ -106,6 +106,8 @@ async fn start_watchdog_for_tedge_services(tedge_config: TEdgeConfig) {
         "tedge-mapper-collectd",
         "tedge-agent",
         "c8y-firmware-plugin",
+        // When it replaces mosquitto; it answers the health checks itself
+        "tedge-broker",
     ]
     .into_iter()
     .map(|s| {
