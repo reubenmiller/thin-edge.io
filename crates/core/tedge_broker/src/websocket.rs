@@ -182,39 +182,12 @@ impl Listener {
     ) where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let request =
-            tokio::time::timeout(self.config.handshake_timeout, read_request(&mut stream)).await;
-        let (head, rest) = match request {
-            Ok(Ok(Some(request))) => request,
-            Ok(Ok(None)) => return,
-            Ok(Err(e)) => {
-                debug!("Websocket client {peer} sent an invalid upgrade request: {e}");
-                let _ = stream.write_all(&error_response(400)).await;
-                return;
-            }
-            Err(_) => {
-                debug!("Websocket client {peer} did not complete the upgrade in time");
-                return;
-            }
-        };
-        let accepted = match Request::parse(&head) {
-            Some(request) => self.check(&request, secure),
-            None => Err(Refused(400, "malformed request")),
-        };
-        let target = match accepted {
-            Ok(target) => target,
-            Err(Refused(status, reason)) => {
-                info!("Websocket upgrade from {peer} refused: {reason}");
-                let _ = stream.write_all(&error_response(status)).await;
-                return;
-            }
-        };
-        if let Err(e) = stream.write_all(target.response.as_bytes()).await {
-            debug!("Websocket client {peer} closed: {e}");
+        // The request is dropped once answered: a connection keeps only
+        // what follows it
+        let Some((serve, rest)) = self.handshake(&mut stream, peer, secure).await else {
             return;
-        }
-
-        let max_message = match &target.serve {
+        };
+        let max_message = match &serve {
             Serve::Nats => self.broker.config.max_payload,
             Serve::Mqtt(mqtt) => mqtt.max_packet(),
         }
@@ -227,14 +200,15 @@ impl Listener {
         let ws =
             WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(config)).await;
         let mut io = WsIo::new(ws);
-        match target.serve {
+        match serve {
             Serve::Nats => {
                 let id = self.broker.next_client_id();
-                let info = format!("INFO {}\r\n", self.info(id));
-                if let Err(e) = io.write_all(info.as_bytes()).await {
+                let info = format!("INFO {}\r\n", self.info(id)).into_bytes();
+                if let Err(e) = io.write_all(&info).await {
                     debug!("Websocket client {peer} closed: {e}");
                     return;
                 }
+                drop(info);
                 self.broker
                     .clone()
                     .serve_connection(
@@ -257,6 +231,52 @@ impl Listener {
             }
         }
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, io.close()).await;
+    }
+
+    /// Reads and answers the upgrade request; returns what to serve and
+    /// the bytes the client sent after the request
+    async fn handshake<S>(
+        &self,
+        stream: &mut S,
+        peer: SocketAddr,
+        secure: bool,
+    ) -> Option<(Serve, Vec<u8>)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let request =
+            tokio::time::timeout(self.config.handshake_timeout, read_request(stream)).await;
+        let (head, rest) = match request {
+            Ok(Ok(Some(request))) => request,
+            Ok(Ok(None)) => return None,
+            Ok(Err(e)) => {
+                debug!("Websocket client {peer} sent an invalid upgrade request: {e}");
+                let _ = stream.write_all(&error_response(400)).await;
+                return None;
+            }
+            Err(_) => {
+                debug!("Websocket client {peer} did not complete the upgrade in time");
+                return None;
+            }
+        };
+        let accepted = match Request::parse(&head) {
+            Some(request) => self.check(&request, secure),
+            None => Err(Refused(400, "malformed request")),
+        };
+        match accepted {
+            Ok(accepted) => match stream.write_all(accepted.response.as_bytes()).await {
+                Ok(()) => Some((accepted.serve, rest)),
+                Err(e) => {
+                    debug!("Websocket client {peer} closed: {e}");
+                    None
+                }
+            },
+            Err(Refused(status, reason)) => {
+                info!("Websocket upgrade from {peer} refused: {reason}");
+                let _ = stream.write_all(&error_response(status)).await;
+                None
+            }
+        }
     }
 
     /// INFO for a client of this listener: its address and TLS, not the
