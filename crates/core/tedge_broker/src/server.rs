@@ -58,6 +58,15 @@ const OUTBOUND_QUEUE: usize = 65_536;
 /// nats-server's total stall per read
 const STALL: Duration = Duration::from_millis(10);
 
+/// How long a write to a NATS client may take before the client is
+/// disconnected as a slow consumer: nats-server's default write_deadline.
+/// Without it a client that stops reading would hold its connection, and
+/// the publishers it stalls, until TCP gives up.
+#[cfg(not(test))]
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const WRITE_DEADLINE: Duration = Duration::from_millis(300);
+
 /// Messages queued for a NATS subscriber beyond which a publisher waits
 /// (up to [STALL]) for it to catch up. Well below [OUTBOUND_QUEUE], so a
 /// subscriber that keeps up on average holds about 2 MiB of 128-byte
@@ -1014,7 +1023,18 @@ impl Connection {
                 }
             }
             if !wbuf.is_empty() {
-                writer.write_all(&wbuf).await?;
+                match tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&wbuf)).await {
+                    Ok(written) => written?,
+                    Err(_) => {
+                        warn!(
+                            "Client {} is a slow consumer (could not write to it for {WRITE_DEADLINE:?}); disconnecting",
+                            self.client.id
+                        );
+                        self.client.closed.cancel();
+                        wbuf.clear();
+                        break Err(ConnectionError::SlowConsumer);
+                    }
+                }
                 wbuf.clear();
                 if wbuf.capacity() > SHRINK_ABOVE {
                     wbuf = BytesMut::new();
@@ -1024,11 +1044,16 @@ impl Connection {
 
         // Best effort: tell the client why it is being disconnected.
         if !wbuf.is_empty() {
-            if let Err(e) = writer.write_all(&wbuf).await {
-                debug!(
+            match tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&wbuf)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => debug!(
                     "Could not send the final error to client {}: {e}",
                     self.client.id
-                );
+                ),
+                Err(_) => debug!(
+                    "Could not send the final error to client {}: write timed out",
+                    self.client.id
+                ),
             }
         }
         result
@@ -1516,6 +1541,33 @@ mod tests {
         }
         assert!(blocked.is_empty());
         assert_eq!(drain(&mut rx), 15);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_disconnected_after_the_write_deadline() {
+        let broker = Arc::new(Broker::new(BrokerConfig::default()));
+        let mut stuck = TestClient::connect(&broker).await;
+        stuck.send("CONNECT {}\r\nSUB s 1\r\nPING\r\n").await;
+        stuck.expect("PONG").await;
+        // From here on it reads nothing
+
+        let mut publisher = TestClient::connect(&broker).await;
+        publisher.send("CONNECT {}\r\n").await;
+        let batch = "PUB s 100\r\n".to_string() + &"x".repeat(100) + "\r\n";
+        let batch = batch.repeat(1000);
+        for _ in 0..10 {
+            publisher.send(&batch).await;
+        }
+        publisher.send("PING\r\n").await;
+        publisher.expect("PONG").await;
+
+        timeout(WRITE_DEADLINE * 5, &mut stuck.task)
+            .await
+            .expect("the stuck client was not disconnected")
+            .unwrap();
+        // The publisher is unaffected
+        publisher.send("PING\r\n").await;
+        publisher.expect("PONG").await;
     }
 
     struct TestClient {

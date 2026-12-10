@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -398,5 +399,64 @@ func TestLoad_ManySlowSubscribersDoNotThrottleAnMQTTPublisher(t *testing.T) {
 	t.Logf("published %d messages to %d slow subscribers in %v", n, slow, elapsed)
 	if elapsed > slowLimit {
 		t.Errorf("the publisher took %v: slow subscribers throttled it", elapsed)
+	}
+}
+
+// A subscriber that stops reading altogether is disconnected as a slow
+// consumer once a write to it has blocked for nats-server's write deadline
+// (10 s), even though its pending messages are far below the limit, so it
+// cannot hold its connection (and slow publishers down) until TCP gives up.
+func TestLoad_ASubscriberThatStopsReadingIsDisconnected(t *testing.T) {
+	requireTier(t, "load")
+	const n = 20_000
+	subject := uniq("load.stuck.")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(broker.NATSURL(), "nats://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	if _, err := r.ReadString('\n'); err != nil {
+		t.Fatalf("read INFO: %v", err)
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT {\"verbose\":false,\"pedantic\":false}\r\nSUB %s 1\r\nPING\r\n", subject); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := r.ReadString('\n'); err != nil || line != "PONG\r\n" {
+		t.Fatalf("want PONG, got %q (%v)", line, err)
+	}
+
+	// 20 MB: far more than the sockets buffer, far less than the 64 MB
+	// (or 65,536 messages) after which the subscriber is cut off at once
+	started := time.Now()
+	pub := connectNATS(t)
+	payload := make([]byte, 1024)
+	for i := 0; i < n; i++ {
+		if err := pub.Publish(subject, payload); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	if err := pub.FlushTimeout(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reading now would let the broker write again
+	time.Sleep(time.Until(started.Add(13 * time.Second)))
+	// Drain what the sockets hold: a closed connection ends in EOF (or a
+	// reset), an open one goes quiet
+	buf := make([]byte, 64*1024)
+	for {
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := r.Read(buf); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				t.Fatalf("the subscriber was not disconnected %v after it stopped reading", time.Since(started).Round(time.Second))
+			}
+			break
+		}
+	}
+	// The publisher is unaffected
+	if err := pub.Flush(); err != nil {
+		t.Fatalf("publisher: %v", err)
 	}
 }
