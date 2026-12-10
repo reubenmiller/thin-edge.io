@@ -15,6 +15,7 @@ mod security;
 mod server;
 pub mod store;
 mod sublist;
+mod websocket;
 
 use anyhow::Context;
 use camino::Utf8PathBuf;
@@ -103,7 +104,9 @@ pub async fn start_with_tedge_config(
     if local {
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
             mqtt.external = external_mqtt(config);
+            mqtt.websocket = mqtt_websocket(config);
         }
+        broker_config.0.websocket = nats_websocket(config);
     }
     if let Some(listen) = listen {
         broker_config.0.listen = listen;
@@ -149,6 +152,25 @@ no messages are forwarded to or from the cloud. Set mqtt.bridge.built_in to true
             "mqtt.external.bind.port is set to {port}, but tedge-broker takes its listeners from broker.config_file \
 ({file}): add the external listener there if clients such as child devices need it"
         );
+    }
+    if let Some(file) = config.broker.config_file.or_none() {
+        for (key, port) in [
+            (
+                "broker.nats.websocket.bind.port",
+                config.broker.nats.websocket.bind.port.or_none(),
+            ),
+            (
+                "broker.mqtt.websocket.bind.port",
+                config.broker.mqtt.websocket.bind.port.or_none(),
+            ),
+        ] {
+            if let Some(port) = port {
+                warn!(
+                    "{key} is set to {port}, but tedge-broker takes its listeners from broker.config_file \
+({file}): add a websocket block there"
+                );
+            }
+        }
     }
 }
 
@@ -200,6 +222,83 @@ mqtt.external.cert_file and mqtt.external.key_file, and mqtt.external.ca_path ne
     Some(config::ExternalMqttConfig {
         listen: SocketAddr::new(address, port),
         tls,
+    })
+}
+
+/// The NATS websocket listener of `broker.nats.websocket.*`
+fn nats_websocket(config: &TEdgeConfig) -> Option<config::WebsocketConfig> {
+    let ws = &config.broker.nats.websocket;
+    websocket_listener(
+        "broker.nats.websocket",
+        ws.bind.port.or_none()?.get(),
+        ws.bind.address,
+        ws.cert_file.or_none(),
+        ws.key_file.or_none(),
+        ws.ca_path.or_none(),
+        ws.allowed_origins.or_none().map_or(&[][..], |o| &o.0),
+    )
+}
+
+/// The MQTT websocket listener of `broker.mqtt.websocket.*`
+fn mqtt_websocket(config: &TEdgeConfig) -> Option<config::WebsocketConfig> {
+    let ws = &config.broker.mqtt.websocket;
+    websocket_listener(
+        "broker.mqtt.websocket",
+        ws.bind.port.or_none()?.get(),
+        ws.bind.address,
+        ws.cert_file.or_none(),
+        ws.key_file.or_none(),
+        ws.ca_path.or_none(),
+        ws.allowed_origins.or_none().map_or(&[][..], |o| &o.0),
+    )
+}
+
+/// A websocket listener from tedge.toml: over TLS with `cert_file` and
+/// `key_file`, and only for clients with a certificate signed by a CA in
+/// `ca_path` when it is set. `None`, with a warning, for incomplete or
+/// invalid settings, rather than a listener less restricted than asked for
+fn websocket_listener(
+    prefix: &str,
+    port: u16,
+    address: std::net::IpAddr,
+    cert_file: Option<&tedge_config::models::AbsolutePath>,
+    key_file: Option<&tedge_config::models::AbsolutePath>,
+    ca_path: Option<&tedge_config::models::AbsolutePath>,
+    allowed_origins: &[String],
+) -> Option<config::WebsocketConfig> {
+    let ca_file = ca_path.map(|p| Utf8PathBuf::from(p.clone()));
+    let tls = match (cert_file, key_file) {
+        (Some(cert_file), Some(key_file)) => Some(config::TlsConfig {
+            cert_file: cert_file.clone().into(),
+            key_file: key_file.clone().into(),
+            verify: ca_file.is_some(),
+            ca_file,
+            verify_and_map: false,
+            timeout: config::DEFAULT_TLS_TIMEOUT,
+        }),
+        (None, None) if ca_file.is_none() => None,
+        _ => {
+            warn!(
+                "Not listening for websocket clients on port {port}: TLS needs both \
+{prefix}.cert_file and {prefix}.key_file, and {prefix}.ca_path needs TLS"
+            );
+            return None;
+        }
+    };
+    if let Some(origin) = allowed_origins
+        .iter()
+        .find(|o| websocket::Origin::parse(o).is_none())
+    {
+        warn!(
+            "Not listening for websocket clients on port {port}: {prefix}.allowed_origins has \
+{origin:?}, which is not an origin such as https://example.com"
+        );
+        return None;
+    }
+    Some(config::WebsocketConfig {
+        tls,
+        allowed_origins: allowed_origins.to_vec(),
+        ..config::WebsocketConfig::plain(SocketAddr::new(address, port))
     })
 }
 
@@ -290,6 +389,7 @@ impl Config {
                 tls: None,
                 auth: None,
                 external: None,
+                websocket: None,
             }),
             ..BrokerConfig::default()
         })
@@ -302,6 +402,7 @@ pub struct RunningBroker {
     broker: Arc<server::Broker>,
     serve: tokio::task::JoinHandle<()>,
     mqtt: Option<(Arc<mqtt::Mqtt>, Vec<tokio::task::JoinHandle<()>>)>,
+    websockets: Vec<tokio::task::JoinHandle<()>>,
     engine: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -331,6 +432,35 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         })?),
         None => None,
     };
+    let bind_websocket = |ws: Option<&config::WebsocketConfig>, what: &'static str| {
+        let ws = ws.cloned();
+        async move {
+            let Some(ws) = ws else {
+                return anyhow::Ok(None);
+            };
+            let listener = TcpListener::bind(ws.listen).await.with_context(|| {
+                format!(
+                    "Failed to listen for {what} clients over websockets on {}",
+                    ws.listen
+                )
+            })?;
+            let tls = ws
+                .tls
+                .as_ref()
+                .map(security::Tls::load)
+                .transpose()
+                .with_context(|| {
+                    format!("Invalid TLS configuration of the {what} websocket listener")
+                })?;
+            Ok(Some((ws, listener, tls)))
+        }
+    };
+    let nats_websocket = bind_websocket(config.websocket.as_ref(), "NATS").await?;
+    let mqtt_websocket = bind_websocket(
+        config.mqtt.as_ref().and_then(|m| m.websocket.as_ref()),
+        "MQTT",
+    )
+    .await?;
     let shutdown = CancellationToken::new();
     let js_config = config.jetstream.clone();
     let tls = config
@@ -417,12 +547,27 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
             }
             (mqtt, tasks)
         });
+    let mut websockets = Vec::new();
+    let mqtt_front = mqtt.as_ref().map(|(mqtt, _)| mqtt.clone());
+    if let Some((ws, listener, tls)) = nats_websocket {
+        let protocols = websocket::Protocols::Nats {
+            mqtt: mqtt_front.clone(),
+        };
+        let ws = websocket::Listener::new(ws, tls, broker.clone(), protocols)?;
+        websockets.push(tokio::spawn(ws.serve(listener, shutdown.clone())));
+    }
+    if let (Some((ws, listener, tls)), Some(mqtt)) = (mqtt_websocket, mqtt_front) {
+        let protocols = websocket::Protocols::Mqtt(mqtt);
+        let ws = websocket::Listener::new(ws, tls, broker.clone(), protocols)?;
+        websockets.push(tokio::spawn(ws.serve(listener, shutdown.clone())));
+    }
 
     Ok(RunningBroker {
         shutdown,
         broker,
         serve,
         mqtt,
+        websockets,
         engine,
     })
 }
@@ -432,6 +577,9 @@ impl RunningBroker {
     pub async fn stop(self) -> anyhow::Result<()> {
         self.shutdown.cancel();
         self.serve.await.context("Broker task failed")?;
+        for task in self.websockets {
+            task.await.context("Websocket task failed")?;
+        }
         if let Some((mqtt, tasks)) = self.mqtt {
             for task in tasks {
                 task.await.context("MQTT task failed")?;
@@ -668,6 +816,118 @@ mod tests {
                 }),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn mqtt_and_nats_clients_can_connect_over_websockets_set_in_tedge_toml() {
+        use futures_util::SinkExt;
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Message;
+        let state = tempfile::tempdir().unwrap();
+        let (mqtt_ws, nats_ws) = (free_port(), free_port());
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = false\n\
+             mqtt.bind.port = {}\n\
+             broker.mqtt.websocket.bind.port = {mqtt_ws}\n\
+             broker.nats.websocket.bind.port = {nats_ws}\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+        ));
+
+        let broker = start_with_tedge_config(&config, None).await.unwrap();
+
+        // MQTT, as with mosquitto: any path, subprotocol mqtt
+        let mut request = format!("ws://127.0.0.1:{mqtt_ws}/")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", "mqtt".parse().unwrap());
+        let (mut ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(
+            response.headers().get("Sec-WebSocket-Protocol").unwrap(),
+            "mqtt"
+        );
+        // CONNECT, MQTT 3.1.1, clean session, client id "c"
+        let connect = vec![
+            0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 60, 0, 1, b'c',
+        ];
+        ws.send(Message::binary(connect)).await.unwrap();
+        let connack = ws.next().await.unwrap().unwrap();
+        assert_eq!(connack.into_data().as_ref(), &[0x20, 2, 0, 0]);
+
+        // NATS, with INFO first
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{nats_ws}"))
+            .await
+            .unwrap();
+        let info = ws.next().await.unwrap().unwrap().into_data();
+        let info = std::str::from_utf8(&info).unwrap();
+        assert!(info.starts_with("INFO {"), "{info}");
+        assert!(info.contains(&format!("\"port\":{nats_ws}")), "{info}");
+        ws.send(Message::binary(b"CONNECT {}\r\nPING\r\n".to_vec()))
+            .await
+            .unwrap();
+        let pong = ws.next().await.unwrap().unwrap().into_data();
+        assert_eq!(pong.as_ref(), b"PONG\r\n");
+
+        broker.stop().await.unwrap();
+    }
+
+    #[test]
+    fn websocket_listeners_are_off_unless_a_port_is_set() {
+        let config = TEdgeConfig::load_toml_str("broker.nats.websocket.cert_file = \"/a.pem\"");
+        assert_eq!(nats_websocket(&config), None);
+        assert_eq!(mqtt_websocket(&config), None);
+    }
+
+    #[test]
+    fn websocket_listeners_are_configured_as_the_external_listener() {
+        let config = TEdgeConfig::load_toml_str(
+            "mqtt.bind.address = \"0.0.0.0\"\n\
+             broker.mqtt.websocket.bind.port = 8081\n\
+             broker.nats.websocket.bind.port = 8080\n\
+             broker.nats.websocket.cert_file = \"/etc/tedge/a.pem\"\n\
+             broker.nats.websocket.key_file = \"/etc/tedge/a.key\"\n\
+             broker.nats.websocket.ca_path = \"/etc/ssl/certs\"\n\
+             broker.nats.websocket.allowed_origins = \"https://example.com\"\n",
+        );
+        assert_eq!(
+            mqtt_websocket(&config),
+            Some(config::WebsocketConfig::plain(
+                "0.0.0.0:8081".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            nats_websocket(&config),
+            Some(config::WebsocketConfig {
+                tls: Some(config::TlsConfig {
+                    cert_file: "/etc/tedge/a.pem".into(),
+                    key_file: "/etc/tedge/a.key".into(),
+                    ca_file: Some("/etc/ssl/certs".into()),
+                    verify: true,
+                    verify_and_map: false,
+                    timeout: config::DEFAULT_TLS_TIMEOUT,
+                }),
+                allowed_origins: vec!["https://example.com".into()],
+                ..config::WebsocketConfig::plain("127.0.0.1:8080".parse().unwrap())
+            })
+        );
+    }
+
+    #[test]
+    fn websocket_listeners_with_incomplete_settings_are_not_served() {
+        for settings in [
+            "broker.nats.websocket.bind.port = 8080\nbroker.nats.websocket.cert_file = \"/a.pem\"",
+            "broker.nats.websocket.bind.port = 8080\nbroker.nats.websocket.ca_path = \"/etc/ssl/certs\"",
+            "broker.nats.websocket.bind.port = 8080\nbroker.nats.websocket.allowed_origins = \"example.com\"",
+        ] {
+            let config = TEdgeConfig::load_toml_str(settings);
+            assert_eq!(nats_websocket(&config), None, "{settings}");
+        }
     }
 
     #[test]

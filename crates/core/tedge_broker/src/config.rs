@@ -2,9 +2,11 @@
 //!
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
-//! `tls`, `authorization` and `mqtt` (`listen`, `host`, `port`, `tls`,
-//! `authorization`). Other keys are reported back so the caller can warn that
-//! they are ignored.
+//! `tls`, `authorization`, `websocket` (`listen`, `host`, `port`, `tls`,
+//! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
+//! (`listen`, `host`, `port`, `tls`, `authorization`, and a `websocket` block
+//! as the top-level one). Other keys are reported back so the caller can warn
+//! that they are ignored.
 
 use crate::conf;
 use crate::conf::SyntaxError;
@@ -21,6 +23,8 @@ pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
 pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
 /// nats-server's defaults for the TLS handshake and for CONNECT to arrive
 pub(crate) const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
+/// nats-server's default for a websocket client to complete the HTTP upgrade
+pub(crate) const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +39,9 @@ pub(crate) struct BrokerConfig {
     pub no_auth_user: Option<String>,
     /// MQTT is off without an `mqtt` block
     pub mqtt: Option<MqttConfig>,
+    /// NATS clients over websockets, and MQTT clients on paths ending in
+    /// `/mqtt`, as nats-server's `websocket` block
+    pub websocket: Option<WebsocketConfig>,
     /// Keys and blocks in the file that are not supported
     pub ignored: Vec<String>,
 }
@@ -50,6 +57,7 @@ impl Default for BrokerConfig {
             auth: None,
             no_auth_user: None,
             mqtt: None,
+            websocket: None,
             ignored: Vec::new(),
         }
     }
@@ -124,6 +132,37 @@ pub(crate) struct MqttConfig {
     pub auth: Option<AuthConfig>,
     /// A second listener, as mosquitto's for `mqtt.external.*` in tedge.toml
     pub external: Option<ExternalMqttConfig>,
+    /// MQTT clients over websockets on any path, as a mosquitto listener with
+    /// `protocol websockets`
+    pub websocket: Option<WebsocketConfig>,
+}
+
+/// A websocket listener
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WebsocketConfig {
+    pub listen: SocketAddr,
+    /// TLS for the HTTP upgrade (wss://); a client certificate is required
+    /// when `verify` is set
+    pub tls: Option<TlsConfig>,
+    /// Refuse a browser whose `Origin` is not the host it connected to
+    pub same_origin: bool,
+    /// Origins (`scheme://host[:port]`) that may connect; empty allows any
+    pub allowed_origins: Vec<String>,
+    /// Time allowed for the TLS handshake and the HTTP upgrade request
+    pub handshake_timeout: Duration,
+}
+
+impl WebsocketConfig {
+    /// A listener without TLS or origin checks
+    pub fn plain(listen: SocketAddr) -> Self {
+        WebsocketConfig {
+            listen,
+            tls: None,
+            same_origin: false,
+            allowed_origins: Vec::new(),
+            handshake_timeout: DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT,
+        }
+    }
 }
 
 /// An MQTT listener for clients outside the device, such as child devices:
@@ -150,6 +189,9 @@ pub(crate) enum ConfigError {
     #[error("{block} needs {key}")]
     Missing { block: String, key: String },
 
+    #[error("{key} is not supported: {reason}")]
+    Unsupported { key: String, reason: &'static str },
+
     #[error("Unbalanced braces in configuration")]
     UnbalancedBraces,
 
@@ -174,6 +216,7 @@ impl std::str::FromStr for BrokerConfig {
         let mut host: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut mqtt: Option<&[(String, Value)]> = None;
+        let mut websocket: Option<&[(String, Value)]> = None;
         let entries = conf::parse(text)?;
 
         for (key, value) in &entries {
@@ -191,6 +234,7 @@ impl std::str::FromStr for BrokerConfig {
                 "tls" => config.tls = Some(read_tls(key, value, &mut config.ignored)?),
                 "authorization" => config.auth = Some(read_auth(key, value, &mut config.ignored)?),
                 "mqtt" => mqtt = Some(map(key, value)?),
+                "websocket" | "ws" => websocket = Some(map(key, value)?),
                 "no_auth_user" => config.no_auth_user = Some(scalar(key, value)?.to_string()),
                 "listen" => {
                     let (h, p) = host_port(key, value)?;
@@ -210,6 +254,14 @@ impl std::str::FromStr for BrokerConfig {
         config.listen = socket_addr("listen", &host, port)?;
         if let Some(entries) = mqtt {
             config.mqtt = Some(read_mqtt(entries, &host, &mut config.ignored)?);
+        }
+        if let Some(entries) = websocket {
+            config.websocket = Some(read_websocket(
+                "websocket",
+                entries,
+                &host,
+                &mut config.ignored,
+            )?);
         }
         Ok(config)
     }
@@ -241,6 +293,7 @@ fn read_mqtt(
     let mut port = DEFAULT_MQTT_PORT;
     let mut tls = None;
     let mut auth = None;
+    let mut websocket = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -252,16 +305,95 @@ fn read_mqtt(
             "port" => port = parse(key, value)?,
             "tls" => tls = Some(read_tls("mqtt.tls", value, ignored)?),
             "authorization" => auth = Some(read_auth("mqtt.authorization", value, ignored)?),
+            "websocket" | "ws" => websocket = Some(map(key, value)?),
             _ => ignored.push(format!("mqtt.{key}")),
         }
     }
     let host = host.unwrap_or_else(|| nats_host.to_string());
+    let websocket = match websocket {
+        Some(entries) => Some(read_websocket("mqtt.websocket", entries, &host, ignored)?),
+        None => None,
+    };
     Ok(MqttConfig {
         listen: socket_addr("mqtt.listen", &host, port)?,
         tls,
         auth,
         external: None,
+        websocket,
     })
+}
+
+/// A `websocket` block, as nats-server reads it: a port is required, and so
+/// is TLS unless `no_tls` is set
+fn read_websocket(
+    block: &str,
+    entries: &[(String, Value)],
+    default_host: &str,
+    ignored: &mut Vec<String>,
+) -> Result<WebsocketConfig, ConfigError> {
+    let mut host = None;
+    let mut port: Option<u16> = None;
+    let mut no_tls = false;
+    let mut ws = WebsocketConfig::plain(SocketAddr::from(([127, 0, 0, 1], 0)));
+    for (key, value) in entries {
+        match key.as_str() {
+            "listen" => {
+                let (h, p) = host_port(key, value)?;
+                host = Some(h);
+                port = Some(p);
+            }
+            "host" | "net" => host = Some(scalar(key, value)?.to_string()),
+            "port" => port = Some(parse(key, value)?),
+            "tls" => {
+                let tls = read_tls(&format!("{block}.tls"), value, ignored)?;
+                if tls.verify_and_map {
+                    return Err(ConfigError::Unsupported {
+                        key: format!("{block}.tls.verify_and_map"),
+                        reason: "use verify, and users with passwords or tokens",
+                    });
+                }
+                ws.tls = Some(tls);
+            }
+            "no_tls" => no_tls = parse(key, value)?,
+            "same_origin" => ws.same_origin = parse(key, value)?,
+            "allowed_origins" => {
+                ws.allowed_origins = subjects(key, value)?;
+                for origin in &ws.allowed_origins {
+                    if crate::websocket::Origin::parse(origin).is_none() {
+                        return Err(ConfigError::InvalidValue {
+                            key: format!("{block}.allowed_origins"),
+                            line: value.line(),
+                            value: origin.clone(),
+                        });
+                    }
+                }
+            }
+            "handshake_timeout" => ws.handshake_timeout = seconds(key, value)?,
+            // Websocket clients would get other credentials than the
+            // configuration asks for: refuse rather than ignore them.
+            "authorization" | "no_auth_user" => {
+                return Err(ConfigError::Unsupported {
+                    key: format!("{block}.{key}"),
+                    reason: "websocket clients use the credentials of the listener's protocol",
+                })
+            }
+            // Compression is negotiated per connection; refusing it is allowed.
+            _ => ignored.push(format!("{block}.{key}")),
+        }
+    }
+    let port = port.ok_or_else(|| ConfigError::Missing {
+        block: block.to_string(),
+        key: "port".to_string(),
+    })?;
+    if ws.tls.is_none() && !no_tls {
+        return Err(ConfigError::Missing {
+            block: block.to_string(),
+            key: "a tls block, or no_tls: true".to_string(),
+        });
+    }
+    let host = host.unwrap_or_else(|| default_host.to_string());
+    ws.listen = socket_addr(&format!("{block}.listen"), &host, port)?;
+    Ok(ws)
 }
 
 fn read_tls(
@@ -679,6 +811,91 @@ mod tests {
     fn rejects_a_port_that_is_not_a_number() {
         let err = "port: abc".parse::<BrokerConfig>().unwrap_err();
         assert!(matches!(err, ConfigError::InvalidValue { line: 1, .. }));
+    }
+
+    #[test]
+    fn reads_websocket_blocks_as_nats_server() {
+        let text = r#"
+            listen: 0.0.0.0:4222
+            websocket {
+              port: 8080
+              tls { cert_file: /a.pem, key_file: /a.key, ca_file: /ca.pem, verify: true }
+              same_origin: true
+              allowed_origins: ["http://a.example", "https://b.example:8443"]
+              handshake_timeout: "5s"
+              compression: true
+              jwt_cookie: jwt
+            }
+            mqtt {
+              port: 1883
+              websocket { listen: 127.0.0.1:8081, no_tls: true }
+            }
+        "#;
+        let config: BrokerConfig = text.parse().unwrap();
+        let ws = config.websocket.unwrap();
+        assert_eq!(ws.listen, "0.0.0.0:8080".parse().unwrap());
+        let tls = ws.tls.unwrap();
+        assert!(tls.verify);
+        assert_eq!(tls.ca_file, Some("/ca.pem".into()));
+        assert!(ws.same_origin);
+        assert_eq!(
+            ws.allowed_origins,
+            vec!["http://a.example", "https://b.example:8443"]
+        );
+        assert_eq!(ws.handshake_timeout, Duration::from_secs(5));
+        assert_eq!(
+            config.mqtt.unwrap().websocket,
+            Some(WebsocketConfig::plain("127.0.0.1:8081".parse().unwrap()))
+        );
+        // Compression is refused, and cookies are not read
+        assert_eq!(
+            config.ignored,
+            vec!["websocket.compression", "websocket.jwt_cookie"]
+        );
+    }
+
+    #[test]
+    fn a_websocket_listener_needs_a_port_and_tls_or_no_tls() {
+        for (text, missing) in [
+            ("websocket { no_tls: true }", "port"),
+            ("websocket { port: 8080 }", "a tls block, or no_tls: true"),
+            (
+                "mqtt { websocket { port: 8080 } }",
+                "a tls block, or no_tls: true",
+            ),
+        ] {
+            let err = text.parse::<BrokerConfig>().unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Missing { key, .. } if key == missing),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_websocket_settings_that_would_weaken_authentication() {
+        for text in [
+            "websocket { port: 8080, no_tls: true, authorization { token: t } }",
+            "websocket { port: 8080, no_tls: true, no_auth_user: device }",
+            "websocket { port: 8080, tls { cert_file: a, key_file: b, ca_file: c, verify_and_map: true } }",
+        ] {
+            let err = text.parse::<BrokerConfig>().unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Unsupported { .. }),
+                "{text}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_allowed_origin_that_is_not_an_origin() {
+        let err = "websocket { port: 8080, no_tls: true, allowed_origins: [example.com] }"
+            .parse::<BrokerConfig>()
+            .unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidValue { value, .. } if value == "example.com"),
+            "{err}"
+        );
     }
 
     #[test]

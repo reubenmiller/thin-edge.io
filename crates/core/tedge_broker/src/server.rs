@@ -583,7 +583,12 @@ impl Broker {
     }
 
     fn info(&self, client_id: u64) -> String {
-        let info = serde_json::json!({
+        format!("INFO {}\r\n", self.info_json(client_id))
+    }
+
+    /// The fields of INFO; websocket clients get it with their listener's
+    pub(crate) fn info_json(&self, client_id: u64) -> serde_json::Value {
+        serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.config.server_name,
             "version": COMPATIBLE_NATS_VERSION,
@@ -598,8 +603,7 @@ impl Broker {
             "tls_verify": self.tls.as_ref().is_some_and(|t| t.verify),
             "max_payload": self.config.max_payload,
             "client_id": client_id,
-        });
-        format!("INFO {info}\r\n")
+        })
     }
 }
 
