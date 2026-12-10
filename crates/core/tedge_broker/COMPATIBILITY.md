@@ -112,7 +112,9 @@ until it lands, treat it as not supported.
 | Feature | Status | Notes |
 |---|---|---|
 | Single server | supported | |
-| Leaf nodes | in progress | connecting the edge broker to a nats-server hub |
+| Leaf node remotes | partial (tier `leaf`) | `leafnodes { remotes: [...] }` or `broker.leaf.*` in tedge.toml: interest in both directions (NATS and MQTT subscribers), queue groups across both sides (local members first), headers, request/reply, `deny_imports`/`deny_exports`, reconnect (`leafnodes.reconnect`, 1s), TLS with client certificates (`tls`, `handshake_first`), user/password or token in the URL, and credentials files (JWT + nkey). Missing: compression (sent as `compression: off`), websocket remotes, `account` other than the global one, the `$LDS` loop-detection subject, and the hub's discovered `leafnode_urls`. Local streams do not announce their subjects, so a message published on the hub is stored by a leaf stream only if a client of the leaf also subscribes to it |
+| JetStream domain | supported (tier `leaf`) | `jetstream { domain }` or `broker.leaf.jetstream_domain`: the hub reaches the broker's JetStream as `$JS.<domain>.API` (streams, consumers, fetch and acks), the domain is in `INFO`, and `$JS.API` stays local in both directions. The leaf announces `$JS.ACK.>` rather than one subject per consumer, so the hub also sends it acks for its own consumers, which are ignored |
+| Accepting leaf nodes (hub mode) | not supported | `leafnodes { listen }` is ignored with a warning |
 | Clusters, superclusters, gateways | out of scope | |
 
 ## Known differences from the references
