@@ -339,3 +339,131 @@ fn sync_work_covers_segments_closed_since_the_last_sync() {
     assert!(!store.is_dirty());
     assert!(store.take_sync_work().unwrap().is_none());
 }
+
+/// Writes segment files as a damaged or tampered store directory may have them
+fn write_segment(t: &TestStore, first_seq: &str, payloads: &[&str]) {
+    std::fs::create_dir_all(&t.path).unwrap();
+    let mut data = Vec::new();
+    for p in payloads {
+        record::encode(
+            &mut data,
+            &Record::Message {
+                ts_delta: 1,
+                subject: b"s",
+                headers: None,
+                payload: p.as_bytes(),
+            },
+        );
+    }
+    std::fs::write(t.path.join(format!("{first_seq}{SEGMENT_SUFFIX}")), data).unwrap();
+}
+
+#[test]
+fn a_segment_numbered_zero_is_ignored() {
+    // Found by fuzzing: an empty segment 0 made the last sequence underflow.
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000000", &[]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.state().last_seq, 0);
+    assert_eq!(append(&mut store, "s", "a"), 1);
+
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000000", &["x"]);
+    write_segment(&t, "00000000000000000001", &["a", "b"]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(payloads(&mut store), vec!["a", "b"]);
+}
+
+#[test]
+fn overlapping_segments_do_not_reuse_sequences() {
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000001", &["a", "b", "c"]);
+    write_segment(&t, "00000000000000000002", &["x"]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(payloads(&mut store), vec!["a", "b", "c"]);
+    assert_eq!(store.state().msgs, 3);
+}
+
+#[test]
+fn a_segment_whose_sequences_run_out_is_ignored() {
+    let t = TestStore::new();
+    write_segment(&t, &u64::MAX.to_string(), &["a", "b"]);
+    let store = t.open(StoreConfig::default());
+    assert_eq!(store.state().msgs, 0);
+}
+
+#[test]
+fn gaps_between_segments_are_skipped_rather_than_walked() {
+    // Found by fuzzing: reading walked one sequence at a time across the gap.
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000001", &["a"]);
+    write_segment(&t, "01000000000000000000", &["b"]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(payloads(&mut store), vec!["a", "b"]);
+    assert_eq!(store.last_for_subject(b"other").unwrap(), None);
+    assert_eq!(
+        store.last_for_subject(b"s").unwrap().unwrap().seq,
+        1_000_000_000_000_000_000
+    );
+    store.delete(1_000_000_000_000_000_000).unwrap();
+    assert_eq!(store.last_for_subject(b"s").unwrap().unwrap().seq, 1);
+}
+
+#[test]
+fn a_purge_far_ahead_of_the_segments_is_applied_at_once() {
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000001", &["a", "b"]);
+    std::fs::write(
+        t.path.join(HEAD_FILE),
+        format!("{{\"first_seq\":{}}}", u64::MAX),
+    )
+    .unwrap();
+    let store = t.open(StoreConfig::default());
+    assert_eq!(store.state().msgs, 0);
+    assert_eq!(store.state().first_seq, u64::MAX);
+}
+
+#[test]
+fn timestamps_far_apart_are_stored_without_overflow() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    store.append(b"s", None, b"a", i64::MAX).unwrap();
+    store.append(b"s", None, b"b", i64::MIN).unwrap();
+    drop(store);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.get(1).unwrap().unwrap().timestamp, i64::MAX);
+    assert_eq!(store.get(2).unwrap().unwrap().timestamp, i64::MIN);
+}
+
+#[test]
+fn limits_skip_gaps_between_segments() {
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000001", &["a"]);
+    write_segment(&t, "01000000000000000000", &["b", "c"]);
+    // The purge ends in the gap, with messages after it.
+    std::fs::write(t.path.join(HEAD_FILE), "{\"first_seq\":5}").unwrap();
+    let config = StoreConfig {
+        max_msgs: Some(1),
+        max_age: Some(std::time::Duration::from_secs(1)),
+        ..StoreConfig::default()
+    };
+    let mut store = t.open(config);
+    assert_eq!(store.state().msgs, 0);
+    assert_eq!(payloads(&mut store), Vec::<String>::new());
+}
+
+#[test]
+fn appends_fail_once_sequence_numbers_run_out() {
+    let t = TestStore::new();
+    std::fs::create_dir_all(&t.path).unwrap();
+    std::fs::write(
+        t.path.join(HEAD_FILE),
+        format!("{{\"first_seq\":{}}}", u64::MAX),
+    )
+    .unwrap();
+    let mut store = t.open(StoreConfig::default());
+    assert!(matches!(
+        store.append(b"s", None, b"a", 1),
+        Err(StoreError::SequencesExhausted { .. })
+    ));
+}
