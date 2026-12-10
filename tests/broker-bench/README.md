@@ -61,3 +61,8 @@ reports the median.
 
 JetStream stores use each broker's default sync interval (tedge-broker `1s`,
 nats-server `2m`); MQTT on nats-server needs JetStream, so it is on for both.
+
+## Power cuts
+
+`powercut.sh` and `cmd/powercut` check that every acknowledged message
+survives a power cut; see [POWER-CUT.md](POWER-CUT.md).

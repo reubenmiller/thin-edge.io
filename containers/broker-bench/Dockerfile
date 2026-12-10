@@ -20,7 +20,8 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY *.go ./
-RUN go build -trimpath -o /out/brokerbench .
+COPY cmd ./cmd
+RUN go build -trimpath -o /out/brokerbench . && go build -trimpath -o /out/powercut ./cmd/powercut
 # The reference broker, built from its tagged module (checked against the Go checksum database)
 RUN GOBIN=/out go install -trimpath -ldflags "-s -w" github.com/nats-io/nats-server/v2@${NATS_SERVER_VERSION}
 
