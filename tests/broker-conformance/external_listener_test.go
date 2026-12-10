@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -51,9 +52,16 @@ func loopbackInterface(t *testing.T) string {
 // otherIPv4 returns an IPv4 address of this host that is not on the loopback
 // interface, or "" if there is none.
 func otherIPv4() string {
+	_, ip := otherInterface()
+	return ip
+}
+
+// otherInterface returns an interface that is up and not the loopback one, with its
+// IPv4 address, or "" if there is none.
+func otherInterface() (string, string) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
@@ -62,11 +70,11 @@ func otherIPv4() string {
 		addrs, _ := iface.Addrs()
 		for _, a := range addrs {
 			if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil && !ipnet.IP.IsLinkLocalUnicast() {
-				return ipnet.IP.String()
+				return iface.Name, ipnet.IP.String()
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // startWithExternalListener starts a broker of the kind under test with an
@@ -212,6 +220,30 @@ func TestExternalListener_BindInterface(t *testing.T) {
 	} else {
 		t.Log("no non-loopback IPv4 address on this host: not checking that it is refused")
 	}
+}
+
+// On an interface other than loopback (such as eth0, which child devices reach), the
+// listener is bound to that interface's address, and not to loopback.
+func TestExternalListener_BindNonLoopbackInterface(t *testing.T) {
+	requireTier(t, "external-listener")
+	if runtime.GOOS != "linux" {
+		// The macOS application firewall asks the user before a new binary may listen
+		// on an address other than loopback
+		t.Skip("only on Linux")
+	}
+	iface, ip := otherInterface()
+	if iface == "" {
+		t.Skip("no interface other than loopback with an IPv4 address")
+	}
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startWithExternalListener(t, port, "", iface, ip)
+
+	mqttRoundTrip(t, fmt.Sprintf("tcp://%s:%d", ip, port))
+	refused(t, "127.0.0.1", port)
 }
 
 // With both an address and an interface, the address is used when it is one
