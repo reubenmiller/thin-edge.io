@@ -1148,6 +1148,10 @@ class ThinEdgeIO(DeviceLibrary):
         """
         Check for a retained message on the given topic
 
+        The check is repeated for a few seconds: a message that is published
+        while subscribing is delivered as a live message, without the retain
+        flag, so it is only seen as retained by a later subscription.
+
         Args:
             topic (str): Filter by topic. Supports MQTT wildcard patterns
 
@@ -1156,10 +1160,6 @@ class ThinEdgeIO(DeviceLibrary):
         """
         device = self.get_device(device_name)
 
-        command = f"tedge mqtt sub {topic} --retained-only --no-topic --duration 1s"
-        output = device.execute_command(command).stdout
-        lines = output.splitlines()
-
         if message_contains:
             message_pattern = r".*" + re.escape(message_contains) + r".*"
 
@@ -1167,10 +1167,19 @@ class ThinEdgeIO(DeviceLibrary):
         if message_pattern:
             message_pattern_re = re.compile(message_pattern, re.IGNORECASE)
 
+        command = f"tedge mqtt sub {topic} --retained-only --no-topic --duration 1s"
         messages = []
-        for line in lines:
-            if message_pattern_re is None or message_pattern_re.match(line):
-                messages.append(line)
+        for attempt in range(5):
+            if attempt:
+                time.sleep(1)
+            output = device.execute_command(command).stdout
+            messages = [
+                line
+                for line in output.splitlines()
+                if message_pattern_re is None or message_pattern_re.match(line)
+            ]
+            if messages:
+                break
 
         assert messages, "Expected at least one retained message, but received none"
         return messages

@@ -581,13 +581,15 @@ def test(
 
     # suites and tests listed in a file (see libraries/ExcludeTests.py)
     if exclude_list:
-        modifier = f"{Path(__file__).parent / 'libraries' / 'ExcludeTests.py'}:{Path(exclude_list).resolve()}"
-        command.extend(
-            [
-                "--prerunmodifier" if processes == 1 else "--pabotprerunmodifier",
-                shlex.quote(modifier),
-            ]
+        modifier = shlex.quote(
+            f"{Path(__file__).parent / 'libraries' / 'ExcludeTests.py'}:{Path(exclude_list).resolve()}"
         )
+        # Robot Framework applies it to the tests of each run. pabot also needs it
+        # when it splits the suites between its processes, so that no process gets
+        # a suite with no tests left
+        command.extend(["--prerunmodifier", modifier])
+        if processes != 1:
+            command.extend(["--pabotprerunmodifier", modifier])
 
     # suite filter
     if suite:

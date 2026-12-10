@@ -3,11 +3,12 @@
 # drop-in replacement of mosquitto: the components keep their own services
 # (tedge-agent, tedge-mapper-*), and only the broker changes.
 #
-# - tedge-broker.service runs in place of mosquitto, on its port (1883). The
-#   device is bootstrapped with --no-secure: the secure listener bootstrap.sh
-#   otherwise adds to mosquitto (8883, conf.d/secure-listener.conf) would take
-#   tedge-broker's only extra listener (mqtt.external.*), which the tests that
-#   set up child devices need for themselves
+# - tedge-broker.service runs in place of mosquitto, on the same ports: 1883, and
+#   the secure listener that bootstrap.sh adds to mosquitto on 8883 (its server
+#   certificate, client certificates optional), served as mqtt.external.*
+# - the local clients use the plain listener on 1883, not 8883: mqtt.external.*
+#   is tedge-broker's only extra listener, and the tests with child devices set
+#   it up for themselves, which takes 8883 away (mosquitto keeps both)
 # - it runs as the user of /etc/tedge/system.toml, as the components do
 # - mosquitto.service is an alias of tedge-broker.service, so that tests which
 #   stop, start or restart mosquitto act on tedge-broker
@@ -17,7 +18,7 @@
 # - the cloud bridges are the built-in ones (tedge-broker has no mosquitto bridge)
 set -e
 
-/setup/bootstrap.sh "$@" --no-secure
+/setup/bootstrap.sh "$@"
 
 # Bootstrapped without installing thin-edge.io: nothing to switch
 if ! command -v tedge >/dev/null 2>&1; then
@@ -34,6 +35,21 @@ TEDGE_USER=$(system_toml_value user)
 TEDGE_GROUP=$(system_toml_value group)
 TEDGE_USER=${TEDGE_USER:-tedge}
 TEDGE_GROUP=${TEDGE_GROUP:-tedge}
+
+MOSQUITTO_CERTS=/etc/mosquitto/ca_certificates
+if [ -f "$MOSQUITTO_CERTS/server.crt" ] && [ -f "$MOSQUITTO_CERTS/server.key" ]; then
+    BROKER_CERTS=/etc/tedge/device-local-certs/tedge-broker
+    mkdir -p "$BROKER_CERTS"
+    cp "$MOSQUITTO_CERTS/server.crt" "$MOSQUITTO_CERTS/server.key" "$BROKER_CERTS/"
+    chown -R "$TEDGE_USER:$TEDGE_GROUP" "$BROKER_CERTS"
+    chmod 600 "$BROKER_CERTS/server.key"
+    tedge config set mqtt.external.bind.port 8883
+    tedge config set mqtt.external.cert_file "$BROKER_CERTS/server.crt"
+    tedge config set mqtt.external.key_file "$BROKER_CERTS/server.key"
+fi
+for key in mqtt.client.port mqtt.client.auth.ca_file mqtt.client.auth.cert_file mqtt.client.auth.key_file; do
+    tedge config unset "$key"
+done
 
 tedge config set mqtt.bridge.built_in true
 

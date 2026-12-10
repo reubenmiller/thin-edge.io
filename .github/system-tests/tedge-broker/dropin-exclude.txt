@@ -23,3 +23,7 @@ tests.tedge_connect.tedge_connect_mqtt_service :: Connect to Cumulocity MQTT Ser
 tests.tedge_connect.tedge_connect_test :: Non-root users should be able to read the mosquitto configuration files #2154
 tests.tedge_connect.tedge_connect_test :: tedge connect --test fails if c8y-bridge.conf is missing and mosquitto bridge is used
 tests.cumulocity.smartrest_one.smartrest_one :: Supports SmartREST 1.0 Templates - mosquitto
+
+# Check that a child device connected in mosquitto's log file (/var/log/mosquitto/mosquitto.log)
+tests.tedge_agent.tedge_agent :: File transfer service are not running on a child device
+tests.tedge_agent.tedge_agent :: Tedge-agent restarts cleanly without timeout
