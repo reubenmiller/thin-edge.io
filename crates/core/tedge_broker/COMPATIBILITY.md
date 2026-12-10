@@ -52,9 +52,12 @@ until it lands, treat it as not supported.
 | Users with plain text passwords, a single `token` | supported | tier `secure` |
 | `no_auth_user` | supported | |
 | Publish/subscribe permissions (allow/deny) | supported | NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
-| bcrypt-hashed passwords | in progress | |
-| `allow_responses` | in progress | |
-| NKEYs, JWTs, accounts, operator mode | in progress | |
+| bcrypt-hashed passwords and tokens | supported | `$2a$`, `$2b$`, `$2x$`, `$2y$`, as `nats server passwd` and `htpasswd -B` write them; NATS and MQTT; tier `auth` |
+| `allow_responses` | supported | `true` or `{max, expires}`, nats-server defaults (1 response within 2 minutes); tier `auth` |
+| NKEY users | supported | ed25519 signature of the INFO nonce; tier `auth` |
+| Accounts (`accounts`, `system_account`) | partial | subject isolation, stream and service exports and imports (`prefix`, `to`, `accounts`, `response_type`, `response_threshold`), `no_auth_user` in an account; tier `accounts`. Missing: activation tokens, `$N` subject mapping references, `share`, service latency tracking, account limits, `$SYS` services |
+| JetStream per account | partial | JetStream serves at most one account: `$G` without accounts, otherwise the account with `jetstream: enabled` (several such accounts are refused at start). Other accounts get error 10039, or reach it through a service import of `$JS.API.>`; streams store imported subjects. MQTT clients use that account; users of other accounts are refused on MQTT; tier `accounts` |
+| Operator mode (JWTs) | partial | operator, account and user JWTs, operator and account signing keys (also scoped), revocations, bearer tokens (also as the MQTT password), expiry, exports and imports and JetStream from account JWTs; `resolver: MEMORY` with `resolver_preload`, or `resolver { dir }` read at start; tier `jwt`. Missing: account updates through `$SYS` (`nats push`; restart to apply), activation tokens, account and user limits, `src`/`times`/connection type restrictions, ML-DSA keys |
 | Auth callout | not supported | |
 
 ## JetStream
@@ -104,6 +107,7 @@ until it lands, treat it as not supported.
 | Topic levels `*` or `>` | not supported | refused, as in nats-server, since they are NATS wildcards |
 | MQTT 5 | in progress | |
 | MQTT over websockets | in progress | |
+| mosquitto password files (`password_file`) | supported | in an `authorization` block, e.g. `mqtt { authorization { password_file: ... } }`; `$7$` (PBKDF2-SHA512) and `$6$` hashes from `mosquitto_passwd`, and bcrypt; `argon2id` is refused at start; tier `mqtt-passwd` |
 | Bridges to other MQTT brokers | not supported | use the thin-edge.io built-in bridge (`mqtt.bridge.built_in`) |
 | `$SYS` topics | not supported | |
 
