@@ -4,8 +4,9 @@ After=syslog.target network.target
 Conflicts=mosquitto.service
 
 [Service]
-User=tedge
-ExecStartPre=+-/usr/bin/tedge init
+# Started as root, tedge-broker switches to the user and group of system.toml
+# (by default tedge) before it opens anything, as mosquitto does with its user
+ExecStartPre=-/usr/bin/tedge init
 # Configured by tedge.toml (broker.*, mqtt.bind.*), as tedge run all with broker.enable;
 # set broker.config_file to use a nats-server style file such as /etc/tedge/tedge-broker.conf
 ExecStart=/usr/bin/tedge-broker

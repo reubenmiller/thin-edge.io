@@ -3,7 +3,7 @@
 # Additional arguments to pass to /usr/bin/tedge-broker.
 #command_args=
 
-# Overwrite user
+# Overwrite user (by default, tedge-broker switches to the user of system.toml)
 #command_user=
 
 # Comment out if you don't want to use the supervisor

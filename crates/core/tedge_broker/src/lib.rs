@@ -16,6 +16,7 @@ mod interface;
 mod jetstream;
 mod leaf;
 mod mqtt;
+mod privileges;
 mod protocol;
 mod security;
 mod server;
@@ -62,11 +63,20 @@ pub struct BrokerOpt {
 pub const EXIT_PORT_IN_USE: i32 = 255;
 
 pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
+    // Before opening anything, so that the files it creates are the user's
+    let switched = privileges::switch_to_system_user(&opt.common.config_dir)?;
     let log_reload = log_init_reloadable_for_services(
         &["tedge-broker"],
         &opt.common.log_args,
         &opt.common.config_dir,
     )?;
+    if let Some(to) = switched {
+        tracing::info!(
+            "Running as the user {} and group {} of system.toml",
+            to.user,
+            to.group
+        );
+    }
 
     let broker = match &opt.config {
         Some(path) => {

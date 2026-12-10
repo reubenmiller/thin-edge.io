@@ -28,8 +28,8 @@ mosquitto:
 - disables mosquitto and runs `tedge-broker.service` in its place, with
   `mosquitto.service` as an alias of it, so that tests which stop, start or
   restart mosquitto act on tedge-broker
-- runs tedge-broker as the user and group of `/etc/tedge/system.toml`, as the
-  components are
+- leaves tedge-broker to switch to the user and group of
+  `/etc/tedge/system.toml` itself, so the custom user test covers that
 - restarts the running components, as mosquitto's retained messages are gone
 
 `invoke test --exclude-list dropin-exclude.txt` leaves out the tests listed

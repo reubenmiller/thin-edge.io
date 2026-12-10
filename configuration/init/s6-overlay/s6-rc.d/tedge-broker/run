@@ -19,4 +19,6 @@ exec 2>&1
 # The embedded broker serves a connection per client
 # shellcheck disable=SC3045 # supported by dash, busybox ash and bash
 ulimit -n 65536 2>/dev/null || true
+# Started as root, tedge-broker switches to the user and group of
+# /etc/tedge/system.toml (by default tedge) before it opens anything
 exec /usr/bin/tedge-broker

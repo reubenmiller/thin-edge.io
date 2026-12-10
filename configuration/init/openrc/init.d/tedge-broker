@@ -2,7 +2,9 @@
 description="tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto"
 command="/usr/bin/tedge-broker"
 : "${command_args=}"
-: "${command_user=tedge}"
+# Started as root (command_user empty), tedge-broker switches to the user and
+# group of /etc/tedge/system.toml (by default tedge) before it opens anything
+: "${command_user=}"
 pidfile="/run/lock/${RC_SVCNAME}.lock"
 TEDGE_LOGFILE="${TEDGE_LOGFILE:-/var/log/${RC_SVCNAME}.log}"
 supervise_daemon_args=" --env TEDGE_RUN_LOCK_FILES=false"

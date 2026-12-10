@@ -9,7 +9,8 @@
 # - the local clients use the plain listener on 1883, not 8883: mqtt.external.*
 #   is tedge-broker's only extra listener, and the tests with child devices set
 #   it up for themselves, which takes 8883 away (mosquitto keeps both)
-# - it runs as the user of /etc/tedge/system.toml, as the components do
+# - it runs as the user of /etc/tedge/system.toml, as the components do (it
+#   switches to it itself, so a custom user needs no override)
 # - mosquitto.service is an alias of tedge-broker.service, so that tests which
 #   stop, start or restart mosquitto act on tedge-broker
 # - tedge-broker records the messages it receives in /var/log/mosquitto, in the
@@ -64,11 +65,6 @@ systemctl disable --now mosquitto >/dev/null 2>&1 || true
 sed '/^Conflicts=mosquitto.service/d' /lib/systemd/system/tedge-broker.service \
     > /etc/systemd/system/tedge-broker.service
 ln -sf /etc/systemd/system/tedge-broker.service /etc/systemd/system/mosquitto.service
-if [ "$TEDGE_USER" != tedge ] || [ "$TEDGE_GROUP" != tedge ]; then
-    mkdir -p /etc/systemd/system/tedge-broker.service.d
-    printf '[Service]\nUser=%s\nGroup=%s\n' "$TEDGE_USER" "$TEDGE_GROUP" \
-        > /etc/systemd/system/tedge-broker.service.d/user.conf
-fi
 systemctl daemon-reload
 systemctl enable --now tedge-broker
 

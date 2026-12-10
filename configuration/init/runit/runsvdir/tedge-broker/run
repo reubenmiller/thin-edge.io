@@ -17,7 +17,9 @@ if other=$(running mosquitto); then
     exit 1
 fi
 touch "/var/log/tedge-broker.log"
-DAEMON_USER="tedge"
+# Started as root (DAEMON_USER empty), tedge-broker switches to the user and
+# group of /etc/tedge/system.toml (by default tedge) before it opens anything
+DAEMON_USER=""
 LOG_FILE="/var/log/tedge-broker.log"
 PIDFILE="/run/lock/tedge-broker.lock"
 
@@ -35,4 +37,7 @@ fi
 # The embedded broker serves a connection per client
 # shellcheck disable=SC3045 # supported by dash, busybox ash and bash
 ulimit -n 65536 2>/dev/null || true
-exec chpst -u "$DAEMON_USER" "/usr/bin/tedge-broker"  >> "$LOG_FILE" 2>&1
+if [ -n "$DAEMON_USER" ]; then
+    exec chpst -u "$DAEMON_USER" "/usr/bin/tedge-broker" >> "$LOG_FILE" 2>&1
+fi
+exec "/usr/bin/tedge-broker" >> "$LOG_FILE" 2>&1
