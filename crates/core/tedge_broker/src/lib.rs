@@ -3,8 +3,9 @@
 //! This is a feasibility spike: core NATS (publish/subscribe, wildcards,
 //! queue groups, request/reply, headers, no-responders) and JetStream
 //! (streams, consumers, key/value), and MQTT 3.1.1 on the same subjects.
-//! TLS, users, tokens and permissions follow nats-server.
+//! TLS, users, tokens, NKEYs, accounts and permissions follow nats-server.
 
+mod auth;
 pub mod client;
 mod conf;
 mod config;
@@ -342,10 +343,14 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         .map(security::Tls::load)
         .transpose()
         .context("Invalid tls configuration")?;
+    let accounts =
+        auth::account::Accounts::new(&config).context("Invalid accounts configuration")?;
     let auth = security::Authenticator::new(
         config.auth.as_ref(),
         config.no_auth_user.as_deref(),
         tls.as_ref().is_some_and(|t| t.map_to_user),
+        &accounts,
+        security::Scope::Nats,
     )
     .context("Invalid authorization configuration")?;
     let mqtt_security = match &config.mqtt {
@@ -356,10 +361,16 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
                 .map(security::Tls::load)
                 .transpose()
                 .context("Invalid mqtt.tls configuration")?;
+            let scope = match mqtt.auth {
+                Some(_) => security::Scope::MqttOwn,
+                None => security::Scope::Mqtt,
+            };
             let auth = security::Authenticator::new(
                 mqtt.auth.as_ref().or(config.auth.as_ref()),
                 config.no_auth_user.as_deref(),
                 tls.as_ref().is_some_and(|t| t.map_to_user),
+                &accounts,
+                scope,
             )
             .context("Invalid mqtt.authorization configuration")?;
             Some((tls, auth))
@@ -409,8 +420,14 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
             let mqtt = mqtt::Mqtt::new(broker.clone(), mqtt_state, mqtt_autosave, tls, auth);
             let mut tasks = vec![tokio::spawn(mqtt.clone().serve(listener, shutdown.clone()))];
             if let Some(listener) = external_listener {
-                let auth =
-                    security::Authenticator::new(None, None, false).expect("no users to check");
+                let auth = security::Authenticator::new(
+                    None,
+                    None,
+                    false,
+                    &accounts,
+                    security::Scope::MqttOwn,
+                )
+                .expect("no users to check");
                 tasks.push(tokio::spawn(mqtt.clone().serve_external(
                     listener,
                     external_tls,

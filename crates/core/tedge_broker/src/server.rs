@@ -5,6 +5,9 @@
 //! keep the memory cost of an idle connection small. Messages are routed by
 //! pushing them into the bounded channel of each subscriber's connection task.
 
+use crate::auth::account::jetstream_not_enabled;
+use crate::auth::account::Account;
+use crate::auth::account::Accounts;
 use crate::config::BrokerConfig;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
@@ -21,7 +24,6 @@ use crate::security::Authenticator;
 use crate::security::Credentials;
 use crate::security::Tls;
 use crate::security::User;
-use crate::sublist::Sublist;
 use bytes::Bytes;
 use bytes::BytesMut;
 use portable_atomic::AtomicU64;
@@ -32,9 +34,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::RwLock;
-use std::sync::RwLockWriteGuard;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
@@ -98,16 +99,22 @@ const COMPATIBLE_NATS_VERSION: &str = "2.11.0";
 /// Client id used for messages the broker itself sends
 const SERVER_CLIENT_ID: u64 = 0;
 
+/// Most hops a message takes between accounts through imports and responses
+const MAX_ACCOUNT_HOPS: u8 = 4;
+
+/// Reply subjects a client with `allow_responses` may answer, kept before
+/// the expired ones are dropped (nats-server's limit)
+const MAX_TRACKED_REPLIES: usize = 4096;
+
 pub(crate) struct Broker {
     pub(crate) config: BrokerConfig,
     server_id: String,
-    subs: RwLock<Sublist<Subscription>>,
-    /// Changes with every change to `subs`, so that lookups can be reused
-    /// while it stays the same
-    generation: AtomicU64,
-    /// The last lookup of [Router::route], which JetStream calls for every
-    /// message it delivers, mostly to the same reply subject in a row
+    /// The last lookup of [Router::route] in the home account, which
+    /// JetStream calls for every message it delivers, mostly to the same
+    /// reply subject in a row
     route_cache: Mutex<RouteCache>,
+    /// Subscriptions are per account; MQTT and JetStream use the home account
+    accounts: Arc<Accounts>,
     next_client_id: AtomicU64,
     jetstream: OnceLock<JetStream>,
     tls: Option<Tls>,
@@ -120,34 +127,6 @@ struct RouteCache {
     subject: Vec<u8>,
     generation: u64,
     matches: Vec<Arc<Subscription>>,
-}
-
-/// Write access to the subscription index; changes the generation when dropped
-struct SubsWrite<'a> {
-    list: RwLockWriteGuard<'a, Sublist<Subscription>>,
-    generation: &'a AtomicU64,
-}
-
-impl Drop for SubsWrite<'_> {
-    fn drop(&mut self) {
-        // Still under the lock: a lookup that saw the old generation cannot
-        // have seen the change, and one that sees the new one has.
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-}
-
-impl std::ops::Deref for SubsWrite<'_> {
-    type Target = Sublist<Subscription>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.list
-    }
-}
-
-impl std::ops::DerefMut for SubsWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.list
-    }
 }
 
 thread_local! {
@@ -401,9 +380,8 @@ impl Broker {
         Arc::new(Broker {
             config,
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
-            subs: RwLock::new(Sublist::default()),
-            generation: AtomicU64::new(0),
             route_cache: Mutex::new(RouteCache::default()),
+            accounts: auth.accounts().clone(),
             next_client_id: AtomicU64::new(1),
             jetstream: OnceLock::new(),
             tls,
@@ -425,19 +403,18 @@ impl Broker {
         self.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn subs_write(&self) -> SubsWrite<'_> {
-        SubsWrite {
-            list: self.subs.write().unwrap(),
-            generation: &self.generation,
-        }
+    /// The account of MQTT clients and JetStream
+    pub(crate) fn home(&self) -> &Arc<Account> {
+        self.accounts.home()
     }
 
+    /// Subscribes in the home account
     pub(crate) fn add_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs_write().insert(&sub.subject, sub.clone());
+        self.home().subs_write().insert(&sub.subject, sub.clone());
     }
 
     pub(crate) fn remove_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs_write().remove(&sub.subject, sub);
+        self.home().subs_write().remove(&sub.subject, sub);
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
@@ -537,8 +514,11 @@ impl Broker {
             pings_out: 0,
             authenticated: !self.auth.required(),
             user: None,
+            account: self.accounts.global().clone(),
             deny: None,
             certificate,
+            nonce: self.auth.nonce_required().then(|| self.auth.nonce(id)),
+            replies: HashMap::new(),
             blocked: Vec::new(),
         };
         debug!("Client {id} connected from {peer}");
@@ -573,7 +553,8 @@ impl Broker {
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
     ) -> bool {
-        self.publish_inner(
+        self.publish_in(
+            self.home(),
             msg,
             from,
             from_wants_no_responders,
@@ -590,17 +571,29 @@ impl Broker {
     /// reading its batch
     fn publish_from_nats(
         &self,
+        account: &Account,
         msg: Message,
         from: u64,
         wants_no_responders: bool,
         blocked: &mut Vec<Blocked>,
     ) {
-        self.publish_inner(msg, from, wants_no_responders, 0, None, Some(blocked), true);
+        self.publish_in(
+            account,
+            msg,
+            from,
+            wants_no_responders,
+            0,
+            None,
+            Some(blocked),
+            true,
+        );
     }
 
+    /// Routes a message published in `account`, as [Broker::publish_and_store]
     #[allow(clippy::too_many_arguments)]
-    fn publish_inner(
+    pub(crate) fn publish_in(
         &self,
+        account: &Account,
         msg: Message,
         from: u64,
         from_wants_no_responders: bool,
@@ -614,33 +607,119 @@ impl Broker {
         let mut claimed = false;
         let mut acked = false;
         if let Some(js) = self.jetstream.get() {
-            if js.claims(&msg.subject) {
-                let mut stored = msg.clone();
-                let wants_ack = store_ack.is_some();
-                if wants_ack {
-                    stored.reply = store_ack;
+            if self.accounts.has_jetstream(account) {
+                if js.claims(&msg.subject) {
+                    let mut stored = msg.clone();
+                    let wants_ack = store_ack.is_some();
+                    if wants_ack {
+                        stored.reply = store_ack;
+                    }
+                    acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
+                    claimed = true;
                 }
-                acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
+            } else if msg.subject.starts_with(b"$JS.API.")
+                && !account
+                    .service_imports
+                    .iter()
+                    .any(|r| r.matches(&msg.subject))
+            {
+                // As nats-server for an account without JetStream
+                if let Some(reply) = &msg.reply {
+                    let answer = Message {
+                        subject: reply.clone(),
+                        reply: None,
+                        headers: None,
+                        payload: jetstream_not_enabled(&msg.subject),
+                    };
+                    self.deliver_in(account, answer, SERVER_CLIENT_ID, 0);
+                }
                 claimed = true;
             }
         }
         let subject = msg.subject.clone();
         let reply = msg.reply.clone();
-        let delivered =
-            self.fan_out(&subject, Arc::new(msg), from, qos, blocked, stall) + usize::from(claimed);
+        let msg = Arc::new(msg);
+        let delivered = self.fan_out(account, &subject, msg.clone(), from, qos, blocked, stall)
+            + usize::from(claimed)
+            + self.forward(account, &msg, from, 0);
 
         if delivered == 0 && from_wants_no_responders {
             if let Some(reply) = reply {
-                self.send_no_responders(reply, from);
+                self.send_no_responders(account, reply, from);
             }
         }
         acked
+    }
+
+    /// Delivers a message published in `account` to the accounts that
+    /// import it: stream imports, service imports, and responses to the
+    /// requests of other accounts; returns how many subscribers got it
+    fn forward(&self, account: &Account, msg: &Arc<Message>, from: u64, hops: u8) -> usize {
+        if hops >= MAX_ACCOUNT_HOPS || !self.accounts.configured() {
+            return 0;
+        }
+        let mut delivered = 0;
+        for route in account.stream_routes.iter() {
+            if route.matches(&msg.subject) {
+                let mapped = Message {
+                    subject: route.map(&msg.subject),
+                    ..Message::clone(msg)
+                };
+                delivered +=
+                    self.deliver_in(self.accounts.get(route.to_account), mapped, from, hops + 1);
+            }
+        }
+        for route in account.service_imports.iter() {
+            if route.matches(&msg.subject) {
+                let exporter = self.accounts.get(route.to_account);
+                // The exporter answers on a reply subject of its own account.
+                let reply = msg
+                    .reply
+                    .clone()
+                    .map(|reply| exporter.response_subject(route, account.index, reply));
+                let request = Message {
+                    subject: route.map(&msg.subject),
+                    reply: reply.clone(),
+                    ..Message::clone(msg)
+                };
+                let n = self.deliver_in(exporter, request, from, hops + 1);
+                if let (0, Some(reply)) = (n, reply) {
+                    exporter.forget_response(&reply);
+                }
+                delivered += n;
+            }
+        }
+        if let Some((to, reply)) = account.take_response(&msg.subject) {
+            let response = Message {
+                subject: reply,
+                ..Message::clone(msg)
+            };
+            delivered += self.deliver_in(self.accounts.get(to), response, from, hops + 1);
+        }
+        delivered
+    }
+
+    /// Delivers a message that comes from another account (or from the
+    /// broker) into `account`, including to its JetStream streams
+    fn deliver_in(&self, account: &Account, msg: Message, from: u64, hops: u8) -> usize {
+        let mut stored = 0;
+        if let Some(js) = self.jetstream.get() {
+            if self.accounts.has_jetstream(account) && js.claims(&msg.subject) {
+                stored = usize::from(js.submit(msg.clone()));
+            }
+        }
+        let subject = msg.subject.clone();
+        let msg = Arc::new(msg);
+        stored
+            + self.fan_out(account, &subject, msg.clone(), from, 0, None, false)
+            + self.forward(account, &msg, from, hops)
     }
 
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
     /// always the message's own subject; returns how many got it
     fn fan_out(
         &self,
+        account: &Account,
         route: &[u8],
         msg: Arc<Message>,
         from: u64,
@@ -650,8 +729,8 @@ impl Broker {
     ) -> usize {
         MATCHES.with(|scratch| match scratch.try_borrow_mut() {
             Ok(mut matches) => {
-                self.subs.read().unwrap().matches_into(route, &mut matches);
-                let delivered = self.deliver_all(&matches, &msg, from, qos, blocked, stall);
+                account.subs.read().unwrap().matches_into(route, &mut matches);
+                let delivered = self.deliver_all(account, &matches, &msg, from, qos, blocked, stall);
                 matches.clear();
                 if matches.capacity() > KEEP_MATCHES {
                     *matches = Vec::new();
@@ -660,16 +739,18 @@ impl Broker {
             }
             // Routing from within a delivery: not done today, but safe
             Err(_) => {
-                let matches = self.subs.read().unwrap().matches(route);
-                self.deliver_all(&matches, &msg, from, qos, blocked, stall)
+                let matches = account.subs.read().unwrap().matches(route);
+                self.deliver_all(account, &matches, &msg, from, qos, blocked, stall)
             }
         })
     }
 
     /// Delivers `msg` to the matching subscriptions: to each plain one, and
     /// to one member of each queue group; returns how many got it
+    #[allow(clippy::too_many_arguments)]
     fn deliver_all(
         &self,
+        account: &Account,
         matches: &[Arc<Subscription>],
         msg: &Arc<Message>,
         from: u64,
@@ -688,6 +769,7 @@ impl Broker {
                 Some(queue) => groups.entry(queue).or_default().push(sub),
                 None => {
                     delivered += usize::from(self.deliver(
+                        account,
                         sub,
                         msg,
                         qos,
@@ -704,7 +786,7 @@ impl Broker {
             let start = fastrand::usize(..members.len());
             let rotated = members[start..].iter().chain(&members[..start]);
             for sub in rotated {
-                if self.deliver(sub, msg, qos, from, blocked.as_deref_mut(), stall) {
+                if self.deliver(account, sub, msg, qos, from, blocked.as_deref_mut(), stall) {
                     delivered += 1;
                     break;
                 }
@@ -714,16 +796,16 @@ impl Broker {
     }
 
     /// Tells a requester that nobody is subscribed to the request subject
-    fn send_no_responders(&self, reply: Bytes, to: u64) {
+    fn send_no_responders(&self, account: &Account, reply: Bytes, to: u64) {
         let status = Arc::new(Message {
             subject: reply,
             reply: None,
             headers: Some(Bytes::from_static(NO_RESPONDERS_HEADER)),
             payload: Bytes::new(),
         });
-        let matches = self.subs.read().unwrap().matches(&status.subject);
+        let matches = account.subs.read().unwrap().matches(&status.subject);
         for sub in matches.iter().filter(|s| s.client.id == to) {
-            self.deliver(sub, &status, 0, SERVER_CLIENT_ID, None, false);
+            self.deliver(account, sub, &status, 0, SERVER_CLIENT_ID, None, false);
         }
     }
 
@@ -732,6 +814,7 @@ impl Broker {
     /// filling up is added to the publisher's stall in `blocked`.
     fn deliver(
         &self,
+        account: &Account,
         sub: &Arc<Subscription>,
         msg: &Arc<Message>,
         qos: u8,
@@ -751,7 +834,7 @@ impl Broker {
                 return false;
             }
             if n == max {
-                self.subs_write().remove(&sub.subject, sub);
+                account.subs_write().remove(&sub.subject, sub);
             }
         }
         let qos = qos.min(sub.qos);
@@ -869,6 +952,10 @@ impl Broker {
             "max_payload": self.config.max_payload,
             "client_id": client_id,
         });
+        let mut info = info;
+        if self.auth.nonce_required() {
+            info["nonce"] = self.auth.nonce(client_id).into();
+        }
         format!("INFO {info}\r\n")
     }
 }
@@ -878,30 +965,40 @@ impl Router for Broker {
     /// row, as long as no subscription changes in between: a pull request
     /// gets a batch of messages on one reply subject.
     fn route(&self, to: &[u8], msg: Message) -> usize {
-        let generation = self.generation.load(Ordering::Acquire);
-        let mut cache = self.route_cache.lock().unwrap();
-        if cache.generation != generation || cache.subject != to {
-            let RouteCache {
-                subject, matches, ..
-            } = &mut *cache;
-            matches.clear();
-            self.subs.read().unwrap().matches_into(to, matches);
-            subject.clear();
-            subject.extend_from_slice(to);
-            cache.generation = generation;
+        let home = self.home();
+        let msg = Arc::new(msg);
+        let mut delivered = {
+            let generation = home.generation.load(Ordering::Acquire);
+            let mut cache = self.route_cache.lock().unwrap();
+            if cache.generation != generation || cache.subject != to {
+                let RouteCache {
+                    subject, matches, ..
+                } = &mut *cache;
+                matches.clear();
+                home.subs.read().unwrap().matches_into(to, matches);
+                subject.clear();
+                subject.extend_from_slice(to);
+                cache.generation = generation;
+            }
+            self.deliver_all(
+                home,
+                &cache.matches,
+                &msg,
+                SERVER_CLIENT_ID,
+                0,
+                None,
+                false,
+            )
+        };
+        // Such as the answer to an API request from another account
+        if to == msg.subject {
+            delivered += self.forward(home, &msg, SERVER_CLIENT_ID, 0);
         }
-        self.deliver_all(
-            &cache.matches,
-            &Arc::new(msg),
-            SERVER_CLIENT_ID,
-            0,
-            None,
-            false,
-        )
+        delivered
     }
 
     fn has_interest(&self, subject: &[u8]) -> bool {
-        self.subs.read().unwrap().has_match(subject)
+        self.home().subs.read().unwrap().has_match(subject)
     }
 }
 
@@ -916,10 +1013,17 @@ struct Connection {
     authenticated: bool,
     /// `None` means no permission restrictions
     user: Option<Arc<User>>,
+    /// The user's account, or the global account
+    account: Arc<Account>,
     /// Subjects the user may not receive, given to its subscriptions
     deny: Option<Arc<Vec<Bytes>>>,
     /// Names from the client certificate, for `verify_and_map`
     certificate: Vec<String>,
+    /// Sent in INFO for NKEY users to sign
+    nonce: Option<String>,
+    /// With `allow_responses`: the reply subjects of the requests the
+    /// client received, with how many responses it sent and when
+    replies: HashMap<Bytes, (i64, Instant)>,
     /// Published messages waiting for room in a subscriber's queue
     blocked: Vec<Blocked>,
 }
@@ -979,7 +1083,7 @@ impl Connection {
                         break Ok(());
                     }
                     read_size.after_read(read);
-                    let processed = self.process(&parser, &mut rbuf, &mut wbuf);
+                    let processed = self.process(&parser, &mut rbuf, &mut wbuf).await;
                     // Read no more until the subscribers have room
                     for blocked in std::mem::take(&mut self.blocked) {
                         blocked.wait().await;
@@ -993,11 +1097,11 @@ impl Connection {
                     }
                 }
                 Some(out) = self.rx.recv() => {
-                    encode_msg(&mut wbuf, &out.msg, &out.sid);
+                    self.write_out(&mut wbuf, &out);
                     // Batch whatever else is already queued into the same write.
                     while wbuf.len() < 64 * 1024 {
                         let Ok(out) = self.rx.try_recv() else { break };
-                        encode_msg(&mut wbuf, &out.msg, &out.sid);
+                        self.write_out(&mut wbuf, &out);
                     }
                 }
                 _ = ping.tick() => {
@@ -1059,7 +1163,7 @@ impl Connection {
         result
     }
 
-    fn process(
+    async fn process(
         &mut self,
         parser: &Parser,
         rbuf: &mut BytesMut,
@@ -1072,7 +1176,7 @@ impl Connection {
             let ok = self.options.verbose && !matches!(op, ClientOp::Ping | ClientOp::Pong);
             match op {
                 ClientOp::Connect(options) => {
-                    self.authenticate(&options)?;
+                    self.authenticate(&options).await?;
                     self.client.echo.store(options.echo, Ordering::Relaxed);
                     if let Some(name) = &options.name {
                         debug!("Client {} is {name:?}", self.client.id);
@@ -1084,7 +1188,7 @@ impl Connection {
                     // routed to them, including their own publishes, to arrive
                     // before the PONG.
                     while let Ok(out) = self.rx.try_recv() {
-                        encode_msg(wbuf, &out.msg, &out.sid);
+                        self.write_out(wbuf, &out);
                     }
                     wbuf.extend_from_slice(b"PONG\r\n");
                 }
@@ -1102,6 +1206,7 @@ impl Connection {
                 ClientOp::Pub(msg) => {
                     let no_responders = self.options.no_responders && self.options.headers;
                     self.broker.publish_from_nats(
+                        &self.account,
                         msg,
                         self.client.id,
                         no_responders,
@@ -1132,7 +1237,7 @@ impl Connection {
         Ok(())
     }
 
-    fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
+    async fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
         if !self.broker.auth.required() {
             return Ok(());
         }
@@ -1141,13 +1246,32 @@ impl Connection {
             password: options.pass.as_ref().map(|s| s.0.as_str()),
             token: options.auth_token.as_ref().map(|s| s.0.as_str()),
             certificate: &self.certificate,
+            nkey: options.nkey.as_deref(),
+            signature: options.sig.as_deref(),
+            jwt: options.jwt.as_deref(),
+            nonce: self.nonce.as_deref(),
         };
-        match self.broker.auth.authenticate(&creds) {
+        match self.broker.auth.authenticate(&creds).await {
             Ok(user) => {
-                self.deny = user.as_ref().and_then(|u| deny_list(u));
-                if let Some(user) = &user {
-                    debug!("Client {} authenticated as {:?}", self.client.id, user.name);
+                if self.authenticated {
+                    // As nats-server: a client that logs in again, possibly
+                    // as another user or into another account, loses its
+                    // subscriptions, which belong to the earlier login.
+                    debug!("Client {} logs in again", self.client.id);
+                    self.remove_all_subscriptions();
+                    self.replies.clear();
                 }
+                self.deny = user.as_ref().and_then(|u| deny_list(u));
+                self.account = match &user {
+                    Some(user) => {
+                        debug!(
+                            "Client {} authenticated as {:?} in account {}",
+                            self.client.id, user.name, user.account.name
+                        );
+                        user.account.clone()
+                    }
+                    None => self.broker.accounts.global().clone(),
+                };
                 self.user = user;
                 self.authenticated = true;
                 Ok(())
@@ -1156,15 +1280,55 @@ impl Connection {
                 info!(
                     "Client {} failed to authenticate as {:?}",
                     self.client.id,
-                    options.user.as_deref().unwrap_or_default()
+                    options
+                        .user
+                        .as_deref()
+                        .or(options.nkey.as_deref())
+                        .unwrap_or_default()
                 );
                 Err(ConnectionError::Authorization)
             }
         }
     }
 
-    fn may_publish(&self, subject: &[u8]) -> bool {
-        self.user.as_ref().is_none_or(|u| u.may_publish(subject))
+    /// Whether the user may publish to `subject`: by its permissions, or
+    /// as a response it is allowed to send (`allow_responses`)
+    fn may_publish(&mut self, subject: &[u8]) -> bool {
+        let Some(user) = &self.user else {
+            return true;
+        };
+        if user.may_publish(subject) {
+            return true;
+        }
+        let (Some(allowed), Some(reply)) = (user.responses(), self.replies.get_mut(subject)) else {
+            return false;
+        };
+        // As nats-server: count the response, then check the limits
+        reply.0 += 1;
+        if (allowed.max > 0 && reply.0 > allowed.max)
+            || (!allowed.expires.is_zero() && reply.1.elapsed() > allowed.expires)
+        {
+            self.replies.remove(subject);
+            return false;
+        }
+        true
+    }
+
+    /// Writes a message to the client, and notes its reply subject if the
+    /// client may respond to it
+    fn write_out(&mut self, wbuf: &mut BytesMut, out: &Outbound) {
+        encode_msg(wbuf, &out.msg, &out.sid);
+        let Some(reply) = &out.msg.reply else {
+            return;
+        };
+        let Some(allowed) = self.user.as_ref().and_then(|u| u.responses()) else {
+            return;
+        };
+        if self.replies.len() >= MAX_TRACKED_REPLIES {
+            self.replies
+                .retain(|_, (_, at)| allowed.expires.is_zero() || at.elapsed() <= allowed.expires);
+        }
+        self.replies.insert(reply.clone(), (0, Instant::now()));
     }
 
     fn may_subscribe(&self, subject: &[u8]) -> bool {
@@ -1183,10 +1347,10 @@ impl Connection {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
-        self.broker.subs_write().insert(&subject, sub.clone());
+        self.account.subs_write().insert(&subject, sub.clone());
         // A client reusing a sid replaces its earlier subscription.
         if let Some(old) = self.subs.insert(sid, sub) {
-            self.broker.subs_write().remove(&old.subject, &old);
+            self.account.subs_write().remove(&old.subject, &old);
         }
     }
 
@@ -1201,12 +1365,12 @@ impl Connection {
             }
         }
         if let Some(sub) = self.subs.remove(sid) {
-            self.broker.subs_write().remove(&sub.subject, &sub);
+            self.account.subs_write().remove(&sub.subject, &sub);
         }
     }
 
     fn remove_all_subscriptions(&mut self) {
-        let mut index = self.broker.subs_write();
+        let mut index = self.account.subs_write();
         for (_, sub) in self.subs.drain() {
             index.remove(&sub.subject, &sub);
         }
@@ -1276,11 +1440,11 @@ mod tests {
         let mut receivers = Vec::new();
         for id in 1..=3 {
             let (sub, rx) = subscription(id, "jobs.*", Some("workers"));
-            broker.subs_write().insert(&sub.subject.clone(), sub);
+            broker.home().subs_write().insert(&sub.subject.clone(), sub);
             receivers.push(rx);
         }
         let (plain, mut plain_rx) = subscription(4, "jobs.>", None);
-        broker.subs_write().insert(&plain.subject.clone(), plain);
+        broker.home().subs_write().insert(&plain.subject.clone(), plain);
 
         for _ in 0..10 {
             broker.publish(message("jobs.backup"), 99, false, 0);
@@ -1312,7 +1476,7 @@ mod tests {
         client.expect("MSG a 1 1").await;
         client.expect("x").await;
         client.expect("PONG").await;
-        assert_eq!(broker.subs.read().unwrap().len(), 0);
+        assert_eq!(broker.home().subs.read().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -1329,7 +1493,7 @@ mod tests {
         let mut client = TestClient::connect(&broker).await;
         client.send("SUB a 1\r\nSUB b 2\r\nPING\r\n").await;
         client.expect("PONG").await;
-        assert_eq!(broker.subs.read().unwrap().len(), 2);
+        assert_eq!(broker.home().subs.read().unwrap().len(), 2);
 
         let TestClient {
             reader,
@@ -1341,7 +1505,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(broker.subs.read().unwrap().len(), 0);
+        assert_eq!(broker.home().subs.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_logs_in_again_loses_its_subscriptions() {
+        let config: BrokerConfig = r#"
+            accounts {
+              A { users: [{user: a, password: a}] }
+              B { users: [{user: b, password: b}] }
+            }
+            authorization { token: t0ken }
+        "#
+        .parse()
+        .unwrap();
+        let accounts = Accounts::new(&config).unwrap();
+        let auth = Authenticator::new(
+            config.auth.as_ref(),
+            None,
+            false,
+            &accounts,
+            crate::security::Scope::Nats,
+        )
+        .unwrap();
+        let broker = Broker::with_security(config, None, auth);
+        let count = |name: &str| accounts.by_name(name).unwrap().subs.read().unwrap().len();
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send(
+                "CONNECT {\"user\":\"a\",\"pass\":\"a\"}\r\nSUB secret.> 1\r\nSUB x 2\r\nPING\r\n",
+            )
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("A"), 2);
+
+        client
+            .send("CONNECT {\"user\":\"b\",\"pass\":\"b\"}\r\nSUB y 3\r\nPING\r\n")
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("A"), 0, "subscriptions of the first login are left");
+        assert_eq!(count("B"), 1);
+
+        // A token login has no restrictions, in the global account
+        client
+            .send("CONNECT {\"auth_token\":\"t0ken\"}\r\nSUB z 4\r\nPING\r\n")
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("B"), 0);
+        assert_eq!(count("$G"), 1);
+
+        // A failed login closes the connection, which removes its subscriptions
+        client
+            .send("CONNECT {\"user\":\"a\",\"pass\":\"wrong\"}\r\n")
+            .await;
+        client.expect("-ERR 'Authorization Violation'").await;
+        timeout(Duration::from_secs(5), client.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count("$G"), 0);
     }
 
     #[test]
@@ -1419,12 +1641,12 @@ mod tests {
 
         // Up to a quarter full: no stall
         for _ in 0..4 {
-            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 99, false, &mut blocked);
         }
         assert!(blocked.is_empty());
         // Beyond: one stall, however many messages
         for _ in 0..10 {
-            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 99, false, &mut blocked);
         }
         assert_eq!(blocked.len(), 1);
 
@@ -1445,7 +1667,7 @@ mod tests {
         broker.add_subscription(&sub);
         let mut blocked = Vec::new();
         for _ in 0..10 {
-            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 99, false, &mut blocked);
         }
         let [stall] = <[Blocked; 1]>::try_from(blocked).ok().unwrap();
 
@@ -1468,7 +1690,7 @@ mod tests {
         }
         let mut blocked = Vec::new();
         for _ in 0..10 {
-            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 99, false, &mut blocked);
         }
         let [Blocked::Stall(stalled)] = &blocked[..] else {
             panic!("expected one stall for the batch");
@@ -1497,7 +1719,7 @@ mod tests {
         broker.add_subscription(&second);
         let mut blocked = Vec::new();
         for _ in 0..10 {
-            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 99, false, &mut blocked);
         }
         let [stall] = <[Blocked; 1]>::try_from(blocked).ok().unwrap();
 
@@ -1525,7 +1747,7 @@ mod tests {
         broker.add_subscription(&sub);
         let mut blocked = Vec::new();
         for _ in 0..15 {
-            broker.publish_from_nats(message("s"), 1, false, &mut blocked);
+            broker.publish_from_nats(broker.home(), message("s"), 1, false, &mut blocked);
         }
         assert!(blocked.is_empty());
     }
