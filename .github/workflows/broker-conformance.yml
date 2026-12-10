@@ -139,9 +139,11 @@ jobs:
           git diff --no-ext-diff -- go.mod || true
 
       - name: Install nats-server
-        if: matrix.broker == 'nats'
+        # the reference broker, and the hub of the leaf tier for tedge-broker
+        if: matrix.broker == 'nats' || matrix.broker == 'tedge-broker'
         env:
           GH_TOKEN: ${{ github.token }}
+          MATRIX_BROKER: ${{ matrix.broker }}
         run: |
           version="$NATS_SERVER_VERSION"
           if [ "$UPSTREAM" = true ]; then
@@ -154,7 +156,12 @@ jobs:
             --pattern "nats-server-$version-linux-amd64.tar.gz" --pattern SHA256SUMS
           (cd "$dl" && sha256sum --check --ignore-missing --strict SHA256SUMS)
           tar -xzf "$dl/nats-server-$version-linux-amd64.tar.gz" -C "$dl"
-          echo "BROKER_BIN=$dl/nats-server-$version-linux-amd64/nats-server" >> "$GITHUB_ENV"
+          bin="$dl/nats-server-$version-linux-amd64/nats-server"
+          if [ "$MATRIX_BROKER" = nats ]; then
+            echo "BROKER_BIN=$bin" >> "$GITHUB_ENV"
+          else
+            echo "BROKER_NATS_BIN=$bin" >> "$GITHUB_ENV"
+          fi
 
       - name: Install mosquitto
         if: matrix.broker == 'mosquitto'
@@ -188,7 +195,7 @@ jobs:
             case "$MATRIX_BROKER" in
               nats) "$BROKER_BIN" --version ;;
               mosquitto) "$BROKER_BIN" -h 2>&1 | head -n 1 || true ;;
-              tedge-broker) "$RUNNER_TEMP/tedge/tedge" --version ;;
+              tedge-broker) "$RUNNER_TEMP/tedge/tedge" --version; echo "leaf tier hub: $("$BROKER_NATS_BIN" --version)" ;;
             esac
             go version
             go list -m github.com/nats-io/nats.go github.com/eclipse/paho.mqtt.golang
