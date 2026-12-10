@@ -889,3 +889,232 @@ fn work_queue_consumers_must_ack_explicitly_and_not_overlap() {
     );
     assert_eq!(error_code(&reply), 10052);
 }
+
+/// Sends a pull request and returns the status lines and payloads it got
+fn pull(t: &mut TestEngine, stream: &str, consumer: &str, request: Value) -> Vec<String> {
+    t.take();
+    t.send(
+        &format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"),
+        Some("inbox"),
+        None,
+        &request.to_string(),
+    );
+    replies_to(&t.take(), "inbox")
+}
+
+fn replies_to(sent: &[(String, Message)], to: &str) -> Vec<String> {
+    sent.iter()
+        .filter(|(subject, _)| subject == to)
+        .map(|(_, m)| match &m.headers {
+            Some(h) if m.payload.is_empty() => {
+                let h = String::from_utf8_lossy(h);
+                h.lines().next().unwrap_or_default().to_string()
+            }
+            _ => String::from_utf8_lossy(&m.payload).into_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn pull_requests_beyond_the_consumer_limits_get_409() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    for i in 1..=3 {
+        t.publish("s", None, &i.to_string());
+    }
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "c", "ack_policy": "explicit", "max_batch": 2,
+               "max_expires": 5_000_000_000_i64, "max_bytes": 1000, "max_waiting": 1}),
+    );
+    assert_eq!(
+        pull(&mut t, "S", "c", json!({"batch": 3})),
+        vec!["NATS/1.0 409 Exceeded MaxRequestBatch of 2"]
+    );
+    assert_eq!(
+        pull(
+            &mut t,
+            "S",
+            "c",
+            json!({"batch": 1, "expires": 9_000_000_000_i64})
+        ),
+        vec!["NATS/1.0 409 Exceeded MaxRequestExpires of 5s"]
+    );
+    assert_eq!(
+        pull(&mut t, "S", "c", json!({"batch": 1, "max_bytes": 5000})),
+        vec!["NATS/1.0 409 Exceeded MaxRequestMaxBytes of 1000"]
+    );
+
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "d", "ack_policy": "explicit"}),
+    );
+    // A message larger than what is left of max_bytes ends the request.
+    let got = pull(&mut t, "S", "d", json!({"batch": 5, "max_bytes": 100}));
+    assert_eq!(
+        got,
+        vec!["1", "2", "NATS/1.0 409 Message Size Exceeds MaxBytes"]
+    );
+
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "p", "ack_policy": "explicit", "deliver_subject": "out"}),
+    );
+    assert_eq!(
+        pull(&mut t, "S", "p", json!({"batch": 1})),
+        vec!["NATS/1.0 409 Consumer is push based"]
+    );
+}
+
+#[test]
+fn pull_consumer_limits_and_push_settings_are_validated() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    let codes: Vec<u64> = [
+        json!({"durable_name": "a", "idle_heartbeat": 1_000_000_000}),
+        json!({"durable_name": "a", "deliver_subject": "x", "flow_control": true}),
+        json!({"durable_name": "a", "deliver_subject": "x", "max_waiting": 10}),
+    ]
+    .into_iter()
+    .map(|config| error_code(&create_consumer(&mut t, "S", config)))
+    .collect();
+    assert_eq!(codes, vec![10088, 10108, 10080]);
+    let created = create_consumer(&mut t, "S", json!({"durable_name": "a"}));
+    assert_eq!(created["config"]["max_waiting"], 512);
+}
+
+#[test]
+fn waiting_requests_beyond_max_waiting_are_refused_and_end_when_the_consumer_goes() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "c", "ack_policy": "explicit", "max_waiting": 1}),
+    );
+    assert!(pull(
+        &mut t,
+        "S",
+        "c",
+        json!({"batch": 1, "expires": 60_000_000_000_i64})
+    )
+    .is_empty());
+    assert_eq!(
+        pull(
+            &mut t,
+            "S",
+            "c",
+            json!({"batch": 1, "expires": 60_000_000_000_i64})
+        ),
+        vec!["NATS/1.0 409 Exceeded MaxWaiting"]
+    );
+    t.take();
+    t.send("$JS.API.CONSUMER.DELETE.S.c", Some("reply"), None, "");
+    // The request queued by the first pull ends.
+    assert_eq!(
+        replies_to(&t.take(), "inbox"),
+        vec!["NATS/1.0 409 Consumer Deleted"]
+    );
+}
+
+#[test]
+fn a_paused_consumer_delivers_nothing_until_resumed() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    t.publish("s", None, "1");
+    let created = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "c", "ack_policy": "explicit", "pause_until": "2099-01-01T00:00:00Z"}),
+    );
+    assert_eq!(created["paused"], true);
+    assert!(created["pause_remaining"].as_i64().unwrap() > 0);
+    assert!(pull(
+        &mut t,
+        "S",
+        "c",
+        json!({"batch": 1, "expires": 60_000_000_000_i64})
+    )
+    .is_empty());
+
+    t.send("$JS.API.CONSUMER.PAUSE.S.c", Some("reply"), None, "{}");
+    let sent = t.take();
+    let (_, reply) = sent.iter().find(|(to, _)| to == "reply").unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reply.payload).unwrap(),
+        json!({"type": "io.nats.jetstream.api.v1.consumer_pause_response",
+               "paused": false, "pause_until": "0001-01-01T00:00:00Z"})
+    );
+    // Resuming delivers to the request that was waiting.
+    assert!(
+        sent.iter()
+            .any(|(to, m)| to == "inbox" && &m.payload[..] == b"1"),
+        "{sent:?}"
+    );
+
+    let reply = t.request(
+        "CONSUMER.PAUSE.S.c",
+        json!({"pause_until": "2099-01-01T00:00:00Z"}),
+    );
+    assert_eq!(reply["paused"], true);
+    let info = t.request("CONSUMER.INFO.S.c", Value::Null);
+    assert_eq!(info["paused"], true);
+    assert_eq!(info["config"]["pause_until"], "2099-01-01T00:00:00Z");
+    // Pausing survives a restart.
+    t.restart();
+    let info = t.request("CONSUMER.INFO.S.c", Value::Null);
+    assert_eq!(info["paused"], true);
+    let missing = t.request("CONSUMER.PAUSE.S.nope", json!({}));
+    assert_eq!(error_code(&missing), 10014);
+}
+
+#[test]
+fn flow_control_stalls_a_push_consumer_until_the_subscriber_answers() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    let big = "x".repeat(100_000);
+    for _ in 0..30 {
+        t.publish("s", None, &big);
+    }
+    t.router.interest.lock().unwrap().insert("out".into());
+    t.take();
+    t.send(
+        "$JS.API.CONSUMER.CREATE.S.c",
+        Some("reply"),
+        None,
+        &json!({"stream_name": "S", "config": {"durable_name": "c", "deliver_subject": "out",
+                "flow_control": true, "idle_heartbeat": 1_000_000_000}})
+        .to_string(),
+    );
+    let sent = t.take();
+    let to_out: Vec<&Message> = sent
+        .iter()
+        .filter(|(to, _)| to == "out")
+        .map(|(_, m)| m)
+        .collect();
+    let data = to_out.iter().filter(|m| !m.payload.is_empty()).count();
+    let fc: Vec<&&Message> = to_out
+        .iter()
+        .filter(|m| {
+            m.headers
+                .as_deref()
+                .is_some_and(|h| h.starts_with(b"NATS/1.0 100 FlowControl Request"))
+        })
+        .collect();
+    assert_eq!(fc.len(), 1);
+    assert!((15..30).contains(&data), "{data} messages before stalling");
+    let reply = String::from_utf8(fc[0].reply.clone().unwrap().to_vec()).unwrap();
+    assert!(reply.starts_with("$JS.FC.S.c."), "{reply}");
+
+    // The answer lets the rest through.
+    t.send(&reply, None, None, "");
+    let rest = t
+        .take()
+        .into_iter()
+        .filter(|(to, m)| to == "out" && !m.payload.is_empty())
+        .count();
+    assert_eq!(data + rest, 30);
+}

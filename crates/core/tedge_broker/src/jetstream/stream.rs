@@ -819,6 +819,10 @@ impl Stream {
         self.apply_retention()
     }
 
+    pub fn consumer_dir(&self) -> Utf8PathBuf {
+        self.dir.join("consumers")
+    }
+
     /// Writes everything to disk, for a clean shutdown
     pub fn flush(&mut self) -> Result<(), ApiError> {
         self.store.sync()?;

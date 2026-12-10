@@ -30,6 +30,7 @@ use api::ApiError;
 use api::CreateConsumerRequest;
 use api::MsgGetRequest;
 use api::PagedRequest;
+use api::PauseRequest;
 use api::PullRequest;
 use api::PurgeRequest;
 use api::StreamConfig;
@@ -56,6 +57,8 @@ use tracing::warn;
 
 const API_PREFIX: &[u8] = b"$JS.API.";
 const ACK_PREFIX: &[u8] = b"$JS.ACK.";
+/// Push consumer subscribers answer flow control requests here
+const FC_PREFIX: &[u8] = b"$JS.FC.";
 /// Requests queued for the engine before further ones are dropped and their
 /// publishers get no reply
 ///
@@ -117,6 +120,7 @@ impl JetStream {
     pub fn claims(&self, subject: &[u8]) -> bool {
         subject.starts_with(API_PREFIX)
             || subject.starts_with(ACK_PREFIX)
+            || subject.starts_with(FC_PREFIX)
             || !self.subjects.read().unwrap().matches(subject).is_empty()
     }
 
@@ -346,6 +350,8 @@ impl Engine {
             self.api(&api, msg);
         } else if msg.subject.starts_with(ACK_PREFIX) {
             self.ack(msg);
+        } else if msg.subject.starts_with(FC_PREFIX) {
+            self.flow_control_reply(&msg.subject);
         } else {
             self.publish(msg);
         }
@@ -436,6 +442,25 @@ impl Engine {
         }
     }
 
+    /// `$JS.FC.<stream>.<consumer>.<n>`
+    fn flow_control_reply(&mut self, subject: &[u8]) {
+        let text = String::from_utf8_lossy(subject);
+        let tokens: Vec<&str> = text.split('.').collect();
+        let [_, _, stream, consumer, _] = tokens.as_slice() else {
+            return;
+        };
+        let router = self.router.clone();
+        let Some(s) = self.streams.get_mut(*stream) else {
+            return;
+        };
+        if let Some(c) = s.consumers.get_mut(*consumer) {
+            c.flow_control_reply(subject);
+        }
+        if let Err(e) = s.pump_consumer(consumer, router.as_ref()) {
+            error!("Consumer {stream}/{consumer}: {}", e.description);
+        }
+    }
+
     fn api(&mut self, api: &str, msg: Message) {
         self.api_total += 1;
         let Some(reply) = msg.reply.clone() else {
@@ -490,6 +515,10 @@ impl Engine {
                 ("consumer_names_response", self.consumer_names(stream))
             }
             ["CONSUMER", "LIST", stream] => ("consumer_list_response", self.consumer_list(stream)),
+            ["CONSUMER", "PAUSE", stream, name] => (
+                "consumer_pause_response",
+                self.pause_consumer(stream, name, &msg.payload),
+            ),
             ["CONSUMER", "MSG", "NEXT", stream, name] => {
                 self.pull(stream, name, &msg.payload, reply);
                 return;
@@ -797,6 +826,7 @@ impl Engine {
             }
         }
         config.normalize();
+        config.validate()?;
         if config.name.is_none() {
             config.name = Some(format!("{:016x}", fastrand::u64(..)));
         }
@@ -858,6 +888,31 @@ impl Engine {
         }
     }
 
+    fn pause_consumer(
+        &mut self,
+        stream: &str,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<Value, ApiError> {
+        let request: PauseRequest = parse_or_default(payload)?;
+        let until = match request.pause_until {
+            Some(t) if api::parse_rfc3339(&t).is_some() => Some(t),
+            // The zero time, or none, resumes.
+            _ => None,
+        };
+        let router = self.router.clone();
+        let s = self.stream(stream)?;
+        let dir = s.consumer_dir();
+        let c = s
+            .consumers
+            .get_mut(name)
+            .ok_or_else(ApiError::consumer_not_found)?;
+        let reply = c.pause(until);
+        c.save(&dir)?;
+        s.pump_consumer(name, router.as_ref())?;
+        Ok(reply)
+    }
+
     fn consumer_names(&mut self, stream: &str) -> Result<Value, ApiError> {
         let s = self.stream(stream)?;
         let names: Vec<&String> = s.consumers.keys().collect();
@@ -893,7 +948,7 @@ impl Engine {
         let Some(c) = s.consumers.get_mut(name) else {
             return self.status_reply(&reply, "404 Consumer Not Found");
         };
-        c.add_pull(reply, request);
+        c.add_pull(reply, request, router.as_ref());
         if let Err(e) = s.pump_consumer(name, router.as_ref()) {
             error!("Consumer {stream}/{name}: {}", e.description);
         }

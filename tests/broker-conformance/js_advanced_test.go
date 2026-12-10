@@ -405,3 +405,328 @@ func TestJSAdv_WorkQueueConsumerRules(t *testing.T) {
 		t.Fatal("retention was changed from workqueue to limits")
 	}
 }
+
+// pullRaw sends a pull request for a consumer and collects what comes back
+// on its inbox within wait.
+func pullRaw(t *testing.T, nc *nats.Conn, stream, consumer, request string, wait time.Duration) []*nats.Msg {
+	t.Helper()
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if err := nc.PublishRequest(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.%s.%s", stream, consumer), inbox, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	var out []*nats.Msg
+	for {
+		m, err := sub.NextMsg(wait)
+		if err != nil {
+			return out
+		}
+		out = append(out, m)
+		if m.Header.Get("Status") != "" && m.Header.Get("Status") != "100" {
+			return out
+		}
+	}
+}
+
+// status is the status line of a reply, "" for a message.
+func status(m *nats.Msg) string {
+	if m.Header.Get("Status") == "" {
+		return ""
+	}
+	return m.Header.Get("Status") + " " + m.Header.Get("Description")
+}
+
+func lastStatus(t *testing.T, msgs []*nats.Msg) string {
+	t.Helper()
+	if len(msgs) == 0 {
+		t.Fatal("no reply to the pull request")
+	}
+	return status(msgs[len(msgs)-1])
+}
+
+func TestJSAdv_PullRequestLimits(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PRL")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	publishN(t, js, name, 3)
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable: "c", AckPolicy: jetstream.AckExplicitPolicy,
+		MaxRequestBatch: 2, MaxRequestExpires: 5 * time.Second, MaxRequestMaxBytes: 1000, MaxWaiting: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ request, want string }{
+		{`{"batch":3}`, "409 Exceeded MaxRequestBatch of 2"},
+		{`{"batch":1,"expires":9000000000}`, "409 Exceeded MaxRequestExpires of 5s"},
+		{`{"batch":1,"max_bytes":5000}`, "409 Exceeded MaxRequestMaxBytes of 1000"},
+	}
+	for _, tc := range cases {
+		if got := lastStatus(t, pullRaw(t, nc, name, "c", tc.request, time.Second)); got != tc.want {
+			t.Errorf("pull %s: %q, want %q", tc.request, got, tc.want)
+		}
+	}
+
+	// A request that times out with part of its batch says what is left.
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "t", AckPolicy: jetstream.AckExplicitPolicy, DeliverPolicy: jetstream.DeliverLastPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	got := pullRaw(t, nc, name, "t", `{"batch":2,"expires":500000000}`, 3*time.Second)
+	if len(got) != 2 || status(got[0]) != "" || status(got[1]) != "408 Request Timeout" ||
+		got[1].Header.Get("Nats-Pending-Messages") != "1" {
+		t.Fatalf("partial batch: %v", got)
+	}
+
+	// Only max_waiting requests wait at once.
+	inbox := nats.NewInbox()
+	waiting, _ := nc.SubscribeSync(inbox)
+	defer waiting.Unsubscribe()
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "w", AckPolicy: jetstream.AckExplicitPolicy, MaxWaiting: 1, DeliverPolicy: jetstream.DeliverNewPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	nc.PublishRequest(fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.%s.w", name), inbox, []byte(`{"batch":1,"expires":5000000000}`))
+	nc.Flush()
+	if got := lastStatus(t, pullRaw(t, nc, name, "w", `{"batch":1,"expires":5000000000}`, time.Second)); got != "409 Exceeded MaxWaiting" {
+		t.Errorf("second waiting request: %q", got)
+	}
+	// Deleting the consumer ends the request that waits.
+	if err := s.DeleteConsumer(ctx, "w"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := waiting.NextMsg(2 * time.Second)
+	if err != nil || status(m) != "409 Consumer Deleted" {
+		t.Fatalf("waiting request after delete: %v %v", m, err)
+	}
+}
+
+func TestJSAdv_PullMaxBytes(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PMB")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	payload := make([]byte, 100)
+	for i := 0; i < 5; i++ {
+		if _, err := js.Publish(ctx, name, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	got := pullRaw(t, nc, name, "c", `{"batch":5,"max_bytes":300}`, 2*time.Second)
+	if len(got) < 2 || len(got) > 3 || lastStatus(t, got) != "409 Message Size Exceeds MaxBytes" {
+		t.Fatalf("batch of 5 within 300 bytes: %d replies, last %q", len(got), lastStatus(t, got))
+	}
+	// nats.go turns it into the end of a byte-limited fetch.
+	c, _ := s.Consumer(ctx, "c")
+	batch, err := c.FetchBytes(300, jetstream.FetchMaxWait(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for range batch.Messages() {
+		n++
+	}
+	if n == 0 || batch.Error() != nil {
+		t.Fatalf("FetchBytes: %d messages, error %v", n, batch.Error())
+	}
+	if got := lastStatus(t, pullRaw(t, nc, name, "c", `{"batch":1,"max_bytes":10}`, time.Second)); got != "409 Message Size Exceeds MaxBytes" {
+		t.Fatalf("message larger than max_bytes: %q", got)
+	}
+}
+
+func TestJSAdv_PullFromPushConsumer(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PFP")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	if _, err := js.CreateOrUpdatePushConsumer(ctx, name, jetstream.ConsumerConfig{Durable: "p", DeliverSubject: nats.NewInbox(), AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastStatus(t, pullRaw(t, nc, name, "p", `{"batch":1}`, time.Second)); got != "409 Consumer is push based" {
+		t.Fatalf("pull from a push consumer: %q", got)
+	}
+}
+
+func TestJSAdv_PauseConsumer(t *testing.T) {
+	requireTier(t, "js-advanced")
+	js, ctx := newJS(t, connectNATS(t))
+	name := uniq("PAUSE")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	publishN(t, js, name, 2)
+	until := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	c, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckExplicitPolicy, PauseUntil: &until})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.Info(ctx)
+	if err != nil || !info.Paused || info.PauseRemaining <= 0 {
+		t.Fatalf("created paused: %+v %v", info, err)
+	}
+	batch, err := c.Fetch(1, jetstream.FetchMaxWait(500*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for m := range batch.Messages() {
+		t.Fatalf("a paused consumer delivered %q", m.Data())
+	}
+	resp, err := js.ResumeConsumer(ctx, name, "c")
+	if err != nil || resp.Paused {
+		t.Fatalf("resume: %+v %v", resp, err)
+	}
+	if got := fetchAll(t, c, 2); len(got) != 2 {
+		t.Fatalf("after resume got %v", got)
+	}
+	resp, err = js.PauseConsumer(ctx, name, "c", until)
+	if err != nil || !resp.Paused || !resp.PauseUntil.Equal(until) || resp.PauseRemaining <= 0 {
+		t.Fatalf("pause: %+v %v", resp, err)
+	}
+	info, err = c.Info(ctx)
+	if err != nil || !info.Paused || info.Config.PauseUntil == nil || !info.Config.PauseUntil.Equal(until) {
+		t.Fatalf("info while paused: %+v %v", info, err)
+	}
+	resp, err = js.PauseConsumer(ctx, name, "c", time.Now().Add(-time.Hour))
+	if err != nil || resp.Paused {
+		t.Fatalf("pause until a past time: %+v %v", resp, err)
+	}
+	if _, err := js.PauseConsumer(ctx, name, "nope", until); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		t.Fatalf("pause a missing consumer: %v", err)
+	}
+}
+
+// Flow control: the server asks a push subscriber to answer after about
+// 1 MiB, stops at about 2 MiB until it does, and names the request in its
+// heartbeats while stalled.
+func TestJSAdv_PushFlowControl(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("FC")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	payload := make([]byte, 50_000)
+	const total = 100
+	for i := 0; i < total; i++ {
+		js.PublishAsync(name, payload)
+	}
+	select {
+	case <-js.PublishAsyncComplete():
+	case <-time.After(10 * time.Second):
+		t.Fatal("publishes not acknowledged")
+	}
+
+	deliver := nats.NewInbox()
+	type event struct {
+		data    bool
+		fc      string
+		stalled string
+	}
+	events := make(chan event, 1000)
+	sub, err := nc.Subscribe(deliver, func(m *nats.Msg) {
+		switch {
+		case len(m.Data) > 0:
+			events <- event{data: true}
+		case m.Header.Get("Description") == "FlowControl Request":
+			events <- event{fc: m.Reply}
+		case m.Header.Get("Nats-Consumer-Stalled") != "":
+			events <- event{stalled: m.Header.Get("Nats-Consumer-Stalled")}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if _, err := js.CreateOrUpdatePushConsumer(ctx, name, jetstream.ConsumerConfig{
+		Durable: "c", DeliverSubject: deliver, AckPolicy: jetstream.AckNonePolicy,
+		FlowControl: true, IdleHeartbeat: 500 * time.Millisecond,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	received, requests := 0, 0
+	var stalledOn string
+	timeout := time.After(10 * time.Second)
+	for stalledOn == "" {
+		select {
+		case e := <-events:
+			switch {
+			case e.data:
+				received++
+			case e.fc != "":
+				requests++
+			default:
+				stalledOn = e.stalled
+			}
+		case <-timeout:
+			t.Fatalf("no stalled heartbeat; %d messages, %d flow control requests", received, requests)
+		}
+	}
+	if requests != 1 || received == 0 || received >= total {
+		t.Fatalf("stalled after %d of %d messages with %d flow control requests", received, total, requests)
+	}
+	// Answering (here the request named in the heartbeat) lets delivery go on.
+	for received < total {
+		if err := nc.Publish(stalledOn, nil); err != nil {
+			t.Fatal(err)
+		}
+		stalledOn = ""
+		for stalledOn == "" && received < total {
+			select {
+			case e := <-events:
+				switch {
+				case e.data:
+					received++
+				case e.fc != "":
+					stalledOn = e.fc
+				default:
+					stalledOn = e.stalled
+				}
+			case <-timeout:
+				t.Fatalf("delivery did not resume: %d of %d messages", received, total)
+			}
+		}
+	}
+}
+
+// The jetstream push consumer of nats.go answers flow control itself.
+func TestJSAdv_PushConsumerWithFlowControl(t *testing.T) {
+	requireTier(t, "js-advanced")
+	js, ctx := newJS(t, connectNATS(t))
+	name := uniq("FCC")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	payload := make([]byte, 20_000)
+	const total = 300
+	for i := 0; i < total; i++ {
+		js.PublishAsync(name, payload)
+	}
+	<-js.PublishAsyncComplete()
+	c, err := js.CreateOrUpdatePushConsumer(ctx, name, jetstream.ConsumerConfig{
+		Durable: "c", DeliverSubject: nats.NewInbox(), AckPolicy: jetstream.AckExplicitPolicy,
+		FlowControl: true, IdleHeartbeat: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan struct{}, total)
+	cc, err := c.Consume(func(m jetstream.Msg) {
+		m.Ack()
+		got <- struct{}{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Stop()
+	for i := 0; i < total; i++ {
+		select {
+		case <-got:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("received %d of %d messages", i, total)
+		}
+	}
+}

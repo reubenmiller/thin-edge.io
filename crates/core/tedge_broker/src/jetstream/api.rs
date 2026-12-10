@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_DUPLICATE_WINDOW: i64 = 120_000_000_000;
 pub(crate) const DEFAULT_ACK_WAIT: i64 = 30_000_000_000;
 pub(crate) const DEFAULT_MAX_ACK_PENDING: i64 = 1000;
 pub(crate) const DEFAULT_EPHEMERAL_INACTIVE: i64 = 5_000_000_000;
+pub(crate) const DEFAULT_MAX_WAITING: i64 = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamConfig {
@@ -384,6 +385,23 @@ pub(crate) struct ConsumerConfig {
     pub inactive_threshold: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub max_ack_pending: i64,
+    /// Pull requests queued at most
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_waiting: i64,
+    /// Largest `batch` of a pull request
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_batch: i64,
+    /// Longest `expires` of a pull request, nanoseconds
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_expires: i64,
+    /// Largest `max_bytes` of a pull request
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_bytes: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flow_control: bool,
+    /// The consumer delivers nothing until this time
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_until: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -410,6 +428,43 @@ impl ConsumerConfig {
         if self.filter_subject.as_deref() == Some("") {
             self.filter_subject = None;
         }
+        if self.deliver_subject.as_deref() == Some("") {
+            self.deliver_subject = None;
+        }
+        if self.deliver_subject.is_none() && self.max_waiting == 0 {
+            self.max_waiting = DEFAULT_MAX_WAITING;
+        }
+    }
+
+    /// Checks the settings nats-server checks against each other
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let push = self.deliver_subject.is_some();
+        if !push && (self.idle_heartbeat > 0 || self.flow_control) {
+            return Err(ApiError::new(
+                400,
+                10088,
+                "consumer idle heartbeat requires a push based consumer",
+            ));
+        }
+        if self.flow_control && self.idle_heartbeat <= 0 {
+            return Err(ApiError::new(
+                400,
+                10108,
+                "consumer with flow control also needs heartbeats",
+            ));
+        }
+        if push && self.max_waiting > 0 {
+            return Err(ApiError::new(
+                400,
+                10080,
+                "consumer in push mode can not set max waiting",
+            ));
+        }
+        if self.max_waiting < 0 || self.max_batch < 0 || self.max_expires < 0 || self.max_bytes < 0
+        {
+            return Err(ApiError::bad_request("negative pull request limit"));
+        }
+        Ok(())
     }
 
     pub fn is_durable(&self) -> bool {
@@ -443,11 +498,19 @@ pub(crate) struct CreateConsumerRequest {
 #[serde(default)]
 pub(crate) struct PullRequest {
     pub batch: u64,
+    /// Most bytes of messages to deliver; 0 for no limit
+    pub max_bytes: u64,
     /// Nanoseconds
     pub expires: i64,
     pub no_wait: bool,
     /// Nanoseconds
     pub idle_heartbeat: i64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PauseRequest {
+    pub pause_until: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
