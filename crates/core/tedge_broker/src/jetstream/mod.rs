@@ -32,9 +32,11 @@ use api::ApiError;
 use api::CreateConsumerRequest;
 use api::MsgGetRequest;
 use api::PagedRequest;
+use api::PauseRequest;
 use api::PullRequest;
 use api::PurgeRequest;
 use api::StreamConfig;
+use api::StreamInfoRequest;
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
@@ -58,6 +60,8 @@ use tracing::warn;
 
 const API_PREFIX: &[u8] = b"$JS.API.";
 const ACK_PREFIX: &[u8] = b"$JS.ACK.";
+/// Push consumer subscribers answer flow control requests here
+const FC_PREFIX: &[u8] = b"$JS.FC.";
 /// Requests queued for the engine before further ones are dropped and their
 /// publishers get no reply
 ///
@@ -68,6 +72,8 @@ const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
 const PAGE: usize = 256;
+/// Subjects per page of `STREAM.INFO` with `subjects_filter`
+const SUBJECTS_PAGE: usize = 100_000;
 
 /// How the engine reaches subscribers
 pub(crate) trait Router: Send + Sync {
@@ -119,6 +125,7 @@ impl JetStream {
     pub fn claims(&self, subject: &[u8]) -> bool {
         subject.starts_with(API_PREFIX)
             || subject.starts_with(ACK_PREFIX)
+            || subject.starts_with(FC_PREFIX)
             || self.subjects.read().unwrap().has_match(subject)
     }
 
@@ -280,6 +287,7 @@ impl Engine {
     /// Syncs if every publish must be on disk before it is acknowledged,
     /// then sends the held-back acks
     fn commit(&mut self) {
+        self.sync_sources();
         // Buffered appends are written once per batch; the acks go out after.
         for stream in self.streams.values_mut() {
             if let Err(e) = stream.store.flush() {
@@ -295,6 +303,71 @@ impl Engine {
         for (reply, body) in std::mem::take(&mut self.deferred) {
             self.send_bytes(&reply, body);
         }
+    }
+
+    /// Brings mirrors and sourcing streams up to date with their origins
+    fn sync_sources(&mut self) {
+        let mut work = Vec::new();
+        for (name, stream) in &self.streams {
+            for (i, source) in stream.sources.iter().enumerate() {
+                match self.streams.get(&source.config.name) {
+                    Some(origin) if stream.behind(i, origin) => work.push((name.clone(), i)),
+                    Some(_) => {}
+                    None if source.error.is_none() => work.push((name.clone(), i)),
+                    None => {}
+                }
+            }
+        }
+        for (name, index) in work {
+            // Taken out of the map, so that the origin can be borrowed too.
+            let Some(mut stream) = self.streams.remove(&name) else {
+                continue;
+            };
+            let origin_name = stream.sources[index].config.name.clone();
+            match self.streams.get_mut(&origin_name) {
+                Some(origin) => {
+                    if let Err(e) = stream.take_from(index, origin, self.router.as_ref()) {
+                        error!(
+                            "Stream {name} cannot read from {origin_name}: {}",
+                            e.description
+                        );
+                    }
+                }
+                None => stream.origin_missing(index),
+            }
+            self.streams.insert(name, stream);
+        }
+    }
+
+    /// Whether `sources` lead back to `name`, through the mirrors and
+    /// sources of other streams
+    fn has_cycle(&self, name: &str, config: &StreamConfig) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo: Vec<&str> = config
+            .mirror
+            .iter()
+            .chain(&config.sources)
+            .map(|s| s.name.as_str())
+            .collect();
+        while let Some(next) = todo.pop() {
+            if next == name {
+                return true;
+            }
+            if !seen.insert(next) {
+                continue;
+            }
+            if let Some(stream) = self.streams.get(next) {
+                todo.extend(
+                    stream
+                        .config
+                        .mirror
+                        .iter()
+                        .chain(&stream.config.sources)
+                        .map(|s| s.name.as_str()),
+                );
+            }
+        }
+        false
     }
 
     /// Syncs every stream and waits for the disk
@@ -317,8 +390,11 @@ impl Engine {
         for stream in self.streams.values_mut() {
             match stream.store.take_sync_work() {
                 Ok(Some(work)) => {
-                    if syncer.send(work).is_err() {
+                    if let Err(mpsc::SendError(work)) = syncer.send(work) {
                         error!("JetStream sync thread has stopped");
+                        if let Err(e) = work.run() {
+                            error!("Failed to sync stream {}: {e}", stream.name);
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -335,8 +411,9 @@ impl Engine {
         {
             self.sync_in_background();
         }
+        let sync_on_demand = self.syncer.is_none();
         for stream in self.streams.values_mut() {
-            if let Err(e) = stream.tick(self.router.as_ref()) {
+            if let Err(e) = stream.tick(self.router.as_ref(), sync_on_demand) {
                 error!("Stream {}: {}", stream.name, e.description);
             }
         }
@@ -348,6 +425,8 @@ impl Engine {
             self.api(&api, msg);
         } else if msg.subject.starts_with(ACK_PREFIX) {
             self.ack(msg);
+        } else if msg.subject.starts_with(FC_PREFIX) {
+            self.flow_control_reply(&msg.subject);
         } else {
             self.publish(msg);
         }
@@ -385,9 +464,14 @@ impl Engine {
                 )
                 .into()
             }
-            Err(e) => serde_json::to_vec(&e.to_json("pub_ack_response"))
-                .unwrap_or_default()
-                .into(),
+            // nats-server answers a refused publish with the error, the
+            // stream and sequence 0.
+            Err(e) => format!(
+                "{{\"error\":{},\"stream\":{},\"seq\":0}}",
+                e.error_json(),
+                stream.json_name
+            )
+            .into(),
         };
         self.deferred.push((reply, body));
     }
@@ -433,6 +517,25 @@ impl Engine {
         }
     }
 
+    /// `$JS.FC.<stream>.<consumer>.<n>`
+    fn flow_control_reply(&mut self, subject: &[u8]) {
+        let text = String::from_utf8_lossy(subject);
+        let tokens: Vec<&str> = text.split('.').collect();
+        let [_, _, stream, consumer, _] = tokens.as_slice() else {
+            return;
+        };
+        let router = self.router.clone();
+        let Some(s) = self.streams.get_mut(*stream) else {
+            return;
+        };
+        if let Some(c) = s.consumers.get_mut(*consumer) {
+            c.flow_control_reply(subject);
+        }
+        if let Err(e) = s.pump_consumer(consumer, router.as_ref()) {
+            error!("Consumer {stream}/{consumer}: {}", e.description);
+        }
+    }
+
     fn api(&mut self, api: &str, msg: Message) {
         self.api_total += 1;
         let Some(reply) = msg.reply.clone() else {
@@ -449,7 +552,9 @@ impl Engine {
                 "stream_update_response",
                 self.update_stream(name, &msg.payload),
             ),
-            ["STREAM", "INFO", name] => ("stream_info_response", self.stream_info(name)),
+            ["STREAM", "INFO", name] => {
+                ("stream_info_response", self.stream_info(name, &msg.payload))
+            }
             ["STREAM", "DELETE", name] => ("stream_delete_response", self.delete_stream(name)),
             ["STREAM", "PURGE", name] => (
                 "stream_purge_response",
@@ -487,6 +592,10 @@ impl Engine {
                 ("consumer_names_response", self.consumer_names(stream))
             }
             ["CONSUMER", "LIST", stream] => ("consumer_list_response", self.consumer_list(stream)),
+            ["CONSUMER", "PAUSE", stream, name] => (
+                "consumer_pause_response",
+                self.pause_consumer(stream, name, &msg.payload),
+            ),
             ["CONSUMER", "MSG", "NEXT", stream, name] => {
                 self.pull(stream, name, &msg.payload, reply);
                 return;
@@ -537,6 +646,8 @@ impl Engine {
         json!({
             "memory": 0,
             "storage": storage,
+            "reserved_memory": 0,
+            "reserved_storage": 0,
             "streams": self.streams.len(),
             "consumers": consumers,
             "limits": {
@@ -567,6 +678,10 @@ impl Engine {
         }
         config.normalize();
         config.check_storage()?;
+        config.validate(None)?;
+        if self.has_cycle(name, &config) {
+            return Err(ApiError::detected_cycle());
+        }
         if let Some(existing) = self.streams.get_mut(name) {
             let same =
                 serde_json::to_value(&existing.config).ok() == serde_json::to_value(&config).ok();
@@ -583,13 +698,26 @@ impl Engine {
         self.check_overlap(name, &config.subjects)?;
         let stream = Stream::create(self.dir.join(name), config)?;
         self.add_stream(stream);
+        // A new mirror or source catches up before its info is sent.
+        self.sync_sources();
         self.stream(name)?.info()
     }
 
     fn update_stream(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let mut config: StreamConfig = parse(payload)?;
+        if config.name != name {
+            return Err(ApiError::new(
+                400,
+                10056,
+                "stream name in subject does not match request",
+            ));
+        }
         config.normalize();
         config.check_storage()?;
+        config.validate(Some(&self.stream(name)?.config))?;
+        if self.has_cycle(name, &config) {
+            return Err(ApiError::detected_cycle());
+        }
         self.check_overlap(name, &config.subjects)?;
         let subjects = config.subjects.clone();
         self.stream(name)?.update(config)?;
@@ -620,8 +748,28 @@ impl Engine {
         Ok(())
     }
 
-    fn stream_info(&mut self, name: &str) -> Result<Value, ApiError> {
-        self.stream(name)?.info()
+    fn stream_info(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
+        let request: StreamInfoRequest = parse_or_default(payload)?;
+        let stream = self.stream(name)?;
+        let mut info = stream.info()?;
+        if let Some(filter) = request.subjects_filter.filter(|f| !f.is_empty()) {
+            // Messages per subject, paged as nats-server pages them.
+            let counts = stream.subject_counts(filter.as_bytes())?;
+            let total = counts.len();
+            let page: serde_json::Map<String, Value> = counts
+                .into_iter()
+                .skip(request.offset)
+                .take(SUBJECTS_PAGE)
+                .map(|(subject, n)| (subject, json!(n)))
+                .collect();
+            if !page.is_empty() {
+                info["state"]["subjects"] = Value::Object(page);
+            }
+            info["total"] = json!(total);
+            info["offset"] = json!(request.offset);
+            info["limit"] = json!(SUBJECTS_PAGE);
+        }
+        Ok(info)
     }
 
     fn delete_stream(&mut self, name: &str) -> Result<Value, ApiError> {
@@ -636,7 +784,7 @@ impl Engine {
 
     fn purge_stream(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let request: PurgeRequest = parse_or_default(payload)?;
-        let purged = self.stream(name)?.purge(request.filter.as_deref())?;
+        let purged = self.stream(name)?.purge(&request)?;
         Ok(json!({"success": true, "purged": purged}))
     }
 
@@ -666,32 +814,53 @@ impl Engine {
 
     fn stream_list(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let request: PagedRequest = parse_or_default(payload)?;
-        let total = self.streams.len();
+        let matching: Vec<&mut Stream> = self
+            .streams
+            .values_mut()
+            .filter(|stream| match &request.subject {
+                Some(subject) => stream
+                    .config
+                    .subjects
+                    .iter()
+                    .any(|s| api::subjects_overlap(s.as_bytes(), subject.as_bytes())),
+                None => true,
+            })
+            .collect();
+        let total = matching.len();
         let mut infos = Vec::new();
-        for stream in self.streams.values_mut().skip(request.offset).take(PAGE) {
+        for stream in matching.into_iter().skip(request.offset).take(PAGE) {
             infos.push(stream.info()?);
         }
         Ok(json!({"total": total, "offset": request.offset, "limit": PAGE, "streams": infos}))
     }
 
+    /// The one message a `STREAM.MSG.GET` or a single `DIRECT.GET` asks
+    /// for: by sequence (or time), the next on a subject, or the last on one
     fn find_message(
         &mut self,
         name: &str,
         request: &MsgGetRequest,
     ) -> Result<crate::store::StoredMessage, ApiError> {
         let stream = self.stream(name)?;
-        let found = match (&request.last_by_subj, &request.next_by_subj) {
-            (Some(subject), _) => stream.last_for_subject(subject.as_bytes())?,
-            (None, Some(filter)) => {
-                stream.next_for_subject(request.seq.max(1), filter.as_bytes())?
-            }
-            (None, None) => stream.store.get(request.seq)?,
+        let seq = match request.start_time {
+            Some(time) => stream.seq_at_time(time)?,
+            None => request.seq,
+        };
+        let found = match (&request.next_by_subj, &request.last_by_subj) {
+            (Some(filter), _) => stream.next_for_subject(seq.max(1), filter.as_bytes())?,
+            (None, _) if seq > 0 => stream.store.get(seq)?,
+            (None, Some(subject)) => stream.last_matching(subject.as_bytes())?,
+            (None, None) => None,
         };
         found.ok_or_else(ApiError::message_not_found)
     }
 
     fn msg_get(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let request: MsgGetRequest = parse(payload)?;
+        self.stream(name)?;
+        if request.msg_get_conflict() {
+            return Err(ApiError::new(400, 10003, "bad request"));
+        }
         let msg = self.find_message(name, &request)?;
         let mut message = json!({
             "subject": String::from_utf8_lossy(&msg.subject),
@@ -701,60 +870,292 @@ impl Engine {
         if !msg.payload.is_empty() {
             message["data"] = json!(BASE64_STANDARD.encode(&msg.payload));
         }
-        if let Some(h) = &msg.headers {
+        if let (Some(h), false) = (&msg.headers, request.no_hdr) {
             message["hdrs"] = json!(BASE64_STANDARD.encode(h));
         }
         Ok(json!({"message": message}))
     }
 
     fn msg_delete(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
-        let request: MsgGetRequest = parse(payload)?;
-        if self.stream(name)?.delete_message(request.seq)? {
-            Ok(json!({"success": true}))
+        let request: MsgGetRequest = parse_or_default(payload)?;
+        if request.seq == 0 {
+            return Err(ApiError::new(400, 10003, "bad request"));
+        }
+        let stream = self.stream(name)?;
+        if stream.delete_message(request.seq)? {
+            return Ok(json!({"success": true}));
+        }
+        if request.seq > stream.store.state().last_seq {
+            Err(ApiError::new(500, 10057, "stream store EOF"))
         } else {
-            Err(ApiError::message_not_found())
+            Err(ApiError::new(
+                400,
+                10043,
+                format!("sequence {} not found", request.seq),
+            ))
         }
     }
 
-    /// Direct get answers with the message itself, its metadata in headers
+    /// Direct get answers with the message itself, its metadata in headers;
+    /// a batch or `multi_last` request gets several, then `204 EOB`
     fn direct_get(&mut self, name: &str, last_by_subject: &str, payload: &[u8], reply: &Bytes) {
-        let request = if last_by_subject.is_empty() {
-            parse::<MsgGetRequest>(payload)
-        } else {
-            Ok(MsgGetRequest {
-                last_by_subj: Some(last_by_subject.to_string()),
-                ..MsgGetRequest::default()
-            })
-        };
-        let found = request.and_then(|r| self.find_message(name, &r));
-        let (headers, payload) = match found {
-            Ok(msg) => {
-                let mut h = format!(
-                    "NATS/1.0\r\nNats-Stream: {name}\r\nNats-Subject: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\n",
-                    String::from_utf8_lossy(&msg.subject),
-                    msg.seq,
-                    rfc3339(msg.timestamp),
-                )
-                .into_bytes();
-                if let Some(orig) = &msg.headers {
-                    h.extend_from_slice(header_lines(orig));
+        let allowed = self
+            .streams
+            .get(name)
+            .is_some_and(|s| s.config.allow_direct || s.config.mirror_direct);
+        if !allowed {
+            // nats-server has no responder for such a stream.
+            return self.status_reply(reply, "503");
+        }
+        let empty = payload.iter().all(u8::is_ascii_whitespace);
+        let request = if !last_by_subject.is_empty() {
+            let request = if empty {
+                MsgGetRequest::default()
+            } else {
+                match serde_json::from_slice::<MsgGetRequest>(payload) {
+                    Ok(r) => r,
+                    Err(_) => return self.status_reply(reply, "408 Malformed Request"),
                 }
-                h.extend_from_slice(b"\r\n");
-                (Bytes::from(h), msg.payload)
+            };
+            // The subject says what to get; the body may only add `no_hdr`.
+            if !request.is_empty()
+                || request.batch != 0
+                || request.up_to_seq != 0
+                || request.up_to_time.is_some()
+            {
+                return self.status_reply(reply, "408 Bad Request");
             }
-            Err(e) if e.code == 404 => (status_headers("404 Message Not Found", &[]), Bytes::new()),
-            Err(e) => (
-                status_headers(&format!("{} {}", e.code, e.description), &[]),
-                Bytes::new(),
-            ),
+            MsgGetRequest {
+                last_by_subj: Some(last_by_subject.to_string()),
+                ..request
+            }
+        } else if empty {
+            return self.status_reply(reply, "408 Empty Request");
+        } else {
+            match serde_json::from_slice::<MsgGetRequest>(payload) {
+                Ok(r) if r.is_empty() => return self.status_reply(reply, "408 Empty Request"),
+                Ok(r) if r.direct_conflict() => return self.status_reply(reply, "408 Bad Request"),
+                Ok(r) => r,
+                Err(_) => return self.status_reply(reply, "408 Malformed Request"),
+            }
         };
+        let result = if request.multi_last.is_empty() {
+            self.direct_messages(name, &request, reply)
+        } else {
+            self.direct_multi_last(name, &request, reply)
+        };
+        if let Err(e) = result {
+            error!("Direct get from {name}: {}", e.description);
+            self.status_reply(reply, &format!("500 {}", e.description));
+        }
+    }
+
+    /// Direct get of one message, or of a batch from a sequence or time,
+    /// on any subject or the subjects matching `next_by_subj`
+    ///
+    /// Messages are sent as they are read, so memory use does not grow with
+    /// the batch; `max_bytes` (64 MiB by default, as nats-server's
+    /// `max_pending`) ends the batch early.
+    fn direct_messages(
+        &mut self,
+        name: &str,
+        request: &MsgGetRequest,
+        reply: &Bytes,
+    ) -> Result<(), ApiError> {
+        let stream = self.stream(name)?;
+        let mut seq = match request.start_time {
+            Some(time) => stream.seq_at_time(time)?,
+            None => request.seq,
+        };
+        let filter = request
+            .next_by_subj
+            .as_deref()
+            .filter(|f| *f != ">")
+            .map(str::as_bytes);
+        let is_batch = request.batch != 0;
+        let batch = if is_batch { request.batch } else { 1 };
+        let mut pending = if is_batch {
+            stream.count_pending(seq, filter)?
+        } else {
+            0
+        };
+        let max_bytes = direct_max_bytes(request.max_bytes);
+        let mut sent_bytes = 0;
+        let mut last = 0;
+        let mut i = 0;
+        while i < batch {
+            let stream = self.stream(name)?;
+            let found = if request.next_by_subj.is_some() {
+                stream.next_for_subject(seq.max(1), filter.unwrap_or(b">"))?
+            } else if seq > 0 {
+                if i == 0 && !is_batch {
+                    stream.store.get(seq)?
+                } else {
+                    stream.store.next_from(seq)?
+                }
+            } else {
+                match &request.last_by_subj {
+                    Some(subject) => stream.last_matching(subject.as_bytes())?,
+                    None => None,
+                }
+            };
+            let Some(msg) = found else {
+                if i > 0 {
+                    break;
+                }
+                self.status_reply(reply, "404 Message Not Found");
+                return Ok(());
+            };
+            seq = msg.seq + 1;
+            let extra = if is_batch {
+                pending = pending.saturating_sub(1);
+                vec![
+                    ("Nats-Num-Pending", pending.to_string()),
+                    ("Nats-Last-Sequence", last.to_string()),
+                ]
+            } else {
+                vec![]
+            };
+            self.send_direct(reply, name, &msg, &extra, request.no_hdr);
+            last = msg.seq;
+            sent_bytes += direct_size(&msg);
+            if sent_bytes >= max_bytes {
+                break;
+            }
+            i += 1;
+        }
+        if is_batch {
+            self.status_reply_with(
+                reply,
+                "204 EOB",
+                &[
+                    ("Nats-Num-Pending", pending.to_string()),
+                    ("Nats-Last-Sequence", last.to_string()),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    /// Direct get of the newest message on each subject matching
+    /// `multi_last`, in sequence order
+    ///
+    /// Like nats-server, it answers `413 Too Many Results` when more than
+    /// [`MULTI_LAST_LIMIT`] subjects match, which also bounds the memory it
+    /// takes.
+    fn direct_multi_last(
+        &mut self,
+        name: &str,
+        request: &MsgGetRequest,
+        reply: &Bytes,
+    ) -> Result<(), ApiError> {
+        let stream = self.stream(name)?;
+        let state = stream.store.state();
+        let mut up_to = request.up_to_seq;
+        if let Some(time) = request.up_to_time {
+            up_to = stream.seq_at_time(time)?;
+            if up_to <= state.first_seq {
+                self.status_reply(reply, "404 No Results");
+                return Ok(());
+            }
+            up_to -= 1;
+        }
+        if up_to == 0 {
+            up_to = state.last_seq;
+        }
+        let Some(seqs) = stream.last_seqs(&request.multi_last, up_to, MULTI_LAST_LIMIT)? else {
+            self.status_reply(reply, "413 Too Many Results");
+            return Ok(());
+        };
+        if seqs.is_empty() {
+            self.status_reply(reply, "404 No Results");
+            return Ok(());
+        }
+        let max_bytes = direct_max_bytes(request.max_bytes);
+        let mut pending = seqs.len() as u64;
+        let (mut last, mut sent, mut sent_bytes) = (0, 0, 0);
+        for seq in seqs {
+            pending -= 1;
+            if seq < request.seq {
+                continue;
+            }
+            let Some(msg) = self.stream(name)?.store.get(seq)? else {
+                self.status_reply(reply, "404 Message Not Found");
+                return Ok(());
+            };
+            self.send_direct(
+                reply,
+                name,
+                &msg,
+                &[
+                    ("Nats-Num-Pending", pending.to_string()),
+                    ("Nats-Last-Sequence", last.to_string()),
+                ],
+                false,
+            );
+            last = seq;
+            sent_bytes += direct_size(&msg);
+            if sent_bytes >= max_bytes {
+                break;
+            }
+            sent += 1;
+            if request.batch > 0 && sent >= request.batch {
+                break;
+            }
+        }
+        self.status_reply_with(
+            reply,
+            "204 EOB",
+            &[
+                ("Nats-Num-Pending", pending.to_string()),
+                ("Nats-Last-Sequence", last.to_string()),
+                ("Nats-UpTo-Sequence", up_to.to_string()),
+            ],
+        );
+        Ok(())
+    }
+
+    fn send_direct(
+        &self,
+        reply: &Bytes,
+        stream: &str,
+        msg: &crate::store::StoredMessage,
+        extra: &[(&str, String)],
+        no_headers: bool,
+    ) {
+        if no_headers {
+            self.router.route(
+                reply,
+                Message {
+                    subject: reply.clone(),
+                    reply: None,
+                    headers: None,
+                    payload: msg.payload.clone(),
+                },
+            );
+            return;
+        }
+        let mut h = format!(
+            "NATS/1.0\r\nNats-Stream: {stream}\r\nNats-Subject: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\n",
+            String::from_utf8_lossy(&msg.subject),
+            msg.seq,
+            rfc3339(msg.timestamp),
+        );
+        for (key, value) in extra {
+            h.push_str(&format!("{key}: {value}\r\n"));
+        }
+        let mut h = h.into_bytes();
+        if let Some(orig) = &msg.headers {
+            h.extend_from_slice(header_lines(orig));
+        }
+        h.extend_from_slice(b"\r\n");
         self.router.route(
             reply,
             Message {
                 subject: reply.clone(),
                 reply: None,
-                headers: Some(headers),
-                payload,
+                headers: Some(Bytes::from(h)),
+                payload: msg.payload.clone(),
             },
         );
     }
@@ -773,6 +1174,7 @@ impl Engine {
             }
         }
         config.normalize();
+        config.validate()?;
         if config.name.is_none() {
             config.name = Some(format!("{:016x}", fastrand::u64(..)));
         }
@@ -781,20 +1183,6 @@ impl Engine {
             return Err(ApiError::new(400, 10103, "invalid consumer name"));
         }
         let s = self.stream(stream)?;
-        for filter in config.filter_subject.iter().chain(&config.filter_subjects) {
-            let overlaps = s
-                .config
-                .subjects
-                .iter()
-                .any(|subject| api::subjects_overlap(filter.as_bytes(), subject.as_bytes()));
-            if !overlaps {
-                return Err(ApiError::new(
-                    400,
-                    10093,
-                    "consumer filter subject is not a valid subset of the interest subjects",
-                ));
-            }
-        }
         let exists = s.consumers.contains_key(&consumer_name);
         match request.action.as_str() {
             "create" if exists => return Err(ApiError::new(400, 10148, "consumer already exists")),
@@ -806,12 +1194,11 @@ impl Engine {
         let router = self.router.clone();
         let s = self.stream(stream)?;
         s.add_consumer(config)?;
-        let name = s.name.clone();
-        let Some(c) = s.consumers.get_mut(&consumer_name) else {
+        s.pump_consumer(&consumer_name, router.as_ref())?;
+        let Some(c) = s.consumers.get(&consumer_name) else {
             return Err(ApiError::consumer_not_found());
         };
-        c.pump(&name, &mut s.store, router.as_ref())?;
-        Ok(c.info(&name, &s.store))
+        Ok(c.info(&s.name, &s.store))
     }
 
     fn consumer_info(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
@@ -824,11 +1211,40 @@ impl Engine {
     }
 
     fn delete_consumer(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
-        if self.stream(stream)?.delete_consumer(name)? {
+        let router = self.router.clone();
+        if self
+            .stream(stream)?
+            .delete_consumer(name, router.as_ref())?
+        {
             Ok(json!({"success": true}))
         } else {
             Err(ApiError::consumer_not_found())
         }
+    }
+
+    fn pause_consumer(
+        &mut self,
+        stream: &str,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<Value, ApiError> {
+        let request: PauseRequest = parse_or_default(payload)?;
+        let until = match request.pause_until {
+            Some(t) if api::parse_rfc3339(&t).is_some() => Some(t),
+            // The zero time, or none, resumes.
+            _ => None,
+        };
+        let router = self.router.clone();
+        let s = self.stream(stream)?;
+        let dir = s.consumer_dir();
+        let c = s
+            .consumers
+            .get_mut(name)
+            .ok_or_else(ApiError::consumer_not_found)?;
+        let reply = c.pause(until);
+        c.save(&dir)?;
+        s.pump_consumer(name, router.as_ref())?;
+        Ok(reply)
     }
 
     fn consumer_names(&mut self, stream: &str) -> Result<Value, ApiError> {
@@ -866,23 +1282,48 @@ impl Engine {
         let Some(c) = s.consumers.get_mut(name) else {
             return self.status_reply(&reply, "404 Consumer Not Found");
         };
-        c.add_pull(reply, request);
-        if let Err(e) = c.pump(&s.name, &mut s.store, router.as_ref()) {
+        c.add_pull(reply, request, router.as_ref());
+        if let Err(e) = s.pump_consumer(name, router.as_ref()) {
             error!("Consumer {stream}/{name}: {}", e.description);
         }
     }
 
     fn status_reply(&self, reply: &Bytes, status: &str) {
+        self.status_reply_with(reply, status, &[]);
+    }
+
+    fn status_reply_with(&self, reply: &Bytes, status: &str, extra: &[(&str, String)]) {
         self.router.route(
             reply,
             Message {
                 subject: reply.clone(),
                 reply: None,
-                headers: Some(status_headers(status, &[])),
+                headers: Some(status_headers(status, extra)),
                 payload: Bytes::new(),
             },
         );
     }
+}
+
+/// Most subjects a `multi_last` direct get answers, as nats-server
+const MULTI_LAST_LIMIT: usize = 1024;
+
+/// What a direct get batch sends before it stops, unless the request says:
+/// nats-server's default `max_pending`
+const DIRECT_MAX_BYTES: i64 = 64 * 1024 * 1024;
+
+fn direct_max_bytes(requested: i64) -> i64 {
+    if requested == 0 {
+        DIRECT_MAX_BYTES
+    } else {
+        requested
+    }
+}
+
+/// The size a direct get batch counts against `max_bytes`, as nats-server
+fn direct_size(msg: &crate::store::StoredMessage) -> i64 {
+    let headers = msg.headers.as_ref().map_or(0, Bytes::len);
+    (msg.subject.len() + headers + msg.payload.len()) as i64
 }
 
 fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ApiError> {

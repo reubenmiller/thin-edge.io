@@ -526,3 +526,145 @@ fn appends_fail_once_sequence_numbers_run_out() {
         Err(StoreError::SequencesExhausted { .. })
     ));
 }
+
+#[test]
+fn purge_before_removes_older_messages_and_survives_reopening() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=20 {
+        append(&mut store, "s", &format!("m{i}"));
+    }
+    store.delete(3).unwrap();
+    assert_eq!(store.purge_before(10).unwrap(), 8);
+    assert_eq!(store.state().first_seq, 10);
+    assert_eq!(store.state().msgs, 11);
+    assert_eq!(store.purge_before(5).unwrap(), 0);
+    drop(store);
+    let mut store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 10);
+    assert_eq!(
+        payloads(&mut store).first().map(String::as_str),
+        Some("m10")
+    );
+    assert_eq!(store.purge_before(100).unwrap(), 11);
+    assert_eq!(store.state().first_seq, 21);
+}
+
+#[test]
+fn purge_to_continues_numbering_further_on() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "s", "a");
+    store.purge_to(50).unwrap();
+    assert_eq!(append(&mut store, "s", "b"), 50);
+    drop(store);
+    let mut store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 50);
+    assert_eq!(append(&mut store, "s", "c"), 51);
+}
+
+#[test]
+fn skipped_sequences_are_a_gap_that_reads_and_limits_step_over() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "a", "1");
+    append(&mut store, "b", "2");
+    store.skip_to(1_000_000).unwrap();
+    assert_eq!(append(&mut store, "a", "3"), 1_000_000);
+    assert_eq!(store.state().msgs, 3);
+    assert_eq!(store.num_deleted(), 1_000_000 - 3);
+    assert!(store.contains(2) && !store.contains(3) && store.contains(1_000_000));
+    assert_eq!(store.next_from(3).unwrap().unwrap().seq, 1_000_000);
+    assert_eq!(store.last_for_subject(b"b").unwrap().unwrap().seq, 2);
+    assert!(!store.delete(500).unwrap());
+    drop(store);
+
+    let mut store = t.open(small_segments());
+    assert_eq!(payloads(&mut store), vec!["1", "2", "3"]);
+    assert_eq!(append(&mut store, "a", "4"), 1_000_001);
+    // Removing the oldest steps over the gap.
+    store
+        .reconfigure(StoreConfig {
+            max_msgs: Some(2),
+            ..small_segments()
+        })
+        .unwrap();
+    assert_eq!(store.state().first_seq, 1_000_000);
+    assert_eq!(payloads(&mut store), vec!["3", "4"]);
+}
+
+#[test]
+fn a_skipped_message_takes_a_sequence_and_stores_nothing() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    assert_eq!(store.skip_msg(now_nanos()).unwrap(), 1);
+    assert_eq!(append(&mut store, "s", "x"), 2);
+    assert_eq!(store.state().msgs, 1);
+    assert_eq!(store.state().first_seq, 2);
+    drop(store);
+    let store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 2);
+    assert_eq!(store.state().last_seq, 2);
+}
+
+#[test]
+fn count_from_counts_stored_messages_across_gaps_and_deletes() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 0..20 {
+        append(&mut store, "s", &format!("message {i:02}"));
+    }
+    store.delete(5).unwrap();
+    store.delete(12).unwrap();
+    store.skip_to(31).unwrap();
+    for i in 0..3 {
+        append(&mut store, "s", &format!("late {i}"));
+    }
+    store.purge_before(3).unwrap();
+    let counted = |store: &mut StreamStore, from: u64| {
+        let mut n = 0;
+        let mut seq = from;
+        while let Some(m) = store.next_from(seq).unwrap() {
+            n += 1;
+            seq = m.seq + 1;
+        }
+        n
+    };
+    for from in [0, 1, 3, 4, 5, 6, 12, 13, 20, 21, 25, 31, 33, 34, 99] {
+        assert_eq!(
+            store.count_from(from),
+            counted(&mut store, from),
+            "from {from}"
+        );
+    }
+}
+
+#[test]
+fn sync_marks_are_reached_only_when_every_earlier_sync_is_done() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    let clean = store.sync_mark();
+    assert!(store.is_synced(clean));
+
+    append(&mut store, "s", "1");
+    let first = store.sync_mark();
+    assert!(!store.is_synced(first));
+    let work1 = store.take_sync_work().unwrap().expect("something to sync");
+    assert_eq!(store.sync_mark(), first);
+
+    append(&mut store, "s", "2");
+    let second = store.sync_mark();
+    let work2 = store.take_sync_work().unwrap().expect("something to sync");
+
+    // The later sync finishing first does not cover the earlier writes.
+    work2.run().unwrap();
+    assert!(!store.is_synced(first));
+    assert!(!store.is_synced(second));
+    work1.run().unwrap();
+    assert!(store.is_synced(first));
+    assert!(store.is_synced(second));
+
+    // Nothing written since: nothing to wait for.
+    assert!(store.take_sync_work().unwrap().is_none());
+    assert!(store.is_synced(store.sync_mark()));
+}

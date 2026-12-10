@@ -18,11 +18,12 @@ pub(crate) const DEFAULT_DUPLICATE_WINDOW: i64 = 120_000_000_000;
 pub(crate) const DEFAULT_ACK_WAIT: i64 = 30_000_000_000;
 pub(crate) const DEFAULT_MAX_ACK_PENDING: i64 = 1000;
 pub(crate) const DEFAULT_EPHEMERAL_INACTIVE: i64 = 5_000_000_000;
+pub(crate) const DEFAULT_MAX_WAITING: i64 = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamConfig {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<String>,
     #[serde(default = "limits")]
     pub retention: String,
@@ -50,14 +51,241 @@ pub(crate) struct StreamConfig {
     pub duplicate_window: i64,
     #[serde(default)]
     pub allow_direct: bool,
+    #[serde(default)]
+    pub mirror_direct: bool,
+    #[serde(default)]
+    pub sealed: bool,
+    #[serde(default)]
+    pub deny_delete: bool,
+    #[serde(default)]
+    pub deny_purge: bool,
+    #[serde(default)]
+    pub allow_rollup_hdrs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discard_new_per_subject: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<SourceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Settings of nats-server streams that change what is stored or delivered,
+/// and that this broker does not implement: a stream asking for one is
+/// refused rather than created without it
+const UNSUPPORTED_STREAM_SETTINGS: &[(&str, &str)] = &[
+    ("subject_transform", "stream subject transforms"),
+    ("republish", "republish"),
+    ("allow_msg_ttl", "per-message TTL"),
+    ("subject_delete_marker_ttl", "subject delete markers"),
+    ("allow_msg_counter", "counters"),
+    ("allow_atomic", "atomic batch publish"),
+    ("allow_msg_schedules", "message schedules"),
+];
+
+/// Where a mirror or a source takes its messages from
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SourceConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub opt_start_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_start_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_transforms: Vec<SubjectTransform>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SubjectTransform {
+    pub src: String,
+    pub dest: String,
+}
+
+impl SourceConfig {
+    /// Identifies a source among the sources of a stream, as nats-server
+    /// does: the same stream may be sourced twice with different filters
+    pub fn key(&self) -> String {
+        let (filter, dest) = self.filter_and_dest();
+        format!("{} {filter} {dest}", self.name)
+    }
+
+    /// The filter and destination written in `Nats-Stream-Source`; several
+    /// transforms are joined with form feeds, as nats-server joins them
+    pub fn filter_and_dest(&self) -> (String, String) {
+        let or_all = |s: &str| {
+            if s.is_empty() {
+                ">".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        if self.subject_transforms.is_empty() {
+            return (
+                or_all(self.filter_subject.as_deref().unwrap_or_default()),
+                ">".into(),
+            );
+        }
+        let join = |f: fn(&SubjectTransform) -> &str| {
+            self.subject_transforms
+                .iter()
+                .map(|t| or_all(f(t)))
+                .collect::<Vec<_>>()
+                .join("\x0c")
+        };
+        (join(|t| &t.src), join(|t| &t.dest))
+    }
+
+    /// The subjects taken from the origin and what they become
+    pub fn mappings(&self) -> Result<Vec<SubjectMapping>, ApiError> {
+        if self.subject_transforms.is_empty() {
+            let filter = self.filter_subject.as_deref().unwrap_or(">");
+            return Ok(vec![SubjectMapping::new(filter, ">")?]);
+        }
+        self.subject_transforms
+            .iter()
+            .map(|t| SubjectMapping::new(&t.src, &t.dest))
+            .collect()
+    }
+}
+
+/// A subject transform of a source, as nats-server applies them: `src` may
+/// hold wildcards, which `dest` refers to as `{{wildcard(n)}}` or `$n`
+#[derive(Debug, Clone)]
+pub(crate) struct SubjectMapping {
+    src: Vec<String>,
+    dest: Vec<DestToken>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DestToken {
+    Literal(String),
+    Wildcard(usize),
+    /// `>` copied from the source
+    Rest,
+}
+
+impl SubjectMapping {
+    pub fn new(src: &str, dest: &str) -> Result<Self, ApiError> {
+        let invalid = |why: &str| {
+            ApiError::new(
+                400,
+                10092,
+                format!("invalid subject transform {src:?} -> {dest:?}: {why}"),
+            )
+        };
+        let src_tokens: Vec<String> = if src.is_empty() { ">" } else { src }
+            .split('.')
+            .map(str::to_string)
+            .collect();
+        if src_tokens.iter().any(String::is_empty) {
+            return Err(invalid("empty token"));
+        }
+        let wildcards = src_tokens.iter().filter(|t| *t == "*").count();
+        let src_has_rest = src_tokens.last().is_some_and(|t| t == ">");
+        let mut out = Vec::new();
+        if dest.is_empty() || dest == ">" {
+            // Filters only; the subject stays as it is.
+            return Ok(SubjectMapping {
+                src: src_tokens,
+                dest: vec![DestToken::Rest],
+            });
+        }
+        for token in dest.split('.') {
+            let token = token.trim();
+            let index = if let Some(n) = token
+                .strip_prefix('$')
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(n)
+            } else {
+                token
+                    .strip_prefix("{{")
+                    .and_then(|t| t.strip_suffix("}}"))
+                    .map(|t| t.trim())
+                    .map(|t| {
+                        t.strip_prefix("wildcard(")
+                            .or_else(|| t.strip_prefix("Wildcard("))
+                            .and_then(|t| t.strip_suffix(')'))
+                            .ok_or_else(|| invalid("only the wildcard() function is supported"))
+                    })
+                    .transpose()?
+            };
+            match index {
+                Some(n) => {
+                    let n: usize = n
+                        .trim()
+                        .parse()
+                        .map_err(|_| invalid("bad wildcard index"))?;
+                    if n == 0 || n > wildcards {
+                        return Err(invalid("wildcard index out of range"));
+                    }
+                    out.push(DestToken::Wildcard(n));
+                }
+                None if token == ">" => {
+                    if !src_has_rest {
+                        return Err(invalid("'>' in the destination needs '>' in the source"));
+                    }
+                    out.push(DestToken::Rest);
+                }
+                None if token == "*" || token.is_empty() => {
+                    return Err(invalid("the destination can not contain '*'"));
+                }
+                None => out.push(DestToken::Literal(token.to_string())),
+            }
+        }
+        Ok(SubjectMapping {
+            src: src_tokens,
+            dest: out,
+        })
+    }
+
+    /// The transformed subject, or `None` if `subject` does not match the source
+    pub fn apply(&self, subject: &[u8]) -> Option<Bytes> {
+        let subject = std::str::from_utf8(subject).ok()?;
+        let tokens: Vec<&str> = subject.split('.').collect();
+        let mut wildcards = Vec::new();
+        let mut rest: &[&str] = &[];
+        for (i, s) in self.src.iter().enumerate() {
+            match s.as_str() {
+                ">" => {
+                    rest = tokens.get(i..).filter(|r| !r.is_empty())?;
+                    break;
+                }
+                "*" => wildcards.push(*tokens.get(i)?),
+                lit => {
+                    if tokens.get(i) != Some(&lit) {
+                        return None;
+                    }
+                }
+            }
+            if i + 1 == self.src.len() && tokens.len() != self.src.len() {
+                return None;
+            }
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for d in &self.dest {
+            match d {
+                DestToken::Literal(l) => out.push(l),
+                DestToken::Wildcard(n) => out.push(wildcards.get(n - 1)?),
+                DestToken::Rest if self.dest.len() == 1 => {
+                    return Some(Bytes::copy_from_slice(subject.as_bytes()))
+                }
+                DestToken::Rest => out.extend_from_slice(rest),
+            }
+        }
+        Some(Bytes::from(out.join(".")))
+    }
 }
 
 impl StreamConfig {
     /// Fills in what nats-server fills in when a field is left out
     pub fn normalize(&mut self) {
-        if self.subjects.is_empty() {
+        if self.subjects.is_empty() && self.mirror.is_none() && self.sources.is_empty() {
             self.subjects.push(self.name.clone());
         }
         if self.duplicate_window <= 0 {
@@ -68,6 +296,139 @@ impl StreamConfig {
             };
         }
         self.num_replicas = self.num_replicas.max(1);
+        for source in self.mirror.iter_mut().chain(self.sources.iter_mut()) {
+            if source.filter_subject.as_deref() == Some("") {
+                source.filter_subject = None;
+            }
+        }
+    }
+
+    /// Checks what nats-server checks of a new configuration, and refuses
+    /// settings this broker does not implement
+    pub fn validate(&self, original: Option<&StreamConfig>) -> Result<(), ApiError> {
+        for (key, what) in UNSUPPORTED_STREAM_SETTINGS {
+            if self.extra.get(*key).is_some_and(is_set) {
+                return Err(ApiError::new(
+                    400,
+                    10052,
+                    format!("{what} ({key}) is not supported"),
+                ));
+            }
+        }
+        if !matches!(self.retention.as_str(), "limits" | "interest" | "workqueue") {
+            return Err(ApiError::bad_request(format!(
+                "invalid retention policy {:?}",
+                self.retention
+            )));
+        }
+        if !matches!(self.discard.as_str(), "old" | "new") {
+            return Err(ApiError::bad_request(format!(
+                "invalid discard policy {:?}",
+                self.discard
+            )));
+        }
+        if self.allow_rollup_hdrs && self.deny_purge {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "roll-ups require the purge permission",
+            ));
+        }
+        if self.discard_new_per_subject {
+            if !self.discards_new() {
+                return Err(ApiError::new(
+                    500,
+                    10052,
+                    "discard new per subject requires discard new policy to be set",
+                ));
+            }
+            if self.max_msgs_per_subject <= 0 {
+                return Err(ApiError::new(
+                    500,
+                    10052,
+                    "discard new per subject requires max msgs per subject > 0",
+                ));
+            }
+        }
+        if let Some(mirror) = &self.mirror {
+            if !self.subjects.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10034,
+                    "stream mirrors can not contain subjects",
+                ));
+            }
+            if !self.sources.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10031,
+                    "stream mirrors can not also contain other sources",
+                ));
+            }
+            if mirror.filter_subject.is_some() && !mirror.subject_transforms.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10033,
+                    "stream mirror can not contain both a filter subject and subject transforms",
+                ));
+            }
+        }
+        for source in self.mirror.iter().chain(&self.sources) {
+            source.validate()?;
+            if source.name == self.name {
+                return Err(ApiError::detected_cycle());
+            }
+        }
+        let mut keys: Vec<String> = self.sources.iter().map(SourceConfig::key).collect();
+        keys.sort();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return Err(ApiError::new(
+                400,
+                10140,
+                "duplicate source configuration detected",
+            ));
+        }
+        let Some(original) = original else {
+            return Ok(());
+        };
+        if original.mirror != self.mirror {
+            return Err(ApiError::new(
+                400,
+                10055,
+                "stream mirror configuration can not be updated",
+            ));
+        }
+        if original.sealed && !self.sealed {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not unseal a sealed stream",
+            ));
+        }
+        if original.deny_delete && !self.deny_delete {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not cancel deny message deletes",
+            ));
+        }
+        if original.deny_purge && !self.deny_purge {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not cancel deny purge",
+            ));
+        }
+        if original.retention != self.retention
+            && (original.is_work_queue() || self.is_work_queue())
+        {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not change retention policy to/from workqueue",
+            ));
+        }
+        Ok(())
     }
 
     /// Only file storage is supported: refuses memory storage as nats-server
@@ -92,6 +453,54 @@ impl StreamConfig {
 
     pub fn discards_new(&self) -> bool {
         self.discard == "new"
+    }
+
+    pub fn is_interest(&self) -> bool {
+        self.retention == "interest"
+    }
+}
+
+impl SourceConfig {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.extra.get("external").is_some_and(is_set) {
+            return Err(ApiError::new(
+                400,
+                10052,
+                "sources and mirrors in another domain or account (external) are not supported",
+            ));
+        }
+        if self.filter_subject.is_some() && !self.subject_transforms.is_empty() {
+            return Err(ApiError::new(
+                400,
+                10145,
+                "source with multiple subject transforms cannot also have a single subject filter",
+            ));
+        }
+        if self.opt_start_seq > 0 && self.opt_start_time.is_some() {
+            return Err(ApiError::bad_request(
+                "a source can not have both a start sequence and a start time",
+            ));
+        }
+        if let Some(time) = &self.opt_start_time {
+            if parse_rfc3339(time).is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "invalid opt_start_time {time:?}"
+                )));
+            }
+        }
+        self.mappings().map(|_| ())
+    }
+}
+
+/// A JSON value that turns a setting on: anything but null, false, zero or empty
+fn is_set(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
     }
 }
 
@@ -130,6 +539,23 @@ pub(crate) struct ConsumerConfig {
     pub inactive_threshold: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub max_ack_pending: i64,
+    /// Pull requests queued at most
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_waiting: i64,
+    /// Largest `batch` of a pull request
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_batch: i64,
+    /// Longest `expires` of a pull request, nanoseconds
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_expires: i64,
+    /// Largest `max_bytes` of a pull request
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max_bytes: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flow_control: bool,
+    /// The consumer delivers nothing until this time
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_until: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -156,6 +582,85 @@ impl ConsumerConfig {
         if self.filter_subject.as_deref() == Some("") {
             self.filter_subject = None;
         }
+        if self.deliver_subject.as_deref() == Some("") {
+            self.deliver_subject = None;
+        }
+        if self.deliver_subject.is_none() && self.max_waiting == 0 {
+            self.max_waiting = DEFAULT_MAX_WAITING;
+        }
+    }
+
+    /// Checks the settings nats-server checks against each other
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let push = self.deliver_subject.is_some();
+        if !push && (self.idle_heartbeat > 0 || self.flow_control) {
+            return Err(ApiError::new(
+                400,
+                10088,
+                "consumer idle heartbeat requires a push based consumer",
+            ));
+        }
+        if self.flow_control && self.idle_heartbeat <= 0 {
+            return Err(ApiError::new(
+                400,
+                10108,
+                "consumer with flow control also needs heartbeats",
+            ));
+        }
+        if push && self.max_waiting > 0 {
+            return Err(ApiError::new(
+                400,
+                10080,
+                "consumer in push mode can not set max waiting",
+            ));
+        }
+        if self.max_waiting < 0 || self.max_batch < 0 || self.max_expires < 0 || self.max_bytes < 0
+        {
+            return Err(ApiError::bad_request("negative pull request limit"));
+        }
+        self.validate_filters()
+    }
+
+    /// Checks the filters as nats-server does. Like nats-server, it does
+    /// not check them against the stream's subjects: a mirror or a stream
+    /// with sources holds subjects it does not list.
+    fn validate_filters(&self) -> Result<(), ApiError> {
+        if self.filter_subject.is_some() && !self.filter_subjects.is_empty() {
+            return Err(ApiError::new(
+                400,
+                10136,
+                "consumer cannot have both FilterSubject and FilterSubjects specified",
+            ));
+        }
+        if self.filter_subjects.iter().any(String::is_empty) {
+            return Err(ApiError::new(
+                400,
+                10139,
+                "consumer filter in FilterSubjects cannot be empty",
+            ));
+        }
+        let filters: Vec<&String> = self
+            .filter_subject
+            .iter()
+            .chain(&self.filter_subjects)
+            .collect();
+        for (i, filter) in filters.iter().enumerate() {
+            if !crate::protocol::is_valid_subscribe_subject(filter.as_bytes()) {
+                return Err(ApiError::new(500, 10052, "invalid subject"));
+            }
+            let overlaps = filters
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && subject_is_subset(filter.as_bytes(), other.as_bytes()));
+            if overlaps {
+                return Err(ApiError::new(
+                    400,
+                    10138,
+                    "consumer subject filters cannot overlap",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_durable(&self) -> bool {
@@ -189,6 +694,8 @@ pub(crate) struct CreateConsumerRequest {
 #[serde(default)]
 pub(crate) struct PullRequest {
     pub batch: u64,
+    /// Most bytes of messages to deliver; 0 for no limit
+    pub max_bytes: u64,
     /// Nanoseconds
     pub expires: i64,
     pub no_wait: bool,
@@ -198,16 +705,106 @@ pub(crate) struct PullRequest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(crate) struct StreamInfoRequest {
+    /// Count the messages of each subject matching this
+    pub subjects_filter: Option<String>,
+    pub offset: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct PauseRequest {
+    pub pause_until: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(crate) struct MsgGetRequest {
     pub seq: u64,
     pub last_by_subj: Option<String>,
     pub next_by_subj: Option<String>,
+    /// Direct get only: up to this many messages, then `204 EOB`. Signed,
+    /// as nats-server reads it.
+    pub batch: i64,
+    /// Direct get only: stop once this many bytes were sent (0: 64 MiB)
+    pub max_bytes: i64,
+    /// Start at the first message at or after this time, in nanoseconds
+    #[serde(deserialize_with = "rfc3339_opt")]
+    pub start_time: Option<i64>,
+    /// Direct get only: the newest message of each subject matching these
+    pub multi_last: Vec<String>,
+    /// Direct get only: `multi_last` up to this sequence
+    pub up_to_seq: u64,
+    /// Direct get only: `multi_last` up to this time, in nanoseconds
+    #[serde(deserialize_with = "rfc3339_opt")]
+    pub up_to_time: Option<i64>,
+    /// Leave out the headers, stored and added
+    pub no_hdr: bool,
+}
+
+impl MsgGetRequest {
+    /// Asks for nothing at all, so a direct get answers `408 Empty Request`
+    pub fn is_empty(&self) -> bool {
+        self.seq == 0
+            && self.last_by_subj.is_none()
+            && self.next_by_subj.is_none()
+            && self.multi_last.is_empty()
+            && self.start_time.is_none()
+    }
+
+    /// Options a direct get refuses together with `408 Bad Request`, as
+    /// nats-server does
+    pub fn direct_conflict(&self) -> bool {
+        let last = self.last_by_subj.is_some();
+        let next = self.next_by_subj.is_some();
+        let multi = !self.multi_last.is_empty();
+        (self.seq > 0 && last)
+            || (self.seq > 0 && self.start_time.is_some())
+            || (self.start_time.is_some() && last)
+            || (last && next)
+            || (last && self.batch > 0)
+            || (last && multi)
+            || (next && multi)
+            || (self.up_to_seq > 0 && self.up_to_time.is_some())
+    }
+
+    /// Whether `STREAM.MSG.GET` refuses the request as a bad request: it
+    /// answers one message, found one way
+    pub fn msg_get_conflict(&self) -> bool {
+        let last = self.last_by_subj.is_some();
+        self.batch > 0
+            || self.max_bytes > 0
+            || (self.seq > 0 && last)
+            || (self.seq == 0 && !last && self.next_by_subj.is_none() && self.start_time.is_none())
+            || (self.seq > 0 && self.start_time.is_some())
+            || (self.start_time.is_some() && last)
+            || (last && self.next_by_subj.is_some())
+    }
+}
+
+/// An optional RFC 3339 time, as nanoseconds since the epoch
+fn rfc3339_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => match OffsetDateTime::parse(&s, &Rfc3339) {
+            // Times beyond the range, such as Go's zero time, are clamped.
+            Ok(t) => Ok(Some(
+                t.unix_timestamp_nanos()
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            )),
+            Err(_) => Err(serde::de::Error::custom(format!("invalid time {s:?}"))),
+        },
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct PurgeRequest {
     pub filter: Option<String>,
+    /// Purge messages before this sequence
+    pub seq: u64,
+    /// Keep this many of the newest messages
+    pub keep: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -243,6 +840,11 @@ impl ApiError {
         ApiError::new(404, 10059, "stream not found")
     }
 
+    /// A stream that mirrors or sources itself, through others or not
+    pub fn detected_cycle() -> Self {
+        ApiError::new(500, 10052, "detected cycle")
+    }
+
     pub fn consumer_not_found() -> Self {
         ApiError::new(404, 10014, "consumer not found")
     }
@@ -253,6 +855,15 @@ impl ApiError {
 
     pub fn internal(e: impl std::fmt::Display) -> Self {
         ApiError::new(500, 10049, e.to_string())
+    }
+
+    /// The `{"code":..,"err_code":..,"description":..}` object
+    pub fn error_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "err_code": self.err_code,
+            "description": self.description,
+        })
     }
 
     pub fn to_json(&self, kind: &str) -> Value {
@@ -285,6 +896,38 @@ pub(crate) fn subjects_overlap(a: &[u8], b: &[u8]) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Whether every subject `subject` matches is also matched by `of`; both
+/// may hold wildcards (nats-server's `subjectIsSubsetMatch`)
+pub(crate) fn subject_is_subset(subject: &[u8], of: &[u8]) -> bool {
+    let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
+    let mut n = 0;
+    for (i, t2) in of.split(|b| *b == b'.').enumerate() {
+        n = i + 1;
+        let Some(t1) = tokens.get(i) else {
+            return false;
+        };
+        if t2.is_empty() {
+            return false;
+        }
+        if t2 == b">" {
+            return true;
+        }
+        if t1.is_empty() || *t1 == b">" {
+            return false;
+        }
+        if *t1 == b"*" {
+            if t2 != b"*" {
+                return false;
+            }
+            continue;
+        }
+        if t2 != b"*" && t1 != &t2 {
+            return false;
+        }
+    }
+    tokens.len() == n
 }
 
 /// Whether `subject` matches `filter`, which may hold `*` and `>` wildcards
@@ -388,7 +1031,40 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn subject_transforms_map_as_nats_server_maps_them() {
+        let map = |src: &str, dest: &str, subject: &str| {
+            SubjectMapping::new(src, dest)
+                .unwrap()
+                .apply(subject.as_bytes())
+                .map(|s| String::from_utf8(s.to_vec()).unwrap())
+        };
+        assert_eq!(map("o.*", "t.{{wildcard(1)}}", "o.a"), Some("t.a".into()));
+        assert_eq!(map("o.*.*", "t.$2.$1", "o.a.b"), Some("t.b.a".into()));
+        assert_eq!(
+            map("$KV.A.>", "$KV.B.>", "$KV.A.k.x"),
+            Some("$KV.B.k.x".into())
+        );
+        assert_eq!(map("o.*", "", "o.a"), Some("o.a".into()));
+        assert_eq!(map("o.*", ">", "p.a"), None);
+        assert_eq!(map("o.a", "t", "o.a.b"), None);
+        assert_eq!(map(">", ">", "x.y"), Some("x.y".into()));
+        assert!(SubjectMapping::new("o.*", "t.$2").is_err());
+        assert!(SubjectMapping::new("o.a", "t.>").is_err());
+        assert!(SubjectMapping::new("o.*", "t.*").is_err());
+    }
+
+    #[test]
     fn overlapping_subjects() {
+        assert!(subject_is_subset(b"a.b", b"a.b"));
+        assert!(subject_is_subset(b"a.b", b"a.*"));
+        assert!(subject_is_subset(b"a.*", b"a.>"));
+        assert!(subject_is_subset(b"a.b.c", b">"));
+        assert!(subject_is_subset(b"a.*", b"*.*"));
+        assert!(!subject_is_subset(b"a.>", b"a.*"));
+        assert!(!subject_is_subset(b"a.*", b"a.b"));
+        assert!(!subject_is_subset(b"a", b"a.b"));
+        assert!(!subject_is_subset(b"a.b", b"a"));
+        assert!(!subject_is_subset(b"a.b", b"a.c"));
         assert!(subjects_overlap(b"a.b", b"a.b"));
         assert!(subjects_overlap(b"a.*", b"a.b"));
         assert!(subjects_overlap(b"a.b", b"*.b"));

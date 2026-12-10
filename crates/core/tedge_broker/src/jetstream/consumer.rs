@@ -31,6 +31,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
+/// Pull requests a consumer queues unless its `max_waiting` says otherwise
+const DEFAULT_MAX_WAITING: usize = super::api::DEFAULT_MAX_WAITING as usize;
+
 /// How often unsaved ack progress of a durable consumer is written
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -57,11 +60,50 @@ struct Delivery {
 struct Waiting {
     reply: Bytes,
     remaining: u64,
+    /// What is left of the request's `max_bytes`, if it set one
+    max_bytes: Option<u64>,
     expires: Option<Instant>,
     heartbeat: Option<Duration>,
     last_heartbeat: Instant,
     no_wait: bool,
 }
+
+impl Waiting {
+    /// A status that ends this request, with what it did not get
+    fn status(&self, status: &str) -> Message {
+        pull_status(
+            &self.reply,
+            status,
+            self.remaining,
+            self.max_bytes.unwrap_or_default(),
+        )
+    }
+}
+
+/// What happened to a delivery attempt
+enum Delivered {
+    /// Routed; the size counted against `max_bytes` and flow control
+    Yes(u64),
+    /// Nobody listens on the target subject
+    NoInterest,
+    /// Larger than the request's remaining `max_bytes`
+    TooBig,
+}
+
+/// Flow control of a push consumer: how much was delivered since the
+/// subscriber last answered, and the request it has not answered yet
+#[derive(Default)]
+struct FlowControl {
+    pending_bytes: u64,
+    /// Reply subject of the outstanding request, and `pending_bytes` when it was sent
+    outstanding: Option<(String, u64)>,
+    requests: u64,
+}
+
+/// Bytes delivered without an answer before a flow control request is sent
+const FC_REQUEST_AT: u64 = 1024 * 1024;
+/// Bytes delivered without an answer at which delivery stops
+const FC_STALL_AT: u64 = 2 * 1024 * 1024;
 
 enum Source {
     Redelivery,
@@ -87,6 +129,13 @@ pub(super) struct Consumer {
     last_heartbeat: Instant,
     unsaved: bool,
     last_save: Instant,
+    flow: FlowControl,
+    /// Whether someone listened on the deliver subject at the last look
+    push_bound: bool,
+    /// Messages this consumer finished with (acknowledged, or delivered
+    /// without acks), for streams whose retention removes them; `None`
+    /// when the stream keeps messages by limits only
+    released: Option<Vec<u64>>,
 }
 
 impl Consumer {
@@ -108,6 +157,9 @@ impl Consumer {
             last_heartbeat: now,
             unsaved: true,
             last_save: now,
+            flow: FlowControl::default(),
+            push_bound: false,
+            released: None,
         };
         consumer.start(store)?;
         Ok(consumer)
@@ -134,6 +186,9 @@ impl Consumer {
             last_heartbeat: now,
             unsaved: false,
             last_save: now,
+            flow: FlowControl::default(),
+            push_bound: false,
+            released: None,
         };
         consumer.state.skip_to(first_seq);
         consumer.count_filtered_pending(store)?;
@@ -292,8 +347,40 @@ impl Consumer {
         Ok(())
     }
 
-    fn wants(&self, subject: &[u8]) -> bool {
+    pub fn wants(&self, subject: &[u8]) -> bool {
         self.filters.is_empty() || self.filters.iter().any(|f| subject_matches(f, subject))
+    }
+
+    /// Whether this consumer still has to deliver the message, or have it
+    /// acknowledged: what keeps a message in an interest stream
+    pub fn needs(&self, seq: u64, subject: &[u8]) -> bool {
+        self.wants(subject)
+            && (seq >= self.next_seq
+                || self.state.pending.contains_key(&seq)
+                || self.initial.contains(&seq))
+    }
+
+    /// Records the messages this consumer finishes with, or stops doing so
+    pub fn track_releases(&mut self, on: bool) {
+        match (on, &self.released) {
+            (true, None) => self.released = Some(Vec::new()),
+            (false, Some(_)) => self.released = None,
+            _ => {}
+        }
+    }
+
+    /// The messages finished with since the last call
+    pub fn take_released(&mut self) -> Vec<u64> {
+        self.released
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn release(&mut self, seq: u64) {
+        if let Some(released) = &mut self.released {
+            released.push(seq);
+        }
     }
 
     /// Messages not yet delivered
@@ -325,18 +412,92 @@ impl Consumer {
         self.count_filtered_pending(store)
     }
 
-    pub fn add_pull(&mut self, reply: Bytes, request: PullRequest) {
+    /// Queues a pull request, or answers it with the status that refuses it
+    pub fn add_pull(&mut self, reply: Bytes, request: PullRequest, router: &dyn Router) {
         let now = Instant::now();
         self.last_active = now;
+        let refuse = |status: String| {
+            router.route(
+                &reply,
+                Message {
+                    subject: reply.clone(),
+                    reply: None,
+                    headers: Some(status_headers(&status, &[])),
+                    payload: Bytes::new(),
+                },
+            );
+        };
+        if self.config.deliver_subject.is_some() {
+            return refuse("409 Consumer is push based".into());
+        }
+        let config = &self.config;
+        if config.max_batch > 0 && request.batch as i64 > config.max_batch {
+            return refuse(format!(
+                "409 Exceeded MaxRequestBatch of {}",
+                config.max_batch
+            ));
+        }
+        if config.max_expires > 0 && request.expires > config.max_expires {
+            return refuse(format!(
+                "409 Exceeded MaxRequestExpires of {}",
+                go_duration(config.max_expires)
+            ));
+        }
+        if config.max_bytes > 0 && request.max_bytes as i64 > config.max_bytes {
+            return refuse(format!(
+                "409 Exceeded MaxRequestMaxBytes of {}",
+                config.max_bytes
+            ));
+        }
+        let max_waiting = if config.max_waiting > 0 {
+            config.max_waiting as usize
+        } else {
+            DEFAULT_MAX_WAITING
+        };
+        if self.waiting.len() >= max_waiting {
+            return refuse("409 Exceeded MaxWaiting".into());
+        }
+        // Without an expiry a request would wait forever; nats-server
+        // gives it the consumer's maximum, if it has one.
+        let expires = match (nanos(request.expires), nanos(self.config.max_expires)) {
+            (None, Some(max)) if !request.no_wait => Some(max),
+            (expires, _) => expires,
+        };
         self.waiting.push_back(Waiting {
             reply,
             remaining: request.batch.max(1),
+            max_bytes: (request.max_bytes > 0).then_some(request.max_bytes),
             // Beyond what an Instant can hold means never
-            expires: nanos(request.expires).and_then(|d| now.checked_add(d)),
+            expires: expires.and_then(|d| now.checked_add(d)),
             heartbeat: nanos(request.idle_heartbeat),
             last_heartbeat: now,
             no_wait: request.no_wait,
         });
+    }
+
+    /// Whether `pause_until` is in the future
+    pub fn is_paused(&self) -> bool {
+        self.pause_remaining().is_some()
+    }
+
+    fn pause_remaining(&self) -> Option<i64> {
+        let until = self.config.pause_until.as_deref().and_then(parse_rfc3339)?;
+        let remaining = until - now_nanos();
+        (remaining > 0).then_some(remaining)
+    }
+
+    /// Pauses the consumer until `until`, or resumes it
+    pub fn pause(&mut self, until: Option<String>) -> Value {
+        self.config.pause_until = until;
+        self.unsaved = true;
+        let mut reply = json!({
+            "paused": self.is_paused(),
+            "pause_until": self.config.pause_until.as_deref().unwrap_or("0001-01-01T00:00:00Z"),
+        });
+        if let Some(remaining) = self.pause_remaining() {
+            reply["pause_remaining"] = json!(remaining);
+        }
+        reply
     }
 
     /// Delivers whatever can be delivered now
@@ -346,54 +507,127 @@ impl Consumer {
         store: &mut StreamStore,
         router: &dyn Router,
     ) -> Result<(), ApiError> {
+        if self.is_paused() {
+            return Ok(());
+        }
         let now = Instant::now();
         loop {
-            let target = match &self.config.deliver_subject {
+            let (target, budget) = match &self.config.deliver_subject {
                 Some(subject) => {
-                    if !router.has_interest(subject.as_bytes()) {
+                    let bound = router.has_interest(subject.as_bytes());
+                    if bound != self.push_bound {
+                        // A new subscriber starts with a clean slate.
+                        self.push_bound = bound;
+                        self.flow = FlowControl::default();
+                    }
+                    if !bound || self.flow_stalled() {
                         break;
                     }
-                    Bytes::from(subject.clone())
+                    (Bytes::from(subject.clone()), None)
                 }
                 None => match self.waiting.front() {
-                    Some(w) => w.reply.clone(),
+                    Some(w) => (w.reply.clone(), w.max_bytes),
                     None => break,
                 },
             };
             let Some((msg, source)) = self.next_message(store, now)? else {
                 break;
             };
-            let delivered = self.deliver_to(stream, store, &target, &msg, &source, router, now);
+            let delivered =
+                self.deliver_to(stream, store, &target, &msg, &source, budget, router, now);
             if self.config.deliver_subject.is_some() {
-                if !delivered {
-                    break;
+                match delivered {
+                    Delivered::Yes(size) => self.after_push(stream, size, router),
+                    Delivered::NoInterest | Delivered::TooBig => break,
                 }
-            } else if delivered {
-                // Take turns between the waiting requests, as nats-server
-                // does, so that readers sharing a consumer share the work.
-                if let Some(mut w) = self.waiting.pop_front() {
-                    w.remaining -= 1;
-                    if w.remaining > 0 {
-                        self.waiting.push_back(w);
+                continue;
+            }
+            match delivered {
+                Delivered::Yes(size) => {
+                    // Take turns between the waiting requests, as nats-server
+                    // does, so that readers sharing a consumer share the work.
+                    if let Some(mut w) = self.waiting.pop_front() {
+                        w.remaining -= 1;
+                        if let Some(left) = &mut w.max_bytes {
+                            *left = left.saturating_sub(size);
+                        }
+                        if w.remaining > 0 {
+                            self.waiting.push_back(w);
+                        }
                     }
                 }
-            } else {
-                // Nobody is listening on this request's reply subject any more.
-                self.waiting.pop_front();
+                Delivered::TooBig => {
+                    if let Some(w) = self.waiting.pop_front() {
+                        router.route(&w.reply, w.status("409 Message Size Exceeds MaxBytes"));
+                    }
+                }
+                Delivered::NoInterest => {
+                    // Nobody is listening on this request's reply subject any more.
+                    self.waiting.pop_front();
+                }
             }
         }
-        self.finish_no_wait(store, router);
+        self.finish_no_wait(router);
         Ok(())
     }
 
+    /// Counts a push delivery for flow control, asking the subscriber for
+    /// an answer once enough is unanswered
+    fn after_push(&mut self, stream: &str, size: u64, router: &dyn Router) {
+        if !self.config.flow_control {
+            return;
+        }
+        self.flow.pending_bytes += size;
+        if self.flow.outstanding.is_some() || self.flow.pending_bytes < FC_REQUEST_AT {
+            return;
+        }
+        let Some(subject) = &self.config.deliver_subject else {
+            return;
+        };
+        self.flow.requests += 1;
+        let reply = format!("$JS.FC.{stream}.{}.{}", self.name, self.flow.requests);
+        router.route(
+            subject.as_bytes(),
+            Message {
+                subject: Bytes::from(subject.clone()),
+                reply: Some(Bytes::from(reply.clone())),
+                headers: Some(status_headers("100 FlowControl Request", &[])),
+                payload: Bytes::new(),
+            },
+        );
+        self.flow.outstanding = Some((reply, self.flow.pending_bytes));
+    }
+
+    fn flow_stalled(&self) -> bool {
+        self.config.flow_control && self.flow.pending_bytes >= FC_STALL_AT
+    }
+
+    /// The subscriber answered a flow control request
+    pub fn flow_control_reply(&mut self, subject: &[u8]) {
+        let answered = self
+            .flow
+            .outstanding
+            .as_ref()
+            .is_some_and(|(reply, _)| reply.as_bytes() == subject);
+        if answered {
+            if let Some((_, at)) = self.flow.outstanding.take() {
+                self.flow.pending_bytes = self.flow.pending_bytes.saturating_sub(at);
+            }
+        }
+    }
+
     /// Answers `no_wait` requests that could not be filled right away
-    fn finish_no_wait(&mut self, store: &StreamStore, router: &dyn Router) {
-        let pending = self.num_pending(store);
+    fn finish_no_wait(&mut self, router: &dyn Router) {
         self.waiting.retain(|w| {
             if !w.no_wait {
                 return true;
             }
-            router.route(&w.reply, status(&w.reply, "404 No Messages", pending));
+            // With an expiry, no_wait returns once something was delivered
+            // or the time is up.
+            if w.expires.is_some() {
+                return true;
+            }
+            router.route(&w.reply, w.status("404 No Messages"));
             false
         });
     }
@@ -470,9 +704,10 @@ impl Consumer {
         target: &Bytes,
         msg: &StoredMessage,
         source: &Source,
+        budget: Option<u64>,
         router: &dyn Router,
         now: Instant,
-    ) -> bool {
+    ) -> Delivered {
         let (count, dseq) = match source {
             Source::Redelivery => {
                 let count = self.state.pending.get(&msg.seq).copied().unwrap_or(0) + 1;
@@ -514,6 +749,13 @@ impl Consumer {
         } else {
             (msg.headers.clone(), msg.payload.clone())
         };
+        let size = (msg.subject.len()
+            + ack.len()
+            + headers.as_ref().map_or(0, Bytes::len)
+            + payload.len()) as u64;
+        if budget.is_some_and(|left| size > left) {
+            return Delivered::TooBig;
+        }
         let out = Message {
             subject: msg.subject.clone(),
             reply: Some(Bytes::from(ack)),
@@ -521,7 +763,7 @@ impl Consumer {
             payload,
         };
         if router.route(target, out) == 0 {
-            return false;
+            return Delivered::NoInterest;
         }
 
         match source {
@@ -544,11 +786,12 @@ impl Consumer {
         } else {
             self.state.delivered = self.state.delivered.max(msg.seq);
             self.state.ack_floor = self.state.delivered;
+            self.release(msg.seq);
         }
         self.unsaved = true;
         self.last_active = now;
         self.last_heartbeat = now;
-        true
+        Delivered::Yes(size)
     }
 
     /// Handles a message sent to the ack subject of a delivery
@@ -580,6 +823,7 @@ impl Consumer {
                 let acked: Vec<u64> = seqs.into_iter().filter(|s| self.state.ack(*s)).collect();
                 for s in &acked {
                     self.deliveries.remove(s);
+                    self.release(*s);
                 }
                 self.unsaved |= !acked.is_empty();
                 acked
@@ -595,10 +839,9 @@ impl Consumer {
         router: &dyn Router,
     ) -> Result<(), ApiError> {
         let now = Instant::now();
-        let pending = self.num_pending(store);
         self.waiting.retain(|w| {
             if w.expires.is_some_and(|e| now >= e) {
-                router.route(&w.reply, status(&w.reply, "408 Request Timeout", pending));
+                router.route(&w.reply, w.status("408 Request Timeout"));
                 return false;
             }
             true
@@ -607,7 +850,7 @@ impl Consumer {
             if let Some(hb) = w.heartbeat {
                 if now.duration_since(w.last_heartbeat) >= hb {
                     w.last_heartbeat = now;
-                    router.route(&w.reply, status(&w.reply, "100 Idle Heartbeat", pending));
+                    router.route(&w.reply, w.status("100 Idle Heartbeat"));
                 }
             }
         }
@@ -619,13 +862,17 @@ impl Consumer {
                 self.last_active = now;
                 if now.duration_since(self.last_heartbeat) >= hb {
                     self.last_heartbeat = now;
-                    let headers = status_headers(
-                        "100 Idle Heartbeat",
-                        &[
-                            ("Nats-Last-Consumer", self.dseq.to_string()),
-                            ("Nats-Last-Stream", self.state.delivered.to_string()),
-                        ],
-                    );
+                    let mut extra = vec![
+                        ("Nats-Last-Consumer", self.dseq.to_string()),
+                        ("Nats-Last-Stream", self.state.delivered.to_string()),
+                    ];
+                    if self.flow_stalled() {
+                        if let Some((reply, _)) = &self.flow.outstanding {
+                            // Lets a subscriber that missed the request answer it.
+                            extra.push(("Nats-Consumer-Stalled", reply.clone()));
+                        }
+                    }
+                    let headers = status_headers("100 Idle Heartbeat", &extra);
                     router.route(
                         subject.as_bytes(),
                         Message {
@@ -642,6 +889,21 @@ impl Consumer {
             self.last_active = now;
         }
         self.pump(stream, store, router)
+    }
+
+    /// The consumer is being deleted: its waiting pull requests end
+    pub fn on_delete(&mut self, router: &dyn Router) {
+        for w in self.waiting.drain(..) {
+            router.route(
+                &w.reply,
+                Message {
+                    subject: w.reply.clone(),
+                    reply: None,
+                    headers: Some(status_headers("409 Consumer Deleted", &[])),
+                    payload: Bytes::new(),
+                },
+            );
+        }
     }
 
     /// An ephemeral consumer nobody has used for its inactive threshold
@@ -664,7 +926,7 @@ impl Consumer {
             .filter_map(|seq| self.deliveries.get(seq).map(|d| d.dseq))
             .min()
             .map_or(self.dseq, |d| d - 1);
-        json!({
+        let mut info = json!({
             "stream_name": stream,
             "name": self.name,
             "created": rfc3339(self.created),
@@ -676,7 +938,15 @@ impl Consumer {
             "num_waiting": self.waiting.len(),
             "num_pending": self.num_pending(store),
             "ts": rfc3339(now_nanos()),
-        })
+        });
+        if let Some(remaining) = self.pause_remaining() {
+            info["paused"] = json!(true);
+            info["pause_remaining"] = json!(remaining);
+        }
+        if self.config.deliver_subject.is_some() && self.push_bound {
+            info["push_bound"] = json!(true);
+        }
+        info
     }
 }
 
@@ -696,24 +966,78 @@ fn push_decimal(out: &mut String, mut n: u64) {
     }
 }
 
-fn status(reply: &Bytes, status: &str, pending: u64) -> Message {
+/// A status for a pull request, with the messages and bytes it did not get
+fn pull_status(reply: &Bytes, status: &str, messages: u64, bytes: u64) -> Message {
     Message {
         subject: reply.clone(),
         reply: None,
         headers: Some(status_headers(
             status,
             &[
-                ("Nats-Pending-Messages", pending.to_string()),
-                ("Nats-Pending-Bytes", "0".to_string()),
+                ("Nats-Pending-Messages", messages.to_string()),
+                ("Nats-Pending-Bytes", bytes.to_string()),
             ],
         )),
         payload: Bytes::new(),
     }
 }
 
+/// A duration as Go's `time.Duration` prints it (`5s`, `1m30s`, `1.5s`,
+/// `250ms`), as nats-server writes it in status descriptions
+fn go_duration(nanos: i64) -> String {
+    let n = nanos.unsigned_abs();
+    let sign = if nanos < 0 { "-" } else { "" };
+    if n == 0 {
+        return "0s".into();
+    }
+    let frac = |value: u64, unit: u64, suffix: &str| {
+        let whole = value / unit;
+        let rest = value % unit;
+        if rest == 0 {
+            format!("{whole}{suffix}")
+        } else {
+            let digits = unit.to_string().len() - 1;
+            let rest = format!("{rest:0digits$}");
+            format!("{whole}.{}{suffix}", rest.trim_end_matches('0'))
+        }
+    };
+    if n < 1_000 {
+        return format!("{sign}{n}ns");
+    }
+    if n < 1_000_000 {
+        return format!("{sign}{}", frac(n, 1_000, "µs"));
+    }
+    if n < 1_000_000_000 {
+        return format!("{sign}{}", frac(n, 1_000_000, "ms"));
+    }
+    let hours = n / 3_600_000_000_000;
+    let minutes = (n / 60_000_000_000) % 60;
+    let seconds = frac(n % 60_000_000_000, 1_000_000_000, "s");
+    match (hours, minutes) {
+        (0, 0) => format!("{sign}{seconds}"),
+        (0, m) => format!("{sign}{m}m{seconds}"),
+        (h, m) => format!("{sign}{h}h{m}m{seconds}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_durations_as_go_does() {
+        for (nanos, text) in [
+            (0, "0s"),
+            (5_000_000_000, "5s"),
+            (1_500_000_000, "1.5s"),
+            (90_000_000_000, "1m30s"),
+            (3_600_000_000_000, "1h0m0s"),
+            (250_000_000, "250ms"),
+            (1_500, "1.5µs"),
+        ] {
+            assert_eq!(go_duration(nanos), text);
+        }
+    }
 
     #[test]
     fn writes_decimal_numbers() {
