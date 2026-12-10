@@ -1450,6 +1450,39 @@ define_tedge_config! {
             },
         },
 
+        leaf: {
+            /// A NATS server (the hub) that tedge-broker connects to as a leaf node: what local clients
+            /// publish on subjects the hub's clients subscribe to is sent there, and the other way around.
+            /// `nats://`, `tls://` or `nats-leaf://`, with an optional `user:password@` or `token@`
+            #[tedge_config(example = "tls://hub.example.com:7422")]
+            url: String,
+
+            /// A NATS credentials (.creds) file, holding the user JWT and nkey seed that tedge-broker
+            /// authenticates to the hub with
+            #[tedge_config(example = "/etc/tedge/device-certs/leaf.creds")]
+            credentials_file: AbsolutePath,
+
+            /// The JetStream domain of tedge-broker: clients of the hub reach its streams through
+            /// `$JS.<domain>.API`, for example with `nats --js-domain <domain> stream ls`. Unique per device
+            #[tedge_config(example = "device01")]
+            jetstream_domain: String,
+
+            tls: {
+                /// CA certificates that tedge-broker verifies the hub with; the system's CA certificates without it.
+                /// Setting it turns on TLS
+                #[tedge_config(example = "/etc/ssl/certs/ca-certificates.crt")]
+                ca_file: AbsolutePath,
+
+                /// Client certificate that tedge-broker presents to the hub
+                #[tedge_config(example = "/etc/tedge/device-certs/tedge-certificate.pem")]
+                cert_file: AbsolutePath,
+
+                /// Private key of the client certificate
+                #[tedge_config(example = "/etc/tedge/device-certs/tedge-private-key.pem")]
+                key_file: AbsolutePath,
+            },
+        },
+
         stream: {
             /// Keep the messages on the thin-edge.io topics (mqtt.topic_root) in a JetStream stream named TEDGE,
             /// so `tedge nats replay` can read them back. Created or updated when `tedge run all` starts the broker
