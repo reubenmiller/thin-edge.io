@@ -19,7 +19,10 @@ crc32fast = { workspace = true }
 fastrand = { workspace = true }
 # 64-bit atomics on targets without them, such as armv5te
 portable-atomic = { workspace = true }
+# ed25519 for NATS credentials; already linked through rustls
+ring = "0.17"
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tedge_config = { workspace = true }

@@ -9,6 +9,7 @@ use crate::config::BrokerConfig;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
 use crate::jetstream::Router;
+use crate::leaf::Leaf;
 use crate::protocol::encode_msg;
 use crate::protocol::ClientOp;
 use crate::protocol::ConnectOptions;
@@ -67,7 +68,7 @@ const MAX_PINGS_OUT: u32 = 2;
 /// variants by server version (nats.go needs 2.10 for consumers with several
 /// filter subjects), so the broker reports the version whose JetStream API
 /// it follows rather than its own.
-const COMPATIBLE_NATS_VERSION: &str = "2.11.0";
+pub(crate) const COMPATIBLE_NATS_VERSION: &str = "2.11.0";
 
 /// Client id used for messages the broker itself sends
 const SERVER_CLIENT_ID: u64 = 0;
@@ -80,6 +81,8 @@ pub(crate) struct Broker {
     jetstream: OnceLock<JetStream>,
     tls: Option<Tls>,
     auth: Authenticator,
+    /// Leafnode remotes and the JetStream domain
+    leaf: OnceLock<Arc<Leaf>>,
 }
 
 pub(crate) struct Subscription {
@@ -258,7 +261,35 @@ impl Broker {
             jetstream: OnceLock::new(),
             tls,
             auth,
+            leaf: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn set_leaf(&self, leaf: Arc<Leaf>) {
+        if self.leaf.set(leaf).is_err() {
+            warn!("Leafnodes were already started");
+        }
+    }
+
+    pub(crate) fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    /// Adds a subscription to the index, telling the hubs about new interest
+    fn index_insert(&self, index: &mut Sublist<Subscription>, sub: &Arc<Subscription>) {
+        index.insert(&sub.subject, sub.clone());
+        if let Some(leaf) = self.leaf.get() {
+            leaf.interest(&sub.subject, sub.queue.as_ref(), 1);
+        }
+    }
+
+    /// Removes a subscription from the index, telling the hubs about lost interest
+    fn index_remove(&self, index: &mut Sublist<Subscription>, sub: &Arc<Subscription>) {
+        if index.remove(&sub.subject, sub) {
+            if let Some(leaf) = self.leaf.get() {
+                leaf.interest(&sub.subject, sub.queue.as_ref(), -1);
+            }
+        }
     }
 
     pub fn set_jetstream(&self, jetstream: JetStream) {
@@ -276,11 +307,11 @@ impl Broker {
     }
 
     pub(crate) fn add_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs.write().unwrap().insert(&sub.subject, sub.clone());
+        self.index_insert(&mut self.subs.write().unwrap(), sub);
     }
 
     pub(crate) fn remove_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs.write().unwrap().remove(&sub.subject, sub);
+        self.index_remove(&mut self.subs.write().unwrap(), sub);
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
@@ -402,6 +433,10 @@ impl Broker {
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
     ) -> bool {
+        let msg = match self.leaf.get() {
+            Some(leaf) => leaf.map_domain(msg),
+            None => msg,
+        };
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
@@ -430,6 +465,34 @@ impl Broker {
         acked
     }
 
+    /// Delivers a message from a leafnode hub, routed there on `route`, to
+    /// the local plain subscribers and to one member of each of `queues`
+    pub(crate) fn publish_from_leaf(
+        &self,
+        msg: Message,
+        route: Bytes,
+        from: u64,
+        queues: &[Bytes],
+    ) {
+        let routed_on_subject = route == msg.subject;
+        let msg = match self.leaf.get() {
+            Some(leaf) => leaf.map_domain(msg),
+            None => msg,
+        };
+        // A JetStream API request through the domain is routed on its new subject.
+        let route = if routed_on_subject {
+            msg.subject.clone()
+        } else {
+            route
+        };
+        if let Some(js) = self.jetstream.get() {
+            if routed_on_subject && js.claims(&msg.subject) {
+                js.submit(msg.clone());
+            }
+        }
+        self.fan_out_to(&route, Arc::new(msg), from, 0, None, Some(queues));
+    }
+
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
     /// always the message's own subject; returns how many got it
     fn fan_out(
@@ -438,7 +501,22 @@ impl Broker {
         msg: Arc<Message>,
         from: u64,
         qos: u8,
+        blocked: Option<&mut Vec<Blocked>>,
+    ) -> usize {
+        self.fan_out_to(route, msg, from, qos, blocked, None)
+    }
+
+    /// [Broker::fan_out], delivering only to the queue groups in `queues`
+    /// if given (a message from a leafnode hub), and forwarding to the hubs
+    /// that want the message
+    fn fan_out_to(
+        &self,
+        route: &[u8],
+        msg: Arc<Message>,
+        from: u64,
+        qos: u8,
         mut blocked: Option<&mut Vec<Blocked>>,
+        queues: Option<&[Bytes]>,
     ) -> usize {
         let matches = self.subs.read().unwrap().matches(route);
         let mut delivered = 0usize;
@@ -449,6 +527,7 @@ impl Broker {
                 continue;
             }
             match &sub.queue {
+                Some(queue) if queues.is_some_and(|q| !q.contains(queue)) => {}
                 Some(queue) => groups.entry(queue).or_default().push(sub),
                 None => {
                     delivered +=
@@ -467,6 +546,10 @@ impl Broker {
                     break;
                 }
             }
+        }
+        if let Some(leaf) = self.leaf.get() {
+            let local_group = |q: &[u8]| groups.keys().any(|g| g.as_ref() == q);
+            delivered += leaf.forward(route, &msg, from, &local_group);
         }
         delivered
     }
@@ -507,7 +590,7 @@ impl Broker {
                 return false;
             }
             if n == max {
-                self.subs.write().unwrap().remove(&sub.subject, sub);
+                self.index_remove(&mut self.subs.write().unwrap(), sub);
             }
         }
         let qos = qos.min(sub.qos);
@@ -583,7 +666,7 @@ impl Broker {
     }
 
     fn info(&self, client_id: u64) -> String {
-        let info = serde_json::json!({
+        let mut info = serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.config.server_name,
             "version": COMPATIBLE_NATS_VERSION,
@@ -599,6 +682,9 @@ impl Broker {
             "max_payload": self.config.max_payload,
             "client_id": client_id,
         });
+        if let Some(domain) = self.leaf.get().and_then(|l| l.domain()) {
+            info["domain"] = serde_json::json!(domain);
+        }
         format!("INFO {info}\r\n")
     }
 }
@@ -610,6 +696,7 @@ impl Router for Broker {
 
     fn has_interest(&self, subject: &[u8]) -> bool {
         !self.subs.read().unwrap().matches(subject).is_empty()
+            || self.leaf.get().is_some_and(|l| l.has_interest(subject))
     }
 }
 
@@ -869,14 +956,10 @@ impl Connection {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
-        self.broker
-            .subs
-            .write()
-            .unwrap()
-            .insert(&subject, sub.clone());
+        self.broker.add_subscription(&sub);
         // A client reusing a sid replaces its earlier subscription.
         if let Some(old) = self.subs.insert(sid, sub) {
-            self.broker.subs.write().unwrap().remove(&old.subject, &old);
+            self.broker.remove_subscription(&old);
         }
     }
 
@@ -891,14 +974,14 @@ impl Connection {
             }
         }
         if let Some(sub) = self.subs.remove(sid) {
-            self.broker.subs.write().unwrap().remove(&sub.subject, &sub);
+            self.broker.remove_subscription(&sub);
         }
     }
 
     fn remove_all_subscriptions(&mut self) {
         let mut index = self.broker.subs.write().unwrap();
         for (_, sub) in self.subs.drain() {
-            index.remove(&sub.subject, &sub);
+            self.broker.index_remove(&mut index, &sub);
         }
     }
 }
