@@ -1,0 +1,45 @@
+name: rerun-macos
+
+# GitHub-hosted macOS runners, arm64 especially, are capacity constrained: a queued job can
+# be cancelled with "The job was not acquired by Runner of type hosted even after multiple
+# attempts", failing the whole build. Rerun such a build when the only jobs that did not
+# pass are cancelled macOS builds, up to two more attempts.
+#
+# A workflow_run workflow only runs from the default branch.
+
+on:
+  workflow_run:
+    workflows: [build-workflow]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Rerun cancelled macOS builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          # Jobs of the last attempt that did not pass, as "name<TAB>conclusion"
+          not_passed=$(gh run view "$RUN_ID" --json jobs \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | [.name, .conclusion] | @tsv')
+          echo "Jobs that did not pass:"
+          echo "$not_passed"
+
+          # The check-build gate job fails whenever a build job does: ignore it
+          relevant=$(echo "$not_passed" | grep -v -E '^check-build	' || true)
+          cancelled_macos=$(echo "$relevant" | grep -c -E '^Build [^	]*-apple-darwin	cancelled$' || true)
+          others=$(echo "$relevant" | grep -c -v -E '^Build [^	]*-apple-darwin	cancelled$|^$' || true)
+
+          if [ "$cancelled_macos" -gt 0 ] && [ "$others" -eq 0 ]; then
+            echo "Only cancelled macOS builds: rerunning the failed jobs"
+            gh run rerun "$RUN_ID" --failed
+          else
+            echo "Not rerunning: the build failed for another reason ($others other jobs)"
+          fi

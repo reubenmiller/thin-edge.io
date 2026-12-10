@@ -208,6 +208,10 @@ jobs:
             host_os: ubuntu-24.04
             cargo_options: --no-run
 
+          # GitHub's macOS arm64 runners are capacity constrained: a job may wait and then be
+          # cancelled as "not acquired by Runner". So only the arm64 build uses them, and the
+          # x86_64 build runs natively on an Intel runner, from a separate pool.
+          # .github/workflows/rerun-macos.yml reruns the jobs that still get cancelled.
           - target: aarch64-apple-darwin
             build_with: clang
             host_os: macos-15
@@ -215,7 +219,7 @@ jobs:
 
           - target: x86_64-apple-darwin
             build_with: clang
-            host_os: macos-15
+            host_os: macos-15-intel
 
     steps:
       - if: ${{ contains(matrix.host_os, 'ubuntu') }}
