@@ -1,0 +1,244 @@
+name: broker-evidence
+
+# Linux evidence for tedge-broker that the conformance suite does not give,
+# with the binary as it is shipped (release profile, musl):
+#
+# - power cut: acknowledged messages survive a power cut with
+#   sync_interval: always (tests/broker-bench/POWER-CUT.md), on a GitHub VM
+#   with device-mapper. nats-server runs the same cycles as the reference, and
+#   tedge-broker with a 1 s sync interval as the control, which should lose
+#   messages: it shows the procedure detects a loss.
+# - benchmark: footprint and speed next to nats-server and mosquitto
+#   (tests/broker-bench), natively on amd64 and arm64.
+#
+# Runs on demand, weekly, and on pushes to spike/** branches (fork runs, as a
+# workflow can only be started by hand once it is on the default branch).
+
+on:
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: Power cuts per broker
+        default: "20"
+  schedule:
+    # Mondays 05:17 UTC
+    - cron: "17 5 * * 1"
+  push:
+    branches: ["spike/**"]
+    paths:
+      - "crates/core/tedge_broker/**"
+      - "tests/broker-bench/**"
+      - ".github/workflows/broker-evidence.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NATS_SERVER_VERSION: v2.15.3
+  CYCLES: ${{ inputs.cycles || '20' }}
+
+jobs:
+  build:
+    name: Build tedge (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Retrieve MSRV from workspace Cargo.toml
+        id: rust_version
+        uses: SebRollen/toml-action@v1.2.0
+        with:
+          file: Cargo.toml
+          field: "workspace.package.rust-version"
+      # nfpm, for the packages the build makes as well
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+      - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+      - uses: taiki-e/install-action@just
+      - name: Build, as released
+        run: just release ${{ matrix.target }} --toolchain ${{ steps.rust_version.outputs.value }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tedge-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/tedge
+          retention-days: 7
+          if-no-files-found: error
+
+  powercut:
+    name: Power cut (${{ matrix.name }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tedge-broker, sync always
+            kind: tedge-broker
+            sync: always
+            expect: no-loss
+          - name: nats-server, sync always (reference)
+            kind: nats
+            sync: always
+            expect: no-loss
+          - name: tedge-broker, sync 1s (control)
+            kind: tedge-broker
+            sync: 1s
+            expect: loss
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - name: Build the checker
+        run: go build -o powercut ./cmd/powercut
+      - name: Device-mapper
+        run: |
+          sudo modprobe dm-flakey || {
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe dm-flakey
+          }
+          sudo dmsetup targets
+      - uses: actions/download-artifact@v8
+        if: matrix.kind == 'tedge-broker'
+        with:
+          name: tedge-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/tedge
+      - name: Broker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          if [ "$KIND" = tedge-broker ]; then
+            chmod +x "$RUNNER_TEMP/tedge/tedge"
+            echo "BIN=$RUNNER_TEMP/tedge/tedge" >> "$GITHUB_ENV"
+            "$RUNNER_TEMP/tedge/tedge" --version
+          else
+            dl="$RUNNER_TEMP/nats"
+            mkdir -p "$dl"
+            gh release download "$NATS_SERVER_VERSION" --repo nats-io/nats-server --dir "$dl" \
+              --pattern "nats-server-$NATS_SERVER_VERSION-linux-amd64.tar.gz" --pattern SHA256SUMS
+            (cd "$dl" && sha256sum --check --ignore-missing --strict SHA256SUMS)
+            tar -xzf "$dl/nats-server-$NATS_SERVER_VERSION-linux-amd64.tar.gz" -C "$dl"
+            echo "BIN=$dl/nats-server-$NATS_SERVER_VERSION-linux-amd64/nats-server" >> "$GITHUB_ENV"
+          fi
+      - name: Cut the power ${{ env.CYCLES }} times
+        id: run
+        env:
+          KIND: ${{ matrix.kind }}
+          SYNC: ${{ matrix.sync }}
+          EXPECT: ${{ matrix.expect }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set +e
+          sudo SYNC_INTERVAL="$SYNC" ./powercut.sh "$KIND" "$BIN" "$CYCLES" 15 2>&1 | tee "$RUNNER_TEMP/powercut.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          summary=$(grep -E 'cycles lost acknowledged messages' "$RUNNER_TEMP/powercut.log" | tail -n 1)
+          echo "### Power cut: $NAME" >> "$GITHUB_STEP_SUMMARY"
+          echo "${summary:-no result (exit $status)}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$EXPECT" = no-loss ]; then
+            [ "$status" = 0 ] || { echo "::error::$NAME lost acknowledged messages"; exit 1; }
+          else
+            # The control must detect a loss, or the procedure proves nothing
+            case "$summary" in
+              "0 of "*|"") echo "::error::the control lost nothing: the procedure did not detect a loss"; exit 1 ;;
+            esac
+            echo "control lost messages, as expected"
+          fi
+      - name: Keep the logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$RUNNER_TEMP/powercut.log" "$RUNNER_TEMP/out/" 2>/dev/null || true
+          sudo sh -c 'for d in /tmp/powercut.*; do [ -d "$d" ] && cp "$d"/*.log "$RUNNER_TEMP/out/" 2>/dev/null; done; chmod -R a+r "$RUNNER_TEMP/out"' || true
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: powercut-${{ matrix.kind }}-${{ matrix.sync }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+
+  bench:
+    name: Benchmark (${{ matrix.arch }})
+    needs: [build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: tedge-${{ matrix.target }}
+          path: ${{ runner.temp }}/tedge
+      - name: Brokers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          chmod +x "$RUNNER_TEMP/tedge/tedge"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          dl="$RUNNER_TEMP/nats"
+          mkdir -p "$dl"
+          gh release download "$NATS_SERVER_VERSION" --repo nats-io/nats-server --dir "$dl" \
+            --pattern "nats-server-$NATS_SERVER_VERSION-linux-$ARCH.tar.gz" --pattern SHA256SUMS
+          (cd "$dl" && sha256sum --check --ignore-missing --strict SHA256SUMS)
+          tar -xzf "$dl/nats-server-$NATS_SERVER_VERSION-linux-$ARCH.tar.gz" -C "$dl"
+          echo "NATS_SERVER=$dl/nats-server-$NATS_SERVER_VERSION-linux-$ARCH/nats-server" >> "$GITHUB_ENV"
+          echo "MOSQUITTO=$(command -v mosquitto || echo /usr/sbin/mosquitto)" >> "$GITHUB_ENV"
+          {
+            echo '```'
+            "$RUNNER_TEMP/tedge/tedge" --version
+            "$dl/nats-server-$NATS_SERVER_VERSION-linux-$ARCH/nats-server" --version
+            mosquitto -h 2>&1 | head -n 1 || true
+            echo "$(nproc) CPUs, $(free -m | awk '/Mem:/ {print $2}') MiB"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Benchmark
+        env:
+          LABEL: Linux ${{ matrix.arch }} (GitHub runner), tedge musl release build
+        run: TEDGE="$RUNNER_TEMP/tedge/tedge" ./run.sh "$RUNNER_TEMP/bench" -- -runs 3
+      - name: Job summary
+        if: always()
+        run: cat "$RUNNER_TEMP/bench/results.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bench
+          retention-days: 14

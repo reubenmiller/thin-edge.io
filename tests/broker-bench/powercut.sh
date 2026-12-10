@@ -7,6 +7,9 @@
 #   sudo ./powercut.sh tedge-broker /usr/bin/tedge 20 15
 #   sudo ./powercut.sh nats /usr/local/bin/nats-server 20 15
 #
+# SYNC_INTERVAL (default always) sets the JetStream sync interval; set it to
+# e.g. 1s for a control run, which should lose messages.
+#
 # Needs Linux, root, device-mapper (dmsetup, the dm-flakey target),
 # losetup, mkfs.ext4 and a powercut binary (go build ./cmd/powercut) in
 # $POWERCUT or next to this script. Run it in a throw-away VM: it creates
@@ -38,6 +41,9 @@ work=$(mktemp -d /tmp/powercut.XXXXXX)
 mnt=$work/mnt
 dm=powercut$$
 nats_port=${NATS_PORT:-14222}
+# The JetStream sync interval. Anything but "always" is a control run, which
+# is expected to lose acknowledged messages (see POWER-CUT.md)
+sync_interval=${SYNC_INTERVAL:-always}
 mqtt_port=${MQTT_PORT:-11883}
 mkdir -p "$mnt"
 truncate -s 1G "$work/disk.img"
@@ -73,7 +79,7 @@ server_name: powercut
 listen: 127.0.0.1:$nats_port
 jetstream {
   store_dir: "$store"
-  sync_interval: always
+  sync_interval: $sync_interval
 }
 mqtt {
   listen: 127.0.0.1:$mqtt_port

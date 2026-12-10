@@ -58,6 +58,9 @@ Each cycle:
    ext4 replays its journal on mount, the broker starts on the recovered
    store and `powercut verify` checks every acknowledged message.
 
+`SYNC_INTERVAL=1s` runs the same cycles with another sync interval. That is
+the control: it shows the procedure does detect lost messages.
+
 The script prints one line per cycle and exits non-zero if any cycle lost an
 acknowledged message; the broker log and the acknowledgement logs stay in the
 directory it prints.

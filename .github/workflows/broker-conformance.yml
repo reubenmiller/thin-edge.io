@@ -21,7 +21,9 @@ on:
       # dependency updates (rustls, tokio, ...) reach the broker too
       - "Cargo.lock"
   push:
-    branches: [main]
+    # spike/**: fork runs, as a workflow can only be started by hand once it is
+    # on the default branch
+    branches: [main, "spike/**"]
     paths:
       - "crates/core/tedge_broker/**"
       - "crates/core/tedge/**"
