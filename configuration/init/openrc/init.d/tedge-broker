@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+description="tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto"
+command="/usr/bin/tedge-broker"
+: ${command_args=}
+: ${command_user=tedge}
+pidfile="/run/lock/${RC_SVCNAME}.lock"
+TEDGE_LOGFILE="${TEDGE_LOGFILE:-/var/log/${RC_SVCNAME}.log}"
+supervise_daemon_args=" --env TEDGE_RUN_LOCK_FILES=false"
+error_log="${TEDGE_LOGFILE}"
+
+start_pre()
+{
+    tedge init ||:
+    if [ -n "tedge" ]; then
+        checkpath --file --owner "tedge" "$TEDGE_LOGFILE"
+    fi
+}
+
+depend() {
+    after net
+}

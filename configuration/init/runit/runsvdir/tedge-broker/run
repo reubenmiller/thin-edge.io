@@ -1,0 +1,19 @@
+#!/bin/sh -e
+touch "/var/log/tedge-broker.log"
+DAEMON_USER="tedge"
+LOG_FILE="/var/log/tedge-broker.log"
+PIDFILE="/run/lock/tedge-broker.lock"
+
+mkdir -p /run/lock
+chown 1777 /run/lock
+touch "$PIDFILE"
+tedge init ||:
+
+if [ -n "$DAEMON_USER" ]; then
+    chown "$DAEMON_USER" "$PIDFILE"
+    chown "$DAEMON_USER" "/var/log/tedge-broker.log"
+fi
+# The embedded broker serves a connection per client
+# shellcheck disable=SC3045 # supported by dash, busybox ash and bash
+ulimit -n 65536 2>/dev/null || true
+exec chpst -u "$DAEMON_USER" "/usr/bin/tedge-broker"  >> "$LOG_FILE" 2>&1

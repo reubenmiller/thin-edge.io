@@ -86,3 +86,29 @@ Print current daemon status.
 ## Logging
 
 By default, standard output goes to `/var/log/tedge.log` and error output to `/var/log/tedge.err`. You can change where the logs will be written by changing `stdout_log` and `stderr_log`.
+
+## tedge-broker and tedge run all on other init systems
+
+The `tedge-broker` service (the broker in place of mosquitto) and the `tedge` service
+(`tedge run all`: the agent and the mappers in one process) are packaged for systemd only.
+Definitions for the other init systems that thin-edge.io supports are in:
+
+| Init system | Files |
+|---|---|
+| OpenRC | `openrc/init.d/<name>`, `openrc/conf.d/<name>` |
+| SysVinit | `sysvinit/init.d/<name>` |
+| s6-overlay | `s6-overlay/s6-rc.d/<name>` and `<name>-log` |
+| runit | `runit/runsvdir/<name>/run` |
+
+They are generated from the templates of [thin-edge/tedge-services](https://github.com/thin-edge/tedge-services),
+like the definitions of the other thin-edge.io services, with an open file limit of 65536 added.
+The s6-overlay services are disabled unless `SERVICE_TEDGE=1` or `SERVICE_TEDGE_BROKER=1` is set,
+as they replace the tedge-agent and tedge-mapper-* services, and mosquitto.
+
+Only one of `tedge` and the separate `tedge-agent` and `tedge-mapper-*` services can run,
+and only one of `tedge-broker`, mosquitto and `tedge` with `broker.enable` can listen on the
+MQTT port. Unlike systemd, these init systems do not stop the other one: stop and disable it first.
+
+`tedge connect` and `tedge disconnect` use the `is_enabled` action of `/etc/tedge/system.toml`,
+when it is defined, to find the broker and whether `tedge run all` is in use
+(see `../contrib/system/*/system.toml`).
