@@ -2,6 +2,9 @@
 Description=tedge-mapper-aws checks Thin Edge JSON measurements and forwards to AWS IoT Core.
 After=syslog.target network.target mosquitto.service
 PartOf=tedge-mapper-aws.target
+# This mapper also runs inside the tedge service (tedge run all); only one of the two can run.
+# Starting either one stops the other.
+Conflicts=tedge.service
 
 [Service]
 User=tedge

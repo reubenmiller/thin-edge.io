@@ -1,7 +1,8 @@
 [Unit]
 Description=thin-edge.io components running in one process (tedge run all): the agent, the configured mappers and, with broker.enable, tedge-broker
 After=syslog.target network.target mosquitto.service tedge-broker.service
-# The same components as separate services; only one of the two can run
+# The same components as separate services; only one of the two can run.
+# The profiled tedge-mapper-*@.service units declare the conflict themselves.
 Conflicts=tedge-agent.service tedge-mapper-c8y.service tedge-mapper-aws.service tedge-mapper-az.service tedge-mapper-collectd.service tedge-mapper-local.service
 
 [Service]
