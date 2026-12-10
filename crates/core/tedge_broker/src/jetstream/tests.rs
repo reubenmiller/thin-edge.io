@@ -450,30 +450,66 @@ fn last_per_subject_consumer_keeps_its_undelivered_messages_over_a_restart() {
 }
 
 #[test]
-fn consumer_filters_must_overlap_the_stream_subjects() {
+fn consumer_filters_are_checked_as_nats_server_does() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S", "subjects": ["te.>"]}));
-    for filter in ["te/device/main/#", "other.>", "te"] {
-        let reply = create_consumer(
-            &mut t,
-            "S",
-            json!({"durable_name": "c", "filter_subject": filter}),
-        );
-        assert_eq!(reply["error"]["err_code"], 10093, "{filter}: {reply}");
+    for (config, code) in [
+        (json!({"filter_subject": "a..b"}), 10052),
+        (json!({"filter_subject": "a.>.b"}), 10052),
+        (json!({"filter_subjects": ["te.a", ""]}), 10139),
+        (json!({"filter_subjects": ["te.>", "te.a"]}), 10138),
+        (json!({"filter_subjects": ["te.*", "te.a"]}), 10138),
+        (
+            json!({"filter_subject": "te.a", "filter_subjects": ["te.b"]}),
+            10136,
+        ),
+    ] {
+        let mut config = config;
+        config["durable_name"] = json!("c");
+        let reply = create_consumer(&mut t, "S", config.clone());
+        assert_eq!(reply["error"]["err_code"], code, "{config}: {reply}");
     }
-    let reply = create_consumer(
-        &mut t,
-        "S",
-        json!({"durable_name": "c", "filter_subjects": ["te.device.>", "nope"]}),
-    );
-    assert_eq!(reply["error"]["err_code"], 10093, "{reply}");
-    for filter in ["te.device.>", "*.device", ">", "te.*.main.m.temp"] {
+    // Filters outside the stream's subjects are accepted, as by nats-server:
+    // a mirror or a stream with sources lists no subjects at all.
+    for filter in ["te/device/main/#", "other.>", "te", "te.device.>", ">"] {
         let reply = create_consumer(
             &mut t,
             "S",
             json!({"durable_name": "c", "filter_subject": filter}),
         );
         assert!(reply.get("error").is_none(), "{filter}: {reply}");
+    }
+    let reply = create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "d", "filter_subjects": ["te.a.>", "te.b", "x.*"]}),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+}
+
+#[test]
+fn filtered_consumers_read_mirrors_and_sourced_streams() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "O", "subjects": ["o.*"]}));
+    for (subject, p) in [("o.a", "a1"), ("o.b", "b1"), ("o.a", "a2")] {
+        t.publish(subject, None, p);
+    }
+    create_stream(&mut t, json!({"name": "M", "mirror": {"name": "O"}}));
+    create_stream(&mut t, json!({"name": "S", "sources": [{"name": "O"}]}));
+    t.engine.commit();
+    for stream in ["M", "S"] {
+        let reply = create_consumer(
+            &mut t,
+            stream,
+            json!({"durable_name": "c", "filter_subject": "o.a", "ack_policy": "none"}),
+        );
+        assert!(reply.get("error").is_none(), "{stream}: {reply}");
+        let got: Vec<String> = t
+            .fetch(stream, "c", 5)
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(got, vec!["a1", "a2"], "{stream}");
     }
 }
 

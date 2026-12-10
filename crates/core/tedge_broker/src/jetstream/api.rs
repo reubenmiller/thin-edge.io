@@ -618,6 +618,48 @@ impl ConsumerConfig {
         {
             return Err(ApiError::bad_request("negative pull request limit"));
         }
+        self.validate_filters()
+    }
+
+    /// Checks the filters as nats-server does. Like nats-server, it does
+    /// not check them against the stream's subjects: a mirror or a stream
+    /// with sources holds subjects it does not list.
+    fn validate_filters(&self) -> Result<(), ApiError> {
+        if self.filter_subject.is_some() && !self.filter_subjects.is_empty() {
+            return Err(ApiError::new(
+                400,
+                10136,
+                "consumer cannot have both FilterSubject and FilterSubjects specified",
+            ));
+        }
+        if self.filter_subjects.iter().any(String::is_empty) {
+            return Err(ApiError::new(
+                400,
+                10139,
+                "consumer filter in FilterSubjects cannot be empty",
+            ));
+        }
+        let filters: Vec<&String> = self
+            .filter_subject
+            .iter()
+            .chain(&self.filter_subjects)
+            .collect();
+        for (i, filter) in filters.iter().enumerate() {
+            if !crate::protocol::is_valid_subscribe_subject(filter.as_bytes()) {
+                return Err(ApiError::new(500, 10052, "invalid subject"));
+            }
+            let overlaps = filters
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && subject_is_subset(filter.as_bytes(), other.as_bytes()));
+            if overlaps {
+                return Err(ApiError::new(
+                    400,
+                    10138,
+                    "consumer subject filters cannot overlap",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -816,6 +858,38 @@ pub(crate) fn subjects_overlap(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
+/// Whether every subject `subject` matches is also matched by `of`; both
+/// may hold wildcards (nats-server's `subjectIsSubsetMatch`)
+pub(crate) fn subject_is_subset(subject: &[u8], of: &[u8]) -> bool {
+    let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
+    let mut n = 0;
+    for (i, t2) in of.split(|b| *b == b'.').enumerate() {
+        n = i + 1;
+        let Some(t1) = tokens.get(i) else {
+            return false;
+        };
+        if t2.is_empty() {
+            return false;
+        }
+        if t2 == b">" {
+            return true;
+        }
+        if t1.is_empty() || *t1 == b">" {
+            return false;
+        }
+        if *t1 == b"*" {
+            if t2 != b"*" {
+                return false;
+            }
+            continue;
+        }
+        if t2 != b"*" && t1 != &t2 {
+            return false;
+        }
+    }
+    tokens.len() == n
+}
+
 /// Whether `subject` matches `filter`, which may hold `*` and `>` wildcards
 pub(crate) fn subject_matches(filter: &[u8], subject: &[u8]) -> bool {
     let mut f = filter.split(|b| *b == b'.');
@@ -941,6 +1015,16 @@ mod tests {
 
     #[test]
     fn overlapping_subjects() {
+        assert!(subject_is_subset(b"a.b", b"a.b"));
+        assert!(subject_is_subset(b"a.b", b"a.*"));
+        assert!(subject_is_subset(b"a.*", b"a.>"));
+        assert!(subject_is_subset(b"a.b.c", b">"));
+        assert!(subject_is_subset(b"a.*", b"*.*"));
+        assert!(!subject_is_subset(b"a.>", b"a.*"));
+        assert!(!subject_is_subset(b"a.*", b"a.b"));
+        assert!(!subject_is_subset(b"a", b"a.b"));
+        assert!(!subject_is_subset(b"a.b", b"a"));
+        assert!(!subject_is_subset(b"a.b", b"a.c"));
         assert!(subjects_overlap(b"a.b", b"a.b"));
         assert!(subjects_overlap(b"a.*", b"a.b"));
         assert!(subjects_overlap(b"a.b", b"*.b"));
