@@ -77,6 +77,7 @@ The [predefined plugins](https://github.com/thin-edge/thin-edge.io/tree/main/con
 | 05_entities.sh     | Collects the metadata of all registered entities                                        |
 | 06_internal.sh     | Copies internal state files                                                             |
 | 07_mosquitto.sh    | Collects mosquitto logs (skipped when using the built-in bridge)                        |
+| 09_tedge_broker.sh | Tells the active broker; collects `tedge-broker` logs, settings (secrets redacted), state sizes, health and streams |
 | template.sh.ignore | A template for creating custom diagnostic plugin                                        |
 
 ### Disabling plugins

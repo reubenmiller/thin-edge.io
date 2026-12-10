@@ -271,6 +271,27 @@ components. Definitions for OpenRC, SysVinit, s6-overlay and runit are in
 On Debian, `tedge-full` accepts the `tedge-broker` package in place of
 mosquitto; rpm uses a boolean dependency, and apk still needs mosquitto.
 
+### Health status and diagnostics
+
+Configured by `tedge.toml` (as the `tedge-broker` service or inside `tedge run all`),
+the broker reports its health as the other thin-edge.io services do. It registers
+itself as the service `tedge-broker` of the device (`mqtt.device_topic_id`, under
+`mqtt.topic_root`), keeps its status retained on
+`te/device/main/service/tedge-broker/status/health` (`up`, with `pid` and `time` in
+`service.timestamp_format`, once it serves clients; `down` when it stops cleanly),
+and answers health checks on `.../service/tedge-broker/cmd/health/check` and on the
+device's `.../cmd/health/check`. Being the broker, it publishes these itself and has
+no last will: after a crash, `up` stays retained until it is restarted. The mappers
+report it to the cloud as any other service, and `tedge-watchdog` monitors it when
+`tedge-broker.service` sets `WatchdogSec`; inside `tedge run all`, the watchdog of
+the `tedge` service checks it with the other components. Started with `-c` (a
+nats-server style file, without `tedge.toml`), it publishes no health status.
+
+`tedge diag collect` runs `09_tedge_broker.sh`, which records which broker is active,
+the `tedge-broker` journal (or `/var/log/tedge-broker.log`), the broker settings with
+secrets redacted, the file sizes of `broker.state.path` (never its content), and, when
+the broker runs, its health status and `tedge nats stream ls`.
+
 The container image holds `/etc/tedge/tedge-broker.conf` for a broker
 container; `containers/tedge/docker-compose.tedge-broker.yaml` runs the broker,
 agent and Cumulocity mapper as separate containers, or all of them in one with
