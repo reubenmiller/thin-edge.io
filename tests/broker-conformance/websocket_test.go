@@ -690,3 +690,140 @@ func TestWebsocket_MQTTCertificateOfAnotherCAIsNoLogin(t *testing.T) {
 	wait(t, c.Publish(topic, 1, false, "x"))
 	recv(t, ch)
 }
+
+// startTedgeTomlWebsockets starts tedge-broker as `tedge run all` does, from
+// tedge.toml in a fresh configuration directory, with the
+// broker.nats.websocket.* and broker.mqtt.websocket.* settings: wss with
+// client certificates of the test CA, and one allowed origin. It returns the
+// NATS websocket listener and the MQTT websocket listener.
+func startTedgeTomlWebsockets(t *testing.T, p *testPKI, origin string) (*wsBroker, *wsBroker) {
+	t.Helper()
+	b, err := NewBroker(KindTedgeBroker, broker.Bin, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	natsWS, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mqttWS, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := func(port int) string {
+		return fmt.Sprintf("bind.address = \"127.0.0.1\"\nbind.port = %d\ncert_file = %q\nkey_file = %q\nca_path = %q\nallowed_origins = [%q]\n",
+			port, p.server, p.serverKey, p.ca, origin)
+	}
+	toml := fmt.Sprintf(`[mqtt.bind]
+address = "127.0.0.1"
+port = %d
+
+[broker]
+state.path = %q
+stream.enable = false
+
+[broker.nats.bind]
+address = "127.0.0.1"
+port = %d
+
+[broker.nats.websocket]
+%s
+[broker.mqtt.websocket]
+%s`, b.MQTTPort, filepath.Join(b.Dir, "store"), b.Port, listener(natsWS), listener(mqttWS))
+	configDir := filepath.Join(b.Dir, "tedge")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "tedge.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b.logFile, err = os.Create(filepath.Join(b.Dir, "broker.log")); err != nil {
+		t.Fatal(err)
+	}
+	b.cmd = exec.Command(b.Bin, "--config-dir", configDir)
+	b.cmd.Env = append(os.Environ(), "TEDGE_CONFIG_DIR="+configDir)
+	b.cmd.Stdout, b.cmd.Stderr = b.logFile, b.logFile
+	if err := b.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b.Stop()
+		if t.Failed() {
+			if log, err := os.ReadFile(filepath.Join(b.Dir, "broker.log")); err == nil {
+				t.Logf("tedge.toml:\n%s\nbroker log:\n%s", toml, log)
+			}
+		}
+	})
+	for _, port := range []int{b.Port, b.MQTTPort, natsWS, mqttWS} {
+		if err := waitPort(port, 15*time.Second); err != nil {
+			t.Fatalf("port %d not open: %v", port, err)
+		}
+	}
+	return &wsBroker{Broker: b, WSPort: natsWS, TLS: true, MQTTPath: "/mqtt"},
+		&wsBroker{Broker: b, WSPort: mqttWS, TLS: true, MQTTPath: "/"}
+}
+
+// The websocket listeners as configured in tedge.toml, over the wire: wss,
+// client certificates from ca_path, and allowed_origins, for NATS and MQTT
+// clients. nats-server gets the same settings in its websocket block, and
+// serves MQTT on its /mqtt path.
+func TestWebsocket_TedgeTomlListeners(t *testing.T) {
+	requireTier(t, "websocket")
+	requireNATS(t)
+	p := certs(t)
+	const good, evil = "https://good.example", "https://evil.example"
+	var natsWS, mqttWS *wsBroker
+	if broker.Kind == KindTedgeBroker {
+		natsWS, mqttWS = startTedgeTomlWebsockets(t, p, good)
+	} else {
+		natsWS = startNATSWebsocket(t, p.tlsBlock("  verify: true\n")+fmt.Sprintf("allowed_origins: [%q]\n", good), "")
+		mqttWS = natsWS
+	}
+	withCert := nats.Secure(p.clientTLS(true))
+	origin := func(o string) nats.Option {
+		return nats.WebSocketConnectionHeaders(http.Header{"Origin": []string{o}})
+	}
+
+	// NATS: wss with a client certificate, from an allowed origin or none
+	roundTrip(t, wsNATS(t, natsWS, withCert), uniq("toml.nats"))
+	roundTrip(t, wsNATS(t, natsWS, withCert, origin(good)), uniq("toml.nats.origin"))
+	if nc, err := tryWSNATS(natsWS, "", withCert, origin(evil)); err == nil {
+		nc.Close()
+		t.Fatal("NATS websocket client from an origin not allowed connected")
+	}
+	if nc, err := tryWSNATS(natsWS, "", nats.Secure(p.clientTLS(false))); err == nil {
+		nc.Close()
+		t.Fatal("NATS websocket client without a certificate connected")
+	}
+	plain := *natsWS
+	plain.TLS = false
+	if nc, err := tryWSNATS(&plain, ""); err == nil {
+		nc.Close()
+		t.Fatal("plain NATS websocket client connected to a wss listener")
+	}
+
+	// MQTT: the same
+	mqttCert := func(o *mqtt.ClientOptions) { o.SetTLSConfig(p.clientTLS(true)) }
+	mqttOrigin := func(origin string) mqttOpt {
+		return func(o *mqtt.ClientOptions) { o.SetHTTPHeaders(http.Header{"Origin": []string{origin}}) }
+	}
+	c := wsMQTT(t, mqttWS, uniq("toml"), true, mqttCert, mqttOrigin(good))
+	ch := make(chan mqtt.Message, 1)
+	topic := uniq("toml") + "/mqtt"
+	wait(t, c.Subscribe(topic, 1, func(_ mqtt.Client, m mqtt.Message) { ch <- m }))
+	nc := wsNATS(t, natsWS, withCert)
+	if err := nc.Publish(strings.ReplaceAll(topic, "/", "."), []byte("from nats")); err != nil {
+		t.Fatal(err)
+	}
+	if m := recv(t, ch); string(m.Payload()) != "from nats" {
+		t.Fatalf("got %q", m.Payload())
+	}
+	if c, err := tryWSMQTT(mqttWS, uniq("evil"), true, mqttCert, mqttOrigin(evil)); err == nil {
+		c.Disconnect(0)
+		t.Fatal("MQTT websocket client from an origin not allowed connected")
+	}
+	if c, err := tryWSMQTT(mqttWS, uniq("nocert"), true); err == nil {
+		c.Disconnect(0)
+		t.Fatal("MQTT websocket client without a certificate connected")
+	}
+}
