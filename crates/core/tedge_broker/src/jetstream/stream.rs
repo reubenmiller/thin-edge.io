@@ -887,6 +887,68 @@ impl Stream {
         Ok(None)
     }
 
+    /// Sequence of the first message stored at or after `time`, or the one
+    /// after the last if there is none, as nats-server's `GetSeqFromTime`
+    pub fn seq_at_time(&mut self, time: i64) -> Result<u64, ApiError> {
+        let last = self.store.state().last_seq;
+        Ok(self.store.seq_at_time(time)?.unwrap_or(last + 1))
+    }
+
+    /// Stored messages from `seq` on, on subjects matching `filter` if any
+    ///
+    /// Without a filter it is counted from the store's bookkeeping; with one
+    /// the messages are read, one at a time.
+    pub fn count_pending(&mut self, seq: u64, filter: Option<&[u8]>) -> Result<u64, ApiError> {
+        let Some(filter) = filter else {
+            return Ok(self.store.count_from(seq));
+        };
+        let mut count = 0;
+        let mut seq = seq;
+        while let Some(msg) = self.store.next_from(seq)? {
+            seq = msg.seq + 1;
+            if subject_matches(filter, &msg.subject) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Sequences of the newest message up to `up_to` on each subject matching
+    /// one of `filters`, in order; `None` if more than `limit` subjects match
+    pub fn last_seqs(
+        &mut self,
+        filters: &[String],
+        up_to: u64,
+        limit: usize,
+    ) -> Result<Option<Vec<u64>>, ApiError> {
+        let mut last: HashMap<Bytes, u64> = HashMap::new();
+        let mut seq = 0;
+        while let Some(msg) = self.store.next_from(seq + 1)? {
+            seq = msg.seq;
+            if seq > up_to {
+                break;
+            }
+            if !filters
+                .iter()
+                .any(|f| subject_matches(f.as_bytes(), &msg.subject))
+            {
+                continue;
+            }
+            if let Some(s) = last.get_mut(&msg.subject[..]) {
+                *s = seq;
+                continue;
+            }
+            if last.len() == limit {
+                return Ok(None);
+            }
+            // A copy: the read block the subject points into stays shared otherwise.
+            last.insert(Bytes::copy_from_slice(&msg.subject), seq);
+        }
+        let mut seqs: Vec<u64> = last.into_values().collect();
+        seqs.sort_unstable();
+        Ok(Some(seqs))
+    }
+
     /// First stored message at or after `seq` on a subject matching `filter`
     pub fn next_for_subject(
         &mut self,

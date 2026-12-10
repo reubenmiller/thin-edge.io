@@ -616,6 +616,24 @@ impl StreamStore {
         Ok(seq)
     }
 
+    /// The number of stored messages with a sequence of at least `seq`,
+    /// without reading any of them
+    pub fn count_from(&self, seq: u64) -> u64 {
+        let from = seq.max(self.first_seq);
+        if from > self.last_seq || self.msgs == 0 {
+            return 0;
+        }
+        if from == self.first_seq {
+            return self.msgs;
+        }
+        let held: u64 = self
+            .segments
+            .iter()
+            .map(|s| s.next_seq.saturating_sub(s.first_seq.max(from)))
+            .sum();
+        held.saturating_sub(self.deleted.range(from..).count() as u64)
+    }
+
     /// Returns the first stored message with a sequence of at least `seq`
     pub fn next_from(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = seq.max(self.first_seq);

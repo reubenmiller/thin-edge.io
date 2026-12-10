@@ -1291,6 +1291,190 @@ fn cycles_and_mirrors_with_sources_are_refused() {
     assert_eq!(codes, vec![10052, 10052, 10031, 10034, 10140]);
 }
 
+/// Sends a direct get and sums up the replies: `<seq> <subject>` per
+/// message, with `p=<pending>` in a batch, and the status line at the end
+fn direct(t: &mut TestEngine, stream: &str, body: &str) -> Vec<String> {
+    t.take();
+    t.send(
+        &format!("$JS.API.DIRECT.GET.{stream}"),
+        Some("r"),
+        None,
+        body,
+    );
+    t.take()
+        .into_iter()
+        .filter(|(to, _)| to == "r")
+        .map(|(_, m)| {
+            let h = m.headers.unwrap_or_default();
+            let text = String::from_utf8_lossy(&h);
+            if let Some(status) = text
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("NATS/1.0 "))
+            {
+                let mut line = status.to_string();
+                for key in [
+                    "Nats-Num-Pending",
+                    "Nats-Last-Sequence",
+                    "Nats-UpTo-Sequence",
+                ] {
+                    if let Some(v) = api::header(&h, key) {
+                        line.push_str(&format!(" {key}={v}"));
+                    }
+                }
+                return line;
+            }
+            let mut line = format!(
+                "{} {}",
+                api::header(&h, "Nats-Sequence").unwrap_or("-"),
+                api::header(&h, "Nats-Subject").unwrap_or("-"),
+            );
+            if let Some(p) = api::header(&h, "Nats-Num-Pending") {
+                line.push_str(&format!(" p={p}"));
+            }
+            line
+        })
+        .collect()
+}
+
+#[test]
+fn direct_get_by_start_time_answers_one_message_unless_batched() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "D", "subjects": ["d.*"], "allow_direct": true}),
+    );
+    for s in ["a", "b", "c"] {
+        t.publish(&format!("d.{s}"), None, s);
+    }
+    let epoch = r#""start_time":"1970-01-01T00:00:00Z""#;
+    assert_eq!(direct(&mut t, "D", &format!("{{{epoch}}}")), vec!["1 d.a"]);
+    assert_eq!(
+        direct(&mut t, "D", &format!("{{{epoch},\"batch\":2}}")),
+        vec![
+            "1 d.a p=2",
+            "2 d.b p=1",
+            "204 EOB Nats-Num-Pending=1 Nats-Last-Sequence=2"
+        ]
+    );
+    assert_eq!(
+        direct(&mut t, "D", &format!("{{{epoch},\"seq\":3}}")),
+        vec!["408 Bad Request"]
+    );
+    assert_eq!(
+        direct(&mut t, "D", r#"{"start_time":"2200-01-01T00:00:00Z"}"#),
+        vec!["404 Message Not Found"]
+    );
+    assert_eq!(
+        direct(&mut t, "D", r#"{"start_time":"yesterday"}"#),
+        vec!["408 Malformed Request"]
+    );
+    // STREAM.MSG.GET takes a start time too, and no batch.
+    let reply = t.request(
+        "STREAM.MSG.GET.D",
+        json!({"start_time": "1970-01-01T00:00:00Z"}),
+    );
+    assert_eq!(reply["message"]["seq"], 1, "{reply}");
+    let reply = t.request("STREAM.MSG.GET.D", json!({"seq": 1, "batch": 2}));
+    assert_eq!(reply["error"]["err_code"], 10003, "{reply}");
+}
+
+#[test]
+fn direct_get_batches_stop_at_max_bytes() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "D", "subjects": ["d.*"], "allow_direct": true}),
+    );
+    for s in ["a", "b", "c", "d", "e"] {
+        t.publish(&format!("d.{s}"), None, "0123456789");
+    }
+    assert_eq!(
+        direct(&mut t, "D", r#"{"seq":1,"batch":5,"max_bytes":1}"#),
+        vec![
+            "1 d.a p=4",
+            "204 EOB Nats-Num-Pending=4 Nats-Last-Sequence=1"
+        ]
+    );
+    // 13 bytes a message: the third reaches 39.
+    assert_eq!(
+        direct(&mut t, "D", r#"{"seq":1,"batch":5,"max_bytes":30}"#).len(),
+        4
+    );
+    assert_eq!(
+        direct(&mut t, "D", r#"{"multi_last":["d.*"],"max_bytes":1}"#),
+        vec![
+            "1 d.a p=4",
+            "204 EOB Nats-Num-Pending=4 Nats-Last-Sequence=1 Nats-UpTo-Sequence=5"
+        ]
+    );
+}
+
+#[test]
+fn direct_get_multi_last_is_limited_to_1024_subjects() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "D", "subjects": ["d.>"], "allow_direct": true}),
+    );
+    for i in 0..1025 {
+        // No reply subject: no ack to sync for
+        t.send(&format!("d.k{i}"), None, None, "v");
+    }
+    assert_eq!(
+        direct(&mut t, "D", r#"{"multi_last":["d.>"]}"#),
+        vec!["413 Too Many Results"]
+    );
+    let got = direct(&mut t, "D", r#"{"multi_last":["d.k1", "d.k1000"]}"#);
+    assert_eq!(
+        got,
+        vec![
+            "2 d.k1 p=1",
+            "1001 d.k1000 p=0",
+            "204 EOB Nats-Num-Pending=0 Nats-Last-Sequence=1001 Nats-UpTo-Sequence=1025"
+        ]
+    );
+    assert_eq!(
+        direct(&mut t, "D", r#"{"multi_last":["e.>"]}"#),
+        vec!["404 No Results"]
+    );
+    assert_eq!(
+        direct(
+            &mut t,
+            "D",
+            r#"{"multi_last":["d.k1"],"up_to_time":"1970-01-01T00:00:00Z"}"#
+        ),
+        vec!["404 No Results"]
+    );
+    assert_eq!(
+        direct(
+            &mut t,
+            "D",
+            r#"{"multi_last":["d.k1"],"next_by_subj":"d.k1"}"#
+        ),
+        vec!["408 Bad Request"]
+    );
+}
+
+#[test]
+fn direct_get_without_headers_sends_the_payload_alone() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "D", "subjects": ["d.*"], "allow_direct": true}),
+    );
+    t.publish("d.a", Some("NATS/1.0\r\nX: 1\r\n\r\n"), "v");
+    t.take();
+    t.send(
+        "$JS.API.DIRECT.GET.D",
+        Some("r"),
+        None,
+        r#"{"seq":1,"no_hdr":true}"#,
+    );
+    let (_, msg) = t.take().pop().unwrap();
+    assert_eq!((msg.headers, msg.payload), (None, Bytes::from("v")));
+}
+
 #[test]
 fn source_positions_are_saved_only_once_their_messages_are_synced() {
     let dir = tempfile::tempdir().unwrap();

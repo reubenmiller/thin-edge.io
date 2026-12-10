@@ -421,6 +421,38 @@ fn a_skipped_message_takes_a_sequence_and_stores_nothing() {
 }
 
 #[test]
+fn count_from_counts_stored_messages_across_gaps_and_deletes() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 0..20 {
+        append(&mut store, "s", &format!("message {i:02}"));
+    }
+    store.delete(5).unwrap();
+    store.delete(12).unwrap();
+    store.skip_to(31).unwrap();
+    for i in 0..3 {
+        append(&mut store, "s", &format!("late {i}"));
+    }
+    store.purge_before(3).unwrap();
+    let counted = |store: &mut StreamStore, from: u64| {
+        let mut n = 0;
+        let mut seq = from;
+        while let Some(m) = store.next_from(seq).unwrap() {
+            n += 1;
+            seq = m.seq + 1;
+        }
+        n
+    };
+    for from in [0, 1, 3, 4, 5, 6, 12, 13, 20, 21, 25, 31, 33, 34, 99] {
+        assert_eq!(
+            store.count_from(from),
+            counted(&mut store, from),
+            "from {from}"
+        );
+    }
+}
+
+#[test]
 fn sync_marks_are_reached_only_when_every_earlier_sync_is_done() {
     let t = TestStore::new();
     let mut store = t.open(small_segments());

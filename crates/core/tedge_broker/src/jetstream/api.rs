@@ -723,18 +723,27 @@ pub(crate) struct MsgGetRequest {
     pub seq: u64,
     pub last_by_subj: Option<String>,
     pub next_by_subj: Option<String>,
-    /// Direct get only: up to this many messages, then `204 EOB`
-    pub batch: u64,
+    /// Direct get only: up to this many messages, then `204 EOB`. Signed,
+    /// as nats-server reads it.
+    pub batch: i64,
+    /// Direct get only: stop once this many bytes were sent (0: 64 MiB)
+    pub max_bytes: i64,
+    /// Start at the first message at or after this time, in nanoseconds
+    #[serde(deserialize_with = "rfc3339_opt")]
+    pub start_time: Option<i64>,
     /// Direct get only: the newest message of each subject matching these
     pub multi_last: Vec<String>,
     /// Direct get only: `multi_last` up to this sequence
     pub up_to_seq: u64,
-    /// Direct get only: start at the first message at or after this time
-    pub start_time: Option<String>,
+    /// Direct get only: `multi_last` up to this time, in nanoseconds
+    #[serde(deserialize_with = "rfc3339_opt")]
+    pub up_to_time: Option<i64>,
+    /// Leave out the headers, stored and added
+    pub no_hdr: bool,
 }
 
 impl MsgGetRequest {
-    /// Asks for nothing at all
+    /// Asks for nothing at all, so a direct get answers `408 Empty Request`
     pub fn is_empty(&self) -> bool {
         self.seq == 0
             && self.last_by_subj.is_none()
@@ -743,17 +752,48 @@ impl MsgGetRequest {
             && self.start_time.is_none()
     }
 
-    /// Asks for one message, by sequence, last or next by subject
-    pub fn is_single(&self) -> bool {
-        let one_way = match (
-            &self.last_by_subj,
-            self.seq > 0 || self.next_by_subj.is_some(),
-        ) {
-            (Some(_), true) => false,
-            (Some(_), false) => true,
-            (None, ok) => ok,
-        };
-        one_way && self.batch == 0 && self.multi_last.is_empty() && self.start_time.is_none()
+    /// Options a direct get refuses together with `408 Bad Request`, as
+    /// nats-server does
+    pub fn direct_conflict(&self) -> bool {
+        let last = self.last_by_subj.is_some();
+        let next = self.next_by_subj.is_some();
+        let multi = !self.multi_last.is_empty();
+        (self.seq > 0 && last)
+            || (self.seq > 0 && self.start_time.is_some())
+            || (self.start_time.is_some() && last)
+            || (last && next)
+            || (last && self.batch > 0)
+            || (last && multi)
+            || (next && multi)
+            || (self.up_to_seq > 0 && self.up_to_time.is_some())
+    }
+
+    /// Whether `STREAM.MSG.GET` refuses the request as a bad request: it
+    /// answers one message, found one way
+    pub fn msg_get_conflict(&self) -> bool {
+        let last = self.last_by_subj.is_some();
+        self.batch > 0
+            || self.max_bytes > 0
+            || (self.seq > 0 && last)
+            || (self.seq == 0 && !last && self.next_by_subj.is_none() && self.start_time.is_none())
+            || (self.seq > 0 && self.start_time.is_some())
+            || (self.start_time.is_some() && last)
+            || (last && self.next_by_subj.is_some())
+    }
+}
+
+/// An optional RFC 3339 time, as nanoseconds since the epoch
+fn rfc3339_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => match OffsetDateTime::parse(&s, &Rfc3339) {
+            // Times beyond the range, such as Go's zero time, are clamped.
+            Ok(t) => Ok(Some(
+                t.unix_timestamp_nanos()
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            )),
+            Err(_) => Err(serde::de::Error::custom(format!("invalid time {s:?}"))),
+        },
     }
 }
 

@@ -832,26 +832,31 @@ impl Engine {
         Ok(json!({"total": total, "offset": request.offset, "limit": PAGE, "streams": infos}))
     }
 
-    /// The message a `STREAM.MSG.GET` or `DIRECT.GET` request asks for
+    /// The one message a `STREAM.MSG.GET` or a single `DIRECT.GET` asks
+    /// for: by sequence (or time), the next on a subject, or the last on one
     fn find_message(
         &mut self,
         name: &str,
         request: &MsgGetRequest,
     ) -> Result<crate::store::StoredMessage, ApiError> {
         let stream = self.stream(name)?;
-        let found = match (&request.last_by_subj, &request.next_by_subj) {
-            (Some(subject), _) => stream.last_matching(subject.as_bytes())?,
-            (None, Some(filter)) => {
-                stream.next_for_subject(request.seq.max(1), filter.as_bytes())?
-            }
-            (None, None) => stream.store.get(request.seq)?,
+        let seq = match request.start_time {
+            Some(time) => stream.seq_at_time(time)?,
+            None => request.seq,
+        };
+        let found = match (&request.next_by_subj, &request.last_by_subj) {
+            (Some(filter), _) => stream.next_for_subject(seq.max(1), filter.as_bytes())?,
+            (None, _) if seq > 0 => stream.store.get(seq)?,
+            (None, Some(subject)) => stream.last_matching(subject.as_bytes())?,
+            (None, None) => None,
         };
         found.ok_or_else(ApiError::message_not_found)
     }
 
     fn msg_get(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let request: MsgGetRequest = parse(payload)?;
-        if !request.is_single() {
+        self.stream(name)?;
+        if request.msg_get_conflict() {
             return Err(ApiError::new(400, 10003, "bad request"));
         }
         let msg = self.find_message(name, &request)?;
@@ -863,7 +868,7 @@ impl Engine {
         if !msg.payload.is_empty() {
             message["data"] = json!(BASE64_STANDARD.encode(&msg.payload));
         }
-        if let Some(h) = &msg.headers {
+        if let (Some(h), false) = (&msg.headers, request.no_hdr) {
             message["hdrs"] = json!(BASE64_STANDARD.encode(h));
         }
         Ok(json!({"message": message}))
@@ -900,147 +905,212 @@ impl Engine {
             // nats-server has no responder for such a stream.
             return self.status_reply(reply, "503");
         }
+        let empty = payload.iter().all(u8::is_ascii_whitespace);
         let request = if !last_by_subject.is_empty() {
+            let request = if empty {
+                MsgGetRequest::default()
+            } else {
+                match serde_json::from_slice::<MsgGetRequest>(payload) {
+                    Ok(r) => r,
+                    Err(_) => return self.status_reply(reply, "408 Malformed Request"),
+                }
+            };
+            // The subject says what to get; the body may only add `no_hdr`.
+            if !request.is_empty()
+                || request.batch != 0
+                || request.up_to_seq != 0
+                || request.up_to_time.is_some()
+            {
+                return self.status_reply(reply, "408 Bad Request");
+            }
             MsgGetRequest {
                 last_by_subj: Some(last_by_subject.to_string()),
-                ..MsgGetRequest::default()
+                ..request
             }
-        } else if payload.iter().all(u8::is_ascii_whitespace) {
+        } else if empty {
             return self.status_reply(reply, "408 Empty Request");
         } else {
             match serde_json::from_slice::<MsgGetRequest>(payload) {
                 Ok(r) if r.is_empty() => return self.status_reply(reply, "408 Empty Request"),
-                Ok(r) if r.last_by_subj.is_some() && (r.seq > 0 || r.next_by_subj.is_some()) => {
-                    return self.status_reply(reply, "408 Bad Request")
-                }
+                Ok(r) if r.direct_conflict() => return self.status_reply(reply, "408 Bad Request"),
                 Ok(r) => r,
                 Err(_) => return self.status_reply(reply, "408 Malformed Request"),
             }
         };
-        if request.is_single() {
-            return match self.find_message(name, &request) {
-                Ok(msg) => self.send_direct(reply, name, &msg, &[]),
-                Err(e) if e.code == 404 => self.status_reply(reply, "404 Message Not Found"),
-                Err(e) => self.status_reply(reply, &format!("{} {}", e.code, e.description)),
-            };
-        }
-        let batch = match self.direct_batch(name, &request) {
-            Ok(batch) => batch,
-            Err(e) => return self.status_reply(reply, &format!("{} {}", e.code, e.description)),
+        let result = if request.multi_last.is_empty() {
+            self.direct_messages(name, &request, reply)
+        } else {
+            self.direct_multi_last(name, &request, reply)
         };
-        if batch.messages.is_empty() {
-            return self.status_reply(reply, "404 Message Not Found");
+        if let Err(e) = result {
+            error!("Direct get from {name}: {}", e.description);
+            self.status_reply(reply, &format!("500 {}", e.description));
         }
+    }
+
+    /// Direct get of one message, or of a batch from a sequence or time,
+    /// on any subject or the subjects matching `next_by_subj`
+    ///
+    /// Messages are sent as they are read, so memory use does not grow with
+    /// the batch; `max_bytes` (64 MiB by default, as nats-server's
+    /// `max_pending`) ends the batch early.
+    fn direct_messages(
+        &mut self,
+        name: &str,
+        request: &MsgGetRequest,
+        reply: &Bytes,
+    ) -> Result<(), ApiError> {
+        let stream = self.stream(name)?;
+        let mut seq = match request.start_time {
+            Some(time) => stream.seq_at_time(time)?,
+            None => request.seq,
+        };
+        let filter = request
+            .next_by_subj
+            .as_deref()
+            .filter(|f| *f != ">")
+            .map(str::as_bytes);
+        let is_batch = request.batch != 0;
+        let batch = if is_batch { request.batch } else { 1 };
+        let mut pending = if is_batch {
+            stream.count_pending(seq, filter)?
+        } else {
+            0
+        };
+        let max_bytes = direct_max_bytes(request.max_bytes);
+        let mut sent_bytes = 0;
         let mut last = 0;
-        let mut pending = batch.matching;
-        for msg in &batch.messages {
-            pending = pending.saturating_sub(1);
-            self.send_direct(
+        let mut i = 0;
+        while i < batch {
+            let stream = self.stream(name)?;
+            let found = if request.next_by_subj.is_some() {
+                stream.next_for_subject(seq.max(1), filter.unwrap_or(b">"))?
+            } else if seq > 0 {
+                if i == 0 && !is_batch {
+                    stream.store.get(seq)?
+                } else {
+                    stream.store.next_from(seq)?
+                }
+            } else {
+                match &request.last_by_subj {
+                    Some(subject) => stream.last_matching(subject.as_bytes())?,
+                    None => None,
+                }
+            };
+            let Some(msg) = found else {
+                if i > 0 {
+                    break;
+                }
+                self.status_reply(reply, "404 Message Not Found");
+                return Ok(());
+            };
+            seq = msg.seq + 1;
+            let extra = if is_batch {
+                pending = pending.saturating_sub(1);
+                vec![
+                    ("Nats-Num-Pending", pending.to_string()),
+                    ("Nats-Last-Sequence", last.to_string()),
+                ]
+            } else {
+                vec![]
+            };
+            self.send_direct(reply, name, &msg, &extra, request.no_hdr);
+            last = msg.seq;
+            sent_bytes += direct_size(&msg);
+            if sent_bytes >= max_bytes {
+                break;
+            }
+            i += 1;
+        }
+        if is_batch {
+            self.status_reply_with(
                 reply,
-                name,
-                msg,
+                "204 EOB",
                 &[
                     ("Nats-Num-Pending", pending.to_string()),
                     ("Nats-Last-Sequence", last.to_string()),
                 ],
             );
-            last = msg.seq;
         }
-        let mut extra = vec![
-            ("Nats-Num-Pending", pending.to_string()),
-            ("Nats-Last-Sequence", last.to_string()),
-        ];
-        if let Some(up_to) = batch.up_to {
-            extra.push(("Nats-UpTo-Sequence", up_to.to_string()));
-        }
-        self.router.route(
-            reply,
-            Message {
-                subject: reply.clone(),
-                reply: None,
-                headers: Some(status_headers("204 EOB", &extra)),
-                payload: Bytes::new(),
-            },
-        );
+        Ok(())
     }
 
-    /// The messages of a batch direct get, and how many match in all
-    fn direct_batch(
+    /// Direct get of the newest message on each subject matching
+    /// `multi_last`, in sequence order
+    ///
+    /// Like nats-server, it answers `413 Too Many Results` when more than
+    /// [`MULTI_LAST_LIMIT`] subjects match, which also bounds the memory it
+    /// takes.
+    fn direct_multi_last(
         &mut self,
         name: &str,
         request: &MsgGetRequest,
-    ) -> Result<DirectBatch, ApiError> {
+        reply: &Bytes,
+    ) -> Result<(), ApiError> {
         let stream = self.stream(name)?;
         let state = stream.store.state();
-        let limit = if request.batch > 0 {
-            request.batch as usize
-        } else {
-            usize::MAX
+        let mut up_to = request.up_to_seq;
+        if let Some(time) = request.up_to_time {
+            up_to = stream.seq_at_time(time)?;
+            if up_to <= state.first_seq {
+                self.status_reply(reply, "404 No Results");
+                return Ok(());
+            }
+            up_to -= 1;
+        }
+        if up_to == 0 {
+            up_to = state.last_seq;
+        }
+        let Some(seqs) = stream.last_seqs(&request.multi_last, up_to, MULTI_LAST_LIMIT)? else {
+            self.status_reply(reply, "413 Too Many Results");
+            return Ok(());
         };
-        if !request.multi_last.is_empty() {
-            let up_to = if request.up_to_seq > 0 {
-                request.up_to_seq.min(state.last_seq)
-            } else {
-                state.last_seq
-            };
-            let mut last: HashMap<Bytes, u64> = HashMap::new();
-            let mut seq = 0;
-            while let Some(msg) = stream.store.next_from(seq + 1)? {
-                seq = msg.seq;
-                if seq > up_to {
-                    break;
-                }
-                if request
-                    .multi_last
-                    .iter()
-                    .any(|f| api::subject_matches(f.as_bytes(), &msg.subject))
-                {
-                    last.insert(msg.subject, seq);
-                }
-            }
-            let mut seqs: Vec<u64> = last.into_values().collect();
-            seqs.sort_unstable();
-            let matching = seqs.len() as u64;
-            let mut messages = Vec::new();
-            for seq in seqs.into_iter().take(limit) {
-                if let Some(msg) = stream.store.get(seq)? {
-                    messages.push(msg);
-                }
-            }
-            return Ok(DirectBatch {
-                messages,
-                matching,
-                up_to: Some(up_to),
-            });
+        if seqs.is_empty() {
+            self.status_reply(reply, "404 No Results");
+            return Ok(());
         }
-        let mut start = request.seq.max(1);
-        if let Some(time) = request.start_time.as_deref() {
-            let time = api::parse_rfc3339(time)
-                .ok_or_else(|| ApiError::bad_request("invalid start_time"))?;
-            start = stream
-                .store
-                .seq_at_time(time)?
-                .unwrap_or(state.last_seq + 1);
-        }
-        let filter = request.next_by_subj.as_deref().unwrap_or(">");
-        let mut messages = Vec::new();
-        let mut matching = 0;
-        let mut seq = start.saturating_sub(1);
-        while let Some(msg) = stream.store.next_from(seq + 1)? {
-            seq = msg.seq;
-            if !api::subject_matches(filter.as_bytes(), &msg.subject) {
+        let max_bytes = direct_max_bytes(request.max_bytes);
+        let mut pending = seqs.len() as u64;
+        let (mut last, mut sent, mut sent_bytes) = (0, 0, 0);
+        for seq in seqs {
+            pending -= 1;
+            if seq < request.seq {
                 continue;
             }
-            matching += 1;
-            if messages.len() < limit {
-                messages.push(msg);
+            let Some(msg) = self.stream(name)?.store.get(seq)? else {
+                self.status_reply(reply, "404 Message Not Found");
+                return Ok(());
+            };
+            self.send_direct(
+                reply,
+                name,
+                &msg,
+                &[
+                    ("Nats-Num-Pending", pending.to_string()),
+                    ("Nats-Last-Sequence", last.to_string()),
+                ],
+                false,
+            );
+            last = seq;
+            sent_bytes += direct_size(&msg);
+            if sent_bytes >= max_bytes {
+                break;
+            }
+            sent += 1;
+            if request.batch > 0 && sent >= request.batch {
+                break;
             }
         }
-        Ok(DirectBatch {
-            messages,
-            matching,
-            up_to: None,
-        })
+        self.status_reply_with(
+            reply,
+            "204 EOB",
+            &[
+                ("Nats-Num-Pending", pending.to_string()),
+                ("Nats-Last-Sequence", last.to_string()),
+                ("Nats-UpTo-Sequence", up_to.to_string()),
+            ],
+        );
+        Ok(())
     }
 
     fn send_direct(
@@ -1049,7 +1119,20 @@ impl Engine {
         stream: &str,
         msg: &crate::store::StoredMessage,
         extra: &[(&str, String)],
+        no_headers: bool,
     ) {
+        if no_headers {
+            self.router.route(
+                reply,
+                Message {
+                    subject: reply.clone(),
+                    reply: None,
+                    headers: None,
+                    payload: msg.payload.clone(),
+                },
+            );
+            return;
+        }
         let mut h = format!(
             "NATS/1.0\r\nNats-Stream: {stream}\r\nNats-Subject: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\n",
             String::from_utf8_lossy(&msg.subject),
@@ -1204,24 +1287,41 @@ impl Engine {
     }
 
     fn status_reply(&self, reply: &Bytes, status: &str) {
+        self.status_reply_with(reply, status, &[]);
+    }
+
+    fn status_reply_with(&self, reply: &Bytes, status: &str, extra: &[(&str, String)]) {
         self.router.route(
             reply,
             Message {
                 subject: reply.clone(),
                 reply: None,
-                headers: Some(status_headers(status, &[])),
+                headers: Some(status_headers(status, extra)),
                 payload: Bytes::new(),
             },
         );
     }
 }
 
-struct DirectBatch {
-    messages: Vec<crate::store::StoredMessage>,
-    /// Matching messages in all, including those beyond the batch
-    matching: u64,
-    /// `multi_last` only: the last sequence looked at
-    up_to: Option<u64>,
+/// Most subjects a `multi_last` direct get answers, as nats-server
+const MULTI_LAST_LIMIT: usize = 1024;
+
+/// What a direct get batch sends before it stops, unless the request says:
+/// nats-server's default `max_pending`
+const DIRECT_MAX_BYTES: i64 = 64 * 1024 * 1024;
+
+fn direct_max_bytes(requested: i64) -> i64 {
+    if requested == 0 {
+        DIRECT_MAX_BYTES
+    } else {
+        requested
+    }
+}
+
+/// The size a direct get batch counts against `max_bytes`, as nats-server
+fn direct_size(msg: &crate::store::StoredMessage) -> i64 {
+    let headers = msg.headers.as_ref().map_or(0, Bytes::len);
+    (msg.subject.len() + headers + msg.payload.len()) as i64
 }
 
 fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ApiError> {
