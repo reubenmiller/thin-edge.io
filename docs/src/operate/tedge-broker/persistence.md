@@ -42,8 +42,13 @@ A NATS client that publishes to a stream gets the same guarantee from the stream
 | a duration, `1s` by default | written to the operating system; synced to disk every interval | yes | everything except the messages acknowledged since the last sync |
 | `always` | synced to disk | yes | yes |
 
-With `tedge.toml`, `sync_interval` is always `1s`.
-To use `always`, set it in the `jetstream` block of a [configuration file](configuration.md#config-file).
+With `tedge.toml`, set it with `broker.state.sync_interval` (`1s` by default), then restart the broker:
+
+```sh
+sudo tedge config set broker.state.sync_interval always
+```
+
+With a [configuration file](configuration.md#config-file), set `sync_interval` in its `jetstream` block.
 With `always`, publishes that arrive together share one sync, so the cost per message stays small under load,
 but each acknowledgement waits for the disk.
 

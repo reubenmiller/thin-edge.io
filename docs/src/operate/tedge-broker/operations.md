@@ -106,11 +106,11 @@ Error: Another broker, such as mosquitto, is using the port. ...
 ```
 
 systemd does not restart the service after this exit status, as a restart cannot free the port.
-Stop and disable the other broker, then start `tedge-broker` again:
+Switch from the other broker with `tedge broker use`, which stops and disables mosquitto
+and moves its retained messages (see [installation](install.md#systemd)):
 
 ```sh
-sudo systemctl disable --now mosquitto
-sudo systemctl restart tedge-broker
+sudo tedge broker use tedge-broker
 ```
 
 Or move the broker to free ports with `mqtt.bind.port` and `broker.nats.bind.port`.

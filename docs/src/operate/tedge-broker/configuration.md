@@ -70,6 +70,7 @@ for example `broker.mqtt.websocket.cert_file`.
 | Setting | Default | Description |
 |---|---|---|
 | `broker.state.path` | `/var/tedge/broker` | Directory of the streams, MQTT sessions and retained messages |
+| `broker.state.sync_interval` | `1s` | When stored messages are synced to disk: `always` (before each acknowledgement, so they survive a power cut) or an interval. See [persistence](persistence.md#crashes-and-power-cuts) |
 | `broker.stream.enable` | `true` | Keep every message on the %%te%% topics (`mqtt.topic_root`, `te`) in a stream named `TEDGE` |
 | `broker.stream.max_age` | `7d` | Drop messages of the `TEDGE` stream older than this |
 | `broker.stream.max_bytes` | `67108864` (64 MiB) | Drop the oldest messages of the `TEDGE` stream beyond this size |

@@ -21,12 +21,13 @@ The settings that %%te%% itself gives mosquitto carry over; anything added to mo
 
 ## What does not carry over
 
-- **Retained messages, persistent sessions and queued messages.** mosquitto keeps them in its own database (`mosquitto.db`),
-  which `tedge-broker` does not read. The broker starts empty. This includes retained messages that %%te%% relies on,
+- **Persistent sessions and queued messages.** mosquitto keeps them in its own database (`mosquitto.db`),
+  which `tedge-broker` does not read.
+- **Retained messages, unless `tedge broker use` moves them.** `tedge-broker` does not read `mosquitto.db` and starts without them. This includes retained messages that %%te%% relies on,
   such as entity registrations, twin data and the capabilities of the agent.
-  The %%te%% services publish their own again when they start, so restart them after switching.
-  Entities registered by other clients, for example child devices, have to be registered again.
-  To list the retained messages before switching, run `tedge mqtt sub 'te/#' --retained-only --duration 5s` while mosquitto is still running.
+  `tedge broker use tedge-broker` copies them from mosquitto to `tedge-broker`, and keeps a copy in a file
+  (see [installation](install.md#systemd)). When switching by hand, the %%te%% services publish their own again when they restart,
+  but entities registered by other clients, for example child devices, have to be registered again.
 - **The mosquitto bridge** (`mqtt.bridge.built_in false`). `tedge-broker` has no bridge of its own; use the built-in bridge.
 - **Custom mosquitto configuration.** Files in `/etc/mosquitto/mosquitto.conf`, `/etc/mosquitto/conf.d` and `/etc/tedge/mosquitto-conf` are not read.
   Extra listeners, TLS on the local listener, `allow_anonymous`, ACL files and plugins have to be configured again in a

@@ -35,23 +35,28 @@ The `tedge-broker` service runs the broker on its own, next to the `tedge-agent`
 It is configured by `tedge.toml` (see [configuration](configuration.md)).
 
 ```sh
-sudo systemctl disable --now mosquitto
-sudo systemctl enable --now tedge-broker
+sudo tedge broker use tedge-broker
 ```
 
-The agent and the mappers reconnect to the new broker on the same port.
-Restart them so that they publish their registration and capability messages to the new broker,
-which does not have the retained messages that mosquitto held:
+This:
+
+1. checks that `tedge-broker` can take over (`mqtt.bridge.built_in` must be `true`)
+2. saves the retained messages of mosquitto (entity registrations, twin data, capabilities, ...)
+   to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another)
+3. stops and disables mosquitto, then enables and starts `tedge-broker`.
+   If `tedge-broker` does not start, mosquitto is started again and the command fails
+4. publishes the saved retained messages on `tedge-broker`
+5. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
+
+Persistent sessions, the messages mosquitto queued for offline clients, are not moved.
+If the retained messages could not be published, publish them later with
+`sudo tedge broker restore-retained <file>`.
+
+Check the result:
 
 ```sh
-sudo systemctl restart tedge-agent tedge-mapper-c8y
-```
-
-Check that the broker is running:
-
-```sh
-systemctl status tedge-broker
-tedge mqtt sub 'te/#' --duration 2s
+tedge broker status
+tedge mqtt sub 'te/#' --retained-only --duration 2s
 ```
 
 While the `tedge-broker` service is running or enabled, `tedge connect`, `tedge disconnect`,
@@ -141,10 +146,10 @@ You can still run `tedge-broker` on Alpine: stop and disable mosquitto, and use 
 From the `tedge-broker` service:
 
 ```sh
-sudo systemctl disable --now tedge-broker
-sudo systemctl enable --now mosquitto
-sudo tedge reconnect c8y
+sudo tedge broker use mosquitto
 ```
+
+It moves the retained messages back to mosquitto, as in the other direction.
 
 From `tedge run all`:
 

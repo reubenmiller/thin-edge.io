@@ -23,6 +23,7 @@ Commands:
   refresh-bridges  Refresh all currently active mosquitto bridges
   upload           Upload files to the cloud
   mqtt             Publish a message on a topic and subscribe a topic
+  broker           Show the local MQTT broker, or switch between mosquitto and tedge-broker
   nats             Publish, subscribe, send requests and replay streams over NATS
   http             Send HTTP requests to local thin-edge HTTP servers
   flows            Monitor and test flows
