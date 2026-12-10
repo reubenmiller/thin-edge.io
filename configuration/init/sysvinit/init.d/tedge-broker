@@ -1,9 +1,9 @@
 #!/bin/sh
-#/etc/init.d/tedge-broker: tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto
+#/etc/init.d/tedge-broker: tedge-broker is the MQTT and NATS broker of thin-edge.io, in place of mosquitto
 
 ### BEGIN INIT INFO
 # Provides:          tedge-broker
-# Short-Description: tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto
+# Short-Description: tedge-broker is the MQTT and NATS broker of thin-edge.io, in place of mosquitto
 # Required-Start:    $all
 # Required-Stop:     $all
 # Should-Start:      

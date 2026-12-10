@@ -421,7 +421,7 @@ async fn profile_completions_for_config_dir(dir: impl AsRef<Path>) -> Vec<Comple
 /// The init service that runs all the thin-edge components in one process (`tedge run all`)
 pub const RUN_ALL_SERVICE: &str = "tedge";
 
-/// The service of the experimental `tedge-broker`, which replaces mosquitto
+/// The service of `tedge-broker`, which replaces mosquitto
 pub const TEDGE_BROKER_SERVICE: &str = "tedge-broker";
 
 /// The service of the local MQTT broker: `tedge-broker` when its service is in use,

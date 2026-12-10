@@ -1,4 +1,4 @@
-# thin-edge.io with the experimental tedge-broker in place of mosquitto
+# thin-edge.io with tedge-broker in place of mosquitto
 #
 #   export THINEDGE_IMAGE=ghcr.io/<owner>/tedge-main:<tag>   # the image built by the fork
 #   export DEVICE_ID=my-device-001

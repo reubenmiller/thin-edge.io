@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-description="tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto"
+description="tedge-broker is the MQTT and NATS broker of thin-edge.io, in place of mosquitto"
 command="/usr/bin/tedge-broker"
 : "${command_args=}"
 # Started as root (command_user empty), tedge-broker switches to the user and

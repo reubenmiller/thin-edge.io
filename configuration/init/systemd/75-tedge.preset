@@ -19,7 +19,7 @@ disable tedge-mapper-collectd.service
 # Misc
 disable tedge-watchdog.service
 
-# Experimental broker replacing mosquitto
+# tedge-broker, the broker in place of mosquitto
 disable tedge-broker.service
 
 # All components in one process (tedge run all), in place of the separate services
