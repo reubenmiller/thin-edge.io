@@ -18,7 +18,7 @@ Library             ThinEdgeIO
 Suite Setup         Custom Setup
 Suite Teardown      Get Suite Logs
 
-Test Tags           theme:monitoring    theme:troubleshooting    theme:mqtt
+Test Tags           theme:monitoring    theme:troubleshooting    theme:mqtt    theme:tedge-broker
 
 
 *** Variables ***
