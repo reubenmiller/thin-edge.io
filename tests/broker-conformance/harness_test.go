@@ -176,3 +176,33 @@ func TestHarness_ListTiers(t *testing.T) {
 		t.Logf("%-13s %-17s kinds=%s mqtt=%v  %s", tier.Name, tier.Prefix, strings.Join(tier.Kinds, ","), tier.UsesMQTT, tier.Description)
 	}
 }
+
+func TestHarness_Version(t *testing.T) {
+	for _, tc := range []struct {
+		out  string
+		want []int
+	}{
+		{"mosquitto version 2.0.18\n\nmosquitto is an MQTT v5.0/v3.1.1/v3.1 broker.", []int{2, 0, 18}},
+		{"nats-server: v2.15.3", []int{2, 15, 3}},
+		{"1796945678: mosquitto version 2.1.2 terminating", []int{2, 1, 2}},
+		{"no version here 1.2.3", nil},
+	} {
+		if got := parseVersion(tc.out); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("parseVersion(%q) = %v, want %v", tc.out, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		v, fixed []int
+		before   bool
+	}{
+		{[]int{2, 0, 18}, []int{2, 0, 21}, true},
+		{[]int{2, 0, 18}, []int{2, 1, 0}, true},
+		{[]int{2, 0, 21}, []int{2, 0, 21}, false},
+		{[]int{2, 1, 2}, []int{2, 1, 0}, false},
+		{[]int{3, 0, 0}, []int{2, 1, 0}, false},
+	} {
+		if got := versionBefore(tc.v, tc.fixed); got != tc.before {
+			t.Errorf("versionBefore(%v, %v) = %v", tc.v, tc.fixed, got)
+		}
+	}
+}

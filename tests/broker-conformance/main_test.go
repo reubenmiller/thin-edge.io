@@ -123,6 +123,29 @@ func skipKnownDeviation(t *testing.T, reason string, kinds ...string) {
 	}
 }
 
+// knownDeviationBefore is knownDeviation for a reference broker older than
+// fixedIn (major, minor, patch): later releases have the behaviour, so they,
+// and a broker whose version is unknown, are held to the check.
+func knownDeviationBefore(t *testing.T, reason, kind string, fixedIn ...int) bool {
+	t.Helper()
+	if canonicalKind(kind) != broker.Kind {
+		return false
+	}
+	v := broker.Version()
+	if v == nil || !versionBefore(v, fixedIn) {
+		return false
+	}
+	return knownDeviation(t, fmt.Sprintf("%s (version %s, fixed in %s)", reason, formatVersion(v), formatVersion(fixedIn)), kind)
+}
+
+// skipKnownDeviationBefore skips the test when knownDeviationBefore is true.
+func skipKnownDeviationBefore(t *testing.T, reason, kind string, fixedIn ...int) {
+	t.Helper()
+	if knownDeviationBefore(t, reason, kind, fixedIn...) {
+		t.Skipf("%s %s: %s (fixed in %s)", broker.Kind, formatVersion(broker.Version()), reason, formatVersion(fixedIn))
+	}
+}
+
 // tierEnabled reports whether a tier runs against this broker.
 func tierEnabled(tier string) bool { return tiers[tier] }
 

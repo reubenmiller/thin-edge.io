@@ -1,12 +1,16 @@
 package conformance
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,6 +83,69 @@ type Broker struct {
 	MQTTExtra string
 	cmd       *exec.Cmd
 	logFile   *os.File
+
+	versionOnce sync.Once
+	version     []int
+}
+
+var versionRe = regexp.MustCompile(`(?:version |v)(\d+)\.(\d+)\.(\d+)`)
+
+// parseVersion returns the first "version major.minor.patch" or
+// "vmajor.minor.patch" in the output of a broker's version command
+// ("mosquitto version 2.0.18", "nats-server: v2.15.3"), or nil if there is
+// none.
+func parseVersion(out string) []int {
+	m := versionRe.FindStringSubmatch(out)
+	if m == nil {
+		return nil
+	}
+	v := make([]int, 3)
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	return v
+}
+
+// versionBefore reports whether version v is older than want (both
+// major, minor, patch).
+func versionBefore(v, want []int) bool {
+	for i := 0; i < len(v) && i < len(want); i++ {
+		if v[i] != want[i] {
+			return v[i] < want[i]
+		}
+	}
+	return len(v) < len(want)
+}
+
+func formatVersion(v []int) string {
+	parts := make([]string, len(v))
+	for i, n := range v {
+		parts[i] = strconv.Itoa(n)
+	}
+	return strings.Join(parts, ".")
+}
+
+// Version returns the version of a reference broker as major, minor, patch,
+// read once from its binary (mosquitto -h, nats-server --version). It is nil
+// for other kinds and when the binary does not tell.
+func (b *Broker) Version() []int {
+	b.versionOnce.Do(func() {
+		var flag string
+		switch b.Kind {
+		case KindMosquitto:
+			flag = "-h"
+		case KindNATS:
+			flag = "--version"
+		default:
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// mosquitto -h prints its usage to stdout and exits non-zero
+		out, _ := exec.CommandContext(ctx, b.Bin, flag).Output()
+		b.version = parseVersion(string(out))
+	})
+	return b.version
 }
 
 func freePort() (int, error) {
