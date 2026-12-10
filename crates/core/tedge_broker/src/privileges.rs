@@ -45,11 +45,15 @@ pub fn switch_to_system_user(config_dir: &Utf8Path) -> anyhow::Result<Option<Swi
 fn resolve(user: &str, group: &str) -> anyhow::Result<(Uid, Gid)> {
     let uid = User::from_name(user)
         .with_context(|| format!("looking up the user {user:?} of system.toml"))?
-        .with_context(|| format!("the user {user:?} of system.toml does not exist"))?
+        .with_context(|| {
+            format!("the user {user:?} does not exist (system.toml `user`, by default tedge)")
+        })?
         .uid;
     let gid = Group::from_name(group)
         .with_context(|| format!("looking up the group {group:?} of system.toml"))?
-        .with_context(|| format!("the group {group:?} of system.toml does not exist"))?
+        .with_context(|| {
+            format!("the group {group:?} does not exist (system.toml `group`, by default tedge)")
+        })?
         .gid;
     Ok((uid, gid))
 }
@@ -96,11 +100,11 @@ mod tests {
     #[test]
     fn names_a_missing_user_or_group() {
         let err = resolve("tedge-no-such-user", "root").unwrap_err();
-        assert!(format!("{err:#}").contains("\"tedge-no-such-user\" of system.toml does not exist"));
+        assert!(format!("{err:#}")
+            .contains("\"tedge-no-such-user\" does not exist (system.toml `user`"));
         let root = User::from_uid(Uid::from_raw(0)).unwrap().unwrap().name;
         let err = resolve(&root, "tedge-no-such-group").unwrap_err();
-        assert!(
-            format!("{err:#}").contains("\"tedge-no-such-group\" of system.toml does not exist")
-        );
+        assert!(format!("{err:#}")
+            .contains("\"tedge-no-such-group\" does not exist (system.toml `group`"));
     }
 }

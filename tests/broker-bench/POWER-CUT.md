@@ -49,9 +49,12 @@ Each cycle:
    all I/O through. The store directory is on ext4 on that target.
 2. The broker runs with `jetstream { sync_interval: always }`, and
    `powercut write` publishes.
-3. After a random time the target is switched to `drop_writes`: from that
-   instant no write reaches the disk, as when the power fails. The broker
-   and the writer are killed.
+3. After a random time the device is suspended, the broker is killed, and
+   the target is switched to `drop_writes`: from that instant no write
+   reaches the disk, as when the power fails. The broker must die before the
+   device resumes: `drop_writes` reports dropped writes (and fsync) as done,
+   so a broker still running would acknowledge messages that never reached
+   the disk, which a real power cut cannot do. The writer is then stopped.
 4. The file system is unmounted (its last writes are dropped too), the
    block device's cache is flushed and the page cache dropped, so nothing
    survives that was not on the disk at the cut. The target is switched back,

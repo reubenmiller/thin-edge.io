@@ -87,6 +87,9 @@ mqtt {
 EOF
             if [ "$kind" = tedge-broker ]; then
                 ln -sf "$bin" "$work/tedge-broker"
+                # Started as root (for device-mapper), tedge-broker switches to the
+                # user of system.toml; root keeps root, as this test is about storage
+                printf 'user = "root"\ngroup = "root"\n' > "$work/system.toml"
                 "$work/tedge-broker" -c "$work/broker.conf" --config-dir "$work" >> "$work/broker.log" 2>&1 &
             else
                 "$bin" -c "$work/broker.conf" >> "$work/broker.log" 2>&1 &
@@ -124,10 +127,15 @@ while [ $cycle -le "$cycles" ]; do
     writer=$!
     # Cut the power at a random moment of the cycle
     sleep "$(awk -v s="$seconds" 'BEGIN { srand(); printf "%.2f", 1 + rand() * (s - 1) }')"
+    # The broker dies with the power: killed while the device is suspended, it
+    # cannot run on after the cut, when dm-flakey drops writes but reports them
+    # done (fsync succeeds), and acknowledge messages that never reached the disk.
+    # Its writes queued by the suspension are dropped on resume; SIGKILL is taken
+    # on the way back from the system call, before anything reaches user space.
     dmsetup suspend --noflush --nolockfs "$dm"
+    kill -9 "$broker_pid"
     dmsetup load "$dm" --table "$table_cut"
     dmsetup resume "$dm"
-    kill -9 "$broker_pid"
     wait "$broker_pid" 2>/dev/null || true
     broker_pid=
     kill "$writer" 2>/dev/null || true
