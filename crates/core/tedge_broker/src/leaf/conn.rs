@@ -5,6 +5,7 @@ use super::config::redact;
 use super::config::RemoteTls;
 use super::config::RemoteUrl;
 use super::creds::Credentials;
+use super::perms::HubPermissions;
 use super::proto;
 use super::proto::HubOp;
 use super::InterestKey;
@@ -16,6 +17,8 @@ use crate::server::Broker;
 use crate::server::COMPATIBLE_NATS_VERSION;
 use anyhow::bail;
 use anyhow::Context;
+use bytes::Buf;
+use bytes::Bytes;
 use bytes::BytesMut;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -48,6 +51,18 @@ const MAX_PINGS_OUT: u32 = 2;
 const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
 const READ_BUFFER: usize = 4096;
 const WRITE_BATCH: usize = 64 * 1024;
+/// nats-server's default `write_deadline`: a hub that takes no data for this
+/// long is disconnected as a slow consumer
+#[cfg(not(test))]
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const WRITE_DEADLINE: Duration = Duration::from_secs(1);
+/// How long the hub has to confirm the connection after CONNECT (the INFO
+/// with `connect_info`, which carries the leaf user's permissions)
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
+/// nats-server's delay before reconnecting after the hub reported a
+/// permissions violation or a loop
+const RECONNECT_AFTER_VIOLATION: Duration = Duration::from_secs(30);
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -73,16 +88,22 @@ pub(super) async fn run(
             sent: HashMap::new(),
             pings_out: 0,
             max_payload: DEFAULT_MAX_PAYLOAD,
+            headers: false,
             established: false,
+            last_err: None,
+            retry_after: None,
         };
         let result = tokio::select! {
             result = session.run(&mut rx) => result,
             _ = shutdown.cancelled() => Ok(()),
         };
         let established = session.established;
+        let retry_after = session.retry_after;
         remote.disconnected();
         // What was queued for the lost connection is not sent to the next one.
-        while rx.try_recv().is_ok() {}
+        while let Ok(out) = rx.try_recv() {
+            remote.dequeued(&out);
+        }
         if shutdown.is_cancelled() {
             return;
         }
@@ -96,9 +117,10 @@ pub(super) async fn run(
         }
         failing = !established;
         // A little jitter, so leaves of a restarted hub do not all reconnect at once
-        let jitter = leaf.reconnect.mul_f64(fastrand::f64() * 0.1);
+        let delay = retry_after.map_or(leaf.reconnect, |d| d.max(leaf.reconnect));
+        let jitter = delay.mul_f64(fastrand::f64() * 0.1);
         tokio::select! {
-            _ = tokio::time::sleep(leaf.reconnect + jitter) => {}
+            _ = tokio::time::sleep(delay + jitter) => {}
             _ = shutdown.cancelled() => return,
         }
     }
@@ -113,8 +135,14 @@ struct Session<'a> {
     sent: HashMap<InterestKey, u32>,
     pings_out: u32,
     max_payload: usize,
-    /// The hub accepted the connection
+    /// The hub takes headers
+    headers: bool,
+    /// The hub accepted the connection: interest is exchanged from then on
     established: bool,
+    /// The last -ERR from the hub, which closes the connection after it
+    last_err: Option<String>,
+    /// Wait at least this long before reconnecting
+    retry_after: Option<Duration>,
 }
 
 impl Session<'_> {
@@ -158,28 +186,45 @@ impl Session<'_> {
         if let Some(max) = info["max_payload"].as_u64() {
             self.max_payload = usize::try_from(max).unwrap_or(usize::MAX);
         }
-        let headers = info["headers"].as_bool().unwrap_or(false);
+        self.headers = info["headers"].as_bool().unwrap_or(false);
+        // A hub that says so confirms the connection with a second INFO,
+        // which carries the leaf user's permissions: interest is announced
+        // only then, so that it keeps to them.
+        let info_on_connect = info["info_on_connect"].as_bool().unwrap_or(false);
         let connect = self.connect_options(&url, &info, credentials.as_ref())?;
 
         let (mut reader, mut writer) = tokio::io::split(stream);
         let mut wbuf = BytesMut::new();
         wbuf.extend_from_slice(format!("CONNECT {connect}\r\n").as_bytes());
-        // From here on, interest changes are queued for this connection;
-        // what was subscribed before is announced now, after CONNECT.
-        self.remote.connected.store(true, Ordering::Release);
-        self.remote.resync.store(false, Ordering::Release);
-        self.sync_all(&mut wbuf);
-        writer.write_all(&wbuf).await?;
-        wbuf.clear();
+        if !info_on_connect {
+            self.confirmed(&info, &mut wbuf);
+        }
 
         let max_in = self.max_payload.max(self.broker.config.max_payload);
-        let mut ping =
-            tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        let now = tokio::time::Instant::now();
+        let mut ping = tokio::time::interval_at(now + PING_INTERVAL, PING_INTERVAL);
+        let confirm_deadline = now + CONFIRM_TIMEOUT;
+        // What is being written; `wbuf` collects what comes next. Reading
+        // goes on while a write waits, so the hub's PINGs are still seen.
+        let mut out = Bytes::new();
+        let mut flush = false;
+        let mut progress = now;
         loop {
+            if out.is_empty() && !wbuf.is_empty() {
+                out = wbuf.split().freeze();
+                if wbuf.capacity() > 4 * WRITE_BATCH {
+                    wbuf = BytesMut::new();
+                }
+                progress = tokio::time::Instant::now();
+            }
+            let writing = !out.is_empty() || flush;
             tokio::select! {
                 read = reader.read_buf(&mut rbuf) => {
                     if read? == 0 {
-                        bail!("the hub closed the connection");
+                        match self.last_err.take() {
+                            Some(e) => bail!("the hub closed the connection: {e}"),
+                            None => bail!("the hub closed the connection"),
+                        }
                     }
                     while let Some(op) = proto::parse(&mut rbuf, max_in)? {
                         self.handle(op, &mut wbuf)?;
@@ -188,11 +233,31 @@ impl Session<'_> {
                         rbuf = BytesMut::with_capacity(READ_BUFFER);
                     }
                 }
-                Some(out) = rx.recv() => {
-                    self.encode(out, headers, &mut wbuf);
+                written = write_or_flush(&mut writer, &out), if writing => {
+                    let n = written?;
+                    if out.is_empty() {
+                        flush = false;
+                    } else if n == 0 {
+                        bail!("the hub closed the connection");
+                    } else {
+                        out.advance(n);
+                        flush = out.is_empty();
+                        progress = tokio::time::Instant::now();
+                    }
+                }
+                _ = tokio::time::sleep_until(progress + WRITE_DEADLINE), if writing => {
+                    bail!(
+                        "slow consumer: the hub took no data for {}s (write deadline exceeded)",
+                        WRITE_DEADLINE.as_secs()
+                    );
+                }
+                // Only as much as one batch is encoded ahead of the writer;
+                // the rest waits in the queue, which is bounded in bytes.
+                Some(out) = rx.recv(), if wbuf.len() < WRITE_BATCH => {
+                    self.encode(out, &mut wbuf);
                     while wbuf.len() < WRITE_BATCH {
                         let Ok(out) = rx.try_recv() else { break };
-                        self.encode(out, headers, &mut wbuf);
+                        self.encode(out, &mut wbuf);
                     }
                 }
                 _ = ping.tick() => {
@@ -202,18 +267,31 @@ impl Session<'_> {
                     self.pings_out += 1;
                     wbuf.extend_from_slice(b"PING\r\n");
                 }
-            }
-            if self.remote.resync.swap(false, Ordering::AcqRel) {
-                self.sync_all(&mut wbuf);
-            }
-            if !wbuf.is_empty() {
-                writer.write_all(&wbuf).await?;
-                wbuf.clear();
-                if wbuf.capacity() > 4 * WRITE_BATCH {
-                    wbuf = BytesMut::new();
+                _ = tokio::time::sleep_until(confirm_deadline), if !self.established => {
+                    bail!(
+                        "the hub did not confirm the connection within {}s",
+                        CONFIRM_TIMEOUT.as_secs()
+                    );
                 }
             }
+            if self.established && self.remote.resync.swap(false, Ordering::AcqRel) {
+                self.sync_all(&mut wbuf);
+            }
         }
+    }
+
+    /// The hub accepted the connection: from now on, interest changes are
+    /// queued for it, and what was subscribed before is announced now
+    fn confirmed(&mut self, info: &Value, wbuf: &mut BytesMut) {
+        self.established = true;
+        self.remote.connected.store(true, Ordering::Release);
+        self.remote.resync.store(false, Ordering::Release);
+        self.sync_all(wbuf);
+        info!(
+            "Leafnode connection to {} (server {}) established",
+            redact(self.url),
+            info["server_name"].as_str().unwrap_or("?")
+        );
     }
 
     /// The leaf's CONNECT, with the credentials the hub asks for
@@ -262,18 +340,35 @@ impl Session<'_> {
             HubOp::Pong => self.pings_out = 0,
             HubOp::Ok => {}
             HubOp::Info(info) => {
-                // The INFO after CONNECT says the hub accepted the leaf.
+                let info: Value = serde_json::from_slice(&info).unwrap_or_default();
+                // Permissions come with the INFO that confirms the
+                // connection, and again whenever they change.
+                let perms = HubPermissions::from_info(&info);
+                let changed = perms.is_some();
+                if let Some(perms) = perms {
+                    self.remote.set_perms(perms);
+                }
                 if !self.established {
-                    self.established = true;
-                    let info: Value = serde_json::from_slice(&info).unwrap_or_default();
-                    info!(
-                        "Leafnode connection to {} (server {}) established",
-                        redact(self.url),
-                        info["server_name"].as_str().unwrap_or("?")
-                    );
+                    if info["connect_info"].as_bool().unwrap_or(false) {
+                        self.confirmed(&info, wbuf);
+                    }
+                } else if changed {
+                    self.sync_all(wbuf);
                 }
             }
-            HubOp::Err(e) => bail!("the hub refused the connection: {e}"),
+            // The hub closes the connection after an error; the reason is
+            // reported then. As nats-server, wait longer before coming back
+            // after a violation, which would happen again at once.
+            HubOp::Err(e) => {
+                if e.contains("Permissions Violation")
+                    || e.contains("Loop detected")
+                    || e.contains("same cluster name")
+                {
+                    self.retry_after = Some(RECONNECT_AFTER_VIOLATION);
+                }
+                debug!("Leafnode connection to {}: -ERR {e}", redact(self.url));
+                self.last_err = Some(e);
+            }
             HubOp::Sub { subject, queue } => self.remote.hub_subscribed(subject, queue),
             HubOp::Unsub { subject, queue } => self.remote.hub_unsubscribed((subject, queue)),
             HubOp::Msg(m) => {
@@ -293,9 +388,12 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn encode(&mut self, out: Outbound, headers: bool, wbuf: &mut BytesMut) {
+    fn encode(&mut self, out: Outbound, wbuf: &mut BytesMut) {
+        self.remote.dequeued(&out);
         match out {
-            Outbound::Msg { route, msg, queues } => {
+            Outbound::Msg {
+                route, msg, queues, ..
+            } => {
                 let size = msg.payload.len() + msg.headers.as_ref().map_or(0, |h| h.len());
                 if size > self.max_payload {
                     debug!(
@@ -305,7 +403,7 @@ impl Session<'_> {
                     );
                     return;
                 }
-                let msg_headers = msg.headers.as_deref().filter(|_| headers);
+                let msg_headers = msg.headers.as_deref().filter(|_| self.headers);
                 proto::encode_msg(
                     wbuf,
                     &route,
@@ -357,6 +455,20 @@ impl Session<'_> {
             None => {}
         }
         self.sent.insert(key, wanted);
+    }
+}
+
+/// Writes some of `out`, or flushes what was written when it is empty
+/// (TLS keeps data until then); cancel safe, for use in `select!`
+async fn write_or_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    out: &[u8],
+) -> std::io::Result<usize> {
+    if out.is_empty() {
+        writer.flush().await?;
+        Ok(0)
+    } else {
+        writer.write(out).await
     }
 }
 
@@ -629,6 +741,159 @@ mod tests {
         assert!(hub_r.next().await.starts_with("CONNECT "));
         assert_eq!(hub_r.next_except(&[]).await, "LS+ work q 1");
 
+        broker.stop().await.unwrap();
+    }
+
+    /// Starts a broker that is a leaf of a hub listening on `hub_port`; returns it and its NATS port
+    async fn leaf_broker(hub_port: u16) -> (crate::RunningBroker, u16) {
+        let nats = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nats_port = nats.local_addr().unwrap().port();
+        drop(nats);
+        let config = Config::parse(&format!(
+            "listen: 127.0.0.1:{nats_port}\n\
+             leafnodes {{ reconnect: 100ms, remotes: [ {{ url: \"nats://127.0.0.1:{hub_port}\" }} ] }}\n"
+        ))
+        .unwrap();
+        (crate::start(config).await.unwrap(), nats_port)
+    }
+
+    async fn client(
+        port: u16,
+    ) -> (
+        Line<tokio::io::ReadHalf<TcpStream>>,
+        tokio::io::WriteHalf<TcpStream>,
+    ) {
+        let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (r, mut w) = tokio::io::split(client);
+        let mut r = Line(BufReader::new(r));
+        r.next().await; // INFO
+        w.write_all(b"CONNECT {\"headers\":true}\r\n")
+            .await
+            .unwrap();
+        (r, w)
+    }
+
+    #[tokio::test]
+    async fn a_leaf_keeps_to_the_permissions_the_hub_sends() {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (broker, nats_port) = leaf_broker(hub.local_addr().unwrap().port()).await;
+        let (mut client_r, mut client_w) = client(nats_port).await;
+        client_w
+            .write_all(b"SUB other.x 1\r\nSUB down.x 2\r\nSUB _INBOX.> 3\r\nPING\r\n")
+            .await
+            .unwrap();
+        assert_eq!(client_r.next().await, "PONG");
+
+        let (socket, _) = timeout(Duration::from_secs(5), hub.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (r, mut hub_w) = tokio::io::split(socket);
+        let mut hub_r = Line(BufReader::new(r));
+        hub_w
+            .write_all(
+                b"INFO {\"server_id\":\"HUB\",\"headers\":true,\"info_on_connect\":true}\r\n",
+            )
+            .await
+            .unwrap();
+        assert!(hub_r.next().await.starts_with("CONNECT "));
+        // Nothing is announced before the hub confirms the connection
+        hub_w.write_all(b"PING\r\n").await.unwrap();
+        assert_eq!(hub_r.next().await, "PONG");
+
+        hub_w
+            .write_all(b"INFO {\"server_id\":\"HUB\",\"server_name\":\"hub\",\"connect_info\":true,\"import\":{\"allow\":[\"down.>\"]},\"export\":{\"allow\":[\"up.>\"],\"deny\":[\"up.no\"]}}\r\nLS+ >\r\n")
+            .await
+            .unwrap();
+        assert_eq!(hub_r.next_except(&[]).await, "LS+ down.x");
+        client_w
+            .write_all(b"PUB other.y 1\r\nx\r\nPUB up.no 1\r\nx\r\nPUB up.y 1\r\ny\r\nPING\r\n")
+            .await
+            .unwrap();
+        // other.y and up.no are not the leaf's to send
+        assert_eq!(hub_r.next_except(&[]).await, "LMSG up.y 1");
+        assert_eq!(hub_r.next().await, "y");
+
+        // New permissions are applied at once, both ways
+        hub_w
+            .write_all(b"INFO {\"server_id\":\"HUB\",\"import\":{\"allow\":[\"other.>\"]},\"export\":{\"allow\":[\"other.>\"]}}\r\n")
+            .await
+            .unwrap();
+        let mut changes = vec![hub_r.next_except(&[]).await, hub_r.next_except(&[]).await];
+        changes.sort();
+        assert_eq!(changes, vec!["LS+ other.x", "LS- down.x"]);
+        client_w
+            .write_all(b"PUB up.y 1\r\ny\r\nPUB other.z 1\r\nz\r\n")
+            .await
+            .unwrap();
+        assert_eq!(hub_r.next_except(&[]).await, "LMSG other.z 1");
+
+        // A -ERR does not end the connection; the hub closing it does
+        hub_w
+            .write_all(b"-ERR 'Permissions Violation for Subscription to \"x\"'\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client_w
+            .write_all(b"PUB other.after 1\r\na\r\n")
+            .await
+            .unwrap();
+        assert_eq!(hub_r.next_except(&["z"]).await, "LMSG other.after 1");
+
+        broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_takes_no_data_is_dropped_as_a_slow_consumer() {
+        // A hub with a small receive buffer that stops reading
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let hub = socket.listen(4).unwrap();
+        let (broker, nats_port) = leaf_broker(hub.local_addr().unwrap().port()).await;
+        let (socket, _) = timeout(Duration::from_secs(5), hub.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (r, mut hub_w) = tokio::io::split(socket);
+        let mut hub_r = Line(BufReader::new(r));
+        hub_w
+            .write_all(b"INFO {\"server_id\":\"HUB\",\"headers\":true}\r\n")
+            .await
+            .unwrap();
+        assert!(hub_r.next().await.starts_with("CONNECT "));
+        hub_w.write_all(b"LS+ >\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // A local client publishes far more than the connection takes
+        let (mut client_r, mut client_w) = client(nats_port).await;
+        let payload = vec![b'x'; 100_000];
+        for _ in 0..300 {
+            client_w
+                .write_all(format!("PUB big.x {}\r\n", payload.len()).as_bytes())
+                .await
+                .unwrap();
+            client_w.write_all(&payload).await.unwrap();
+            client_w.write_all(b"\r\n").await.unwrap();
+        }
+        client_w.write_all(b"PING\r\n").await.unwrap();
+        // Local clients are not held up
+        assert_eq!(client_r.next().await, "PONG");
+
+        // The leaf gives up on the stalled connection and connects again
+        let started = std::time::Instant::now();
+        let (socket, _) = timeout(Duration::from_secs(10), hub.accept())
+            .await
+            .expect("the leaf did not drop the stalled connection")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (r, mut hub_w) = tokio::io::split(socket);
+        let mut hub_r = Line(BufReader::new(r));
+        hub_w
+            .write_all(b"INFO {\"server_id\":\"HUB\"}\r\n")
+            .await
+            .unwrap();
+        assert!(hub_r.next().await.starts_with("CONNECT "));
         broker.stop().await.unwrap();
     }
 }

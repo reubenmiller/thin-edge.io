@@ -13,12 +13,20 @@
 //!   `$JS.<domain>.API`; the plain `$JS.API` stays local in both directions,
 //!   as nats-server does for a leaf with its own JetStream.
 //!
+//! - The permissions the hub gives the leaf user (`perms.rs`) limit what is
+//!   announced and sent, so a permission-limited user does not get the
+//!   connection closed.
+//!
 //! Each remote has one task (`conn.rs`) that connects, reconnects, reads
-//! from the hub and writes what is queued for it.
+//! from the hub and writes what is queued for it. What is queued for a hub is
+//! bounded in bytes ([`MAX_PENDING`]); beyond that, messages for it are
+//! dropped, and a hub that takes no data for the write deadline is
+//! disconnected as a slow consumer.
 
 pub(crate) mod config;
 mod conn;
 mod creds;
+mod perms;
 mod proto;
 
 use crate::jetstream::api::subject_matches;
@@ -28,8 +36,10 @@ use crate::sublist::Sublist;
 use bytes::Bytes;
 pub use config::LeafConfig;
 use config::RemoteConfig;
+use perms::HubPermissions;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -40,6 +50,10 @@ use tokio_util::sync::CancellationToken;
 /// Messages and interest changes queued for a hub before further messages
 /// are dropped (the channel allocates slots only as they are used)
 const OUTBOUND_QUEUE: usize = 65_536;
+
+/// Bytes of messages queued for a hub before further messages for it are
+/// dropped. A single larger message is still queued when nothing else is.
+pub(crate) const MAX_PENDING: usize = 8 * 1024 * 1024;
 
 /// Internal subjects that never cross to the hub
 const LOCAL_ONLY_PREFIX: &[u8] = b"$MQTT.";
@@ -76,6 +90,10 @@ pub(crate) struct Remote {
     resync: AtomicBool,
     /// A message was dropped for a full queue; logged once per episode
     dropping: AtomicBool,
+    /// Bytes of the messages queued in `tx`
+    pending: AtomicUsize,
+    /// What the hub lets the leaf user do, on the current connection
+    perms: RwLock<Option<Arc<HubPermissions>>>,
 }
 
 /// What the hub's clients subscribe to
@@ -94,6 +112,8 @@ pub(crate) enum Outbound {
         route: Bytes,
         msg: Arc<Message>,
         queues: Vec<Bytes>,
+        /// What it counts in [`Remote::pending`]
+        size: usize,
     },
     /// The local interest in this subject (and queue) changed
     Interest(InterestKey),
@@ -120,6 +140,8 @@ impl Leaf {
                     rx: Mutex::new(Some(rx)),
                     resync: AtomicBool::new(false),
                     dropping: AtomicBool::new(false),
+                    pending: AtomicUsize::new(0),
+                    perms: RwLock::new(None),
                 })
             })
             .collect();
@@ -187,6 +209,7 @@ impl Leaf {
                 .deny_imports
                 .iter()
                 .any(|d| subject_matches(d, route))
+            && !remote.perms().is_some_and(|p| p.denies_import(route))
     }
 
     /// A local subscription was added (`delta` 1) or removed (-1)
@@ -226,6 +249,10 @@ impl Leaf {
     /// The interest to announce to a hub for one key: 0 for none, else the
     /// queue weight (1 for plain subscriptions)
     fn wanted(&self, remote: &Remote, key: &InterestKey) -> u32 {
+        let perms = remote.perms();
+        if perms.as_ref().is_some_and(|p| !p.may_import(&key.0)) {
+            return 0;
+        }
         if self.static_interest().iter().any(|s| s == &key.0) && key.1.is_none() {
             return 1;
         }
@@ -247,6 +274,9 @@ impl Leaf {
             .collect();
         for subject in self.static_interest() {
             wanted.insert((subject, None), 1);
+        }
+        if let Some(perms) = remote.perms() {
+            wanted.retain(|(subject, _), _| perms.may_import(subject));
         }
         wanted
     }
@@ -299,6 +329,9 @@ impl Leaf {
             {
                 continue;
             }
+            if remote.perms().is_some_and(|p| !p.may_export(route)) {
+                continue;
+            }
             let mut plain = false;
             let mut queues: Vec<Bytes> = Vec::new();
             for sub in remote.hub.read().unwrap().index.matches(route) {
@@ -311,17 +344,26 @@ impl Leaf {
             if !plain && queues.is_empty() {
                 continue;
             }
+            let size = message_size(route, msg);
+            let before = remote.pending.fetch_add(size, Ordering::AcqRel);
             let out = Outbound::Msg {
                 route: Bytes::copy_from_slice(route),
                 msg: msg.clone(),
                 queues,
+                size,
             };
-            match remote.tx.try_send(out) {
+            let sent = if before > 0 && before + size > MAX_PENDING {
+                Err(())
+            } else {
+                remote.tx.try_send(out).map_err(|_| ())
+            };
+            match sent {
                 Ok(()) => {
                     remote.dropping.store(false, Ordering::Relaxed);
                     forwarded += 1;
                 }
-                Err(_) => {
+                Err(()) => {
+                    remote.pending.fetch_sub(size, Ordering::AcqRel);
                     if !remote.dropping.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
                             "The leafnode connection to {} is not keeping up; dropping messages for it",
@@ -338,9 +380,19 @@ impl Leaf {
     pub fn has_interest(&self, subject: &[u8]) -> bool {
         self.remotes.iter().any(|r| {
             r.connected.load(Ordering::Acquire)
+                && !r.perms().is_some_and(|p| !p.may_export(subject))
                 && !r.hub.read().unwrap().index.matches(subject).is_empty()
         })
     }
+}
+
+/// What a queued message counts against [`MAX_PENDING`]
+fn message_size(route: &[u8], msg: &Message) -> usize {
+    route.len()
+        + msg.subject.len()
+        + msg.reply.as_ref().map_or(0, |r| r.len())
+        + msg.headers.as_ref().map_or(0, |h| h.len())
+        + msg.payload.len()
 }
 
 impl Remote {
@@ -377,10 +429,26 @@ impl Remote {
         }
     }
 
-    /// Forgets the hub's interest when the connection is lost
+    /// Forgets the hub's interest and permissions when the connection is lost
     fn disconnected(&self) {
         self.connected.store(false, Ordering::Release);
         *self.hub.write().unwrap() = HubInterest::default();
+        *self.perms.write().unwrap() = None;
+    }
+
+    fn perms(&self) -> Option<Arc<HubPermissions>> {
+        self.perms.read().unwrap().clone()
+    }
+
+    fn set_perms(&self, perms: HubPermissions) {
+        *self.perms.write().unwrap() = Some(Arc::new(perms));
+    }
+
+    /// A queued item left the queue: to be written, or dropped
+    fn dequeued(&self, out: &Outbound) {
+        if let Outbound::Msg { size, .. } = out {
+            self.pending.fetch_sub(*size, Ordering::AcqRel);
+        }
     }
 }
 
@@ -508,6 +576,78 @@ mod tests {
                 "MSG secret.ok []".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn what_is_queued_for_a_hub_is_bounded_in_bytes() {
+        let (leaf, mut rx) = leaf(remote(), None);
+        let hub = &leaf.remotes[0];
+        hub.hub_subscribed(b(">"), None);
+        let none = |_: &[u8]| false;
+        let big = |len: usize| {
+            Arc::new(Message {
+                subject: b("big"),
+                reply: None,
+                headers: None,
+                payload: Bytes::from(vec![0u8; len]),
+            })
+        };
+        let mib = 1024 * 1024;
+        let queued = (0..20)
+            .map(|_| leaf.forward(b"big", &big(mib), 1, &none))
+            .sum::<usize>();
+        assert_eq!(queued, 7);
+        assert!(hub.pending.load(Ordering::Acquire) <= MAX_PENDING);
+
+        // Taking messages off the queue makes room again
+        while let Ok(out) = rx.try_recv() {
+            hub.dequeued(&out);
+        }
+        assert_eq!(hub.pending.load(Ordering::Acquire), 0);
+        // A single message larger than the bound still goes when nothing else waits
+        assert_eq!(leaf.forward(b"big", &big(MAX_PENDING + 1), 1, &none), 1);
+        assert_eq!(leaf.forward(b"big", &big(1), 1, &none), 0);
+    }
+
+    #[test]
+    fn keeps_to_the_permissions_of_the_hub() {
+        let (leaf, mut rx) = leaf(remote(), Some("dev1"));
+        let hub = &leaf.remotes[0];
+        hub.hub_subscribed(b(">"), None);
+        for subject in ["down.x", "other.x", "_INBOX.>", ">"] {
+            leaf.interest(&Bytes::from_static(subject.as_bytes()), None, 1);
+        }
+        let _ = sent(&mut rx);
+        hub.set_perms(
+            perms::HubPermissions::from_info(&serde_json::json!({
+                "import": {"allow": ["down.>"], "deny": ["down.secret.>"]},
+                "export": {"allow": ["up.>"]},
+            }))
+            .unwrap(),
+        );
+        let mut wanted: Vec<_> = leaf
+            .wanted_all(hub)
+            .into_keys()
+            .map(|(s, _)| String::from_utf8_lossy(&s).into_owned())
+            .collect();
+        wanted.sort();
+        // not the JetStream domain API nor the acks, outside the permissions
+        assert_eq!(wanted, vec![">", "down.x"]);
+        assert_eq!(leaf.wanted(hub, &(b("other.x"), None)), 0);
+        assert_eq!(leaf.wanted(hub, &(b("$JS.dev1.API.>"), None)), 0);
+        assert_eq!(leaf.wanted(hub, &(b("down.x"), None)), 1);
+
+        let none = |_: &[u8]| false;
+        assert_eq!(leaf.forward(b"up.a", &msg("up.a"), 1, &none), 1);
+        assert_eq!(leaf.forward(b"other.a", &msg("other.a"), 1, &none), 0);
+        assert!(leaf.has_interest(b"up.a"));
+        assert!(!leaf.has_interest(b"other.a"));
+        assert!(leaf.may_import(hub, b"down.x"));
+        assert!(!leaf.may_import(hub, b"down.secret.x"));
+
+        // Each connection starts without them
+        hub.disconnected();
+        assert!(hub.perms().is_none());
     }
 
     #[test]
