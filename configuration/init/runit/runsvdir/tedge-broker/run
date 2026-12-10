@@ -1,11 +1,30 @@
 #!/bin/sh -e
+# Prints the first of the given processes that is running
+running() {
+    command -v pidof >/dev/null 2>&1 || return 1
+    for name in "$@"; do
+        if pidof "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+# Only one MQTT broker can listen on the MQTT port
+if other=$(running mosquitto); then
+    echo "Not starting tedge-broker: $other is running. Stop and disable it first." >&2
+    sleep 10
+    exit 1
+fi
 touch "/var/log/tedge-broker.log"
 DAEMON_USER="tedge"
 LOG_FILE="/var/log/tedge-broker.log"
 PIDFILE="/run/lock/tedge-broker.lock"
 
-mkdir -p /run/lock
-chown 1777 /run/lock
+if [ ! -d /run/lock ]; then
+    mkdir -p /run/lock
+    chmod 1777 /run/lock
+fi
 touch "$PIDFILE"
 tedge init ||:
 

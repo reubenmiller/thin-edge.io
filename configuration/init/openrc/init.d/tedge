@@ -1,18 +1,42 @@
 #!/sbin/openrc-run
 description="thin-edge.io components running in one process (tedge run all)"
 command="/usr/bin/tedge"
-: ${command_args=run all}
-: ${command_user=tedge}
+: "${command_args=run all}"
+: "${command_user=tedge}"
 pidfile="/run/lock/${RC_SVCNAME}.lock"
 TEDGE_LOGFILE="${TEDGE_LOGFILE:-/var/log/${RC_SVCNAME}.log}"
 supervise_daemon_args=" --env TEDGE_RUN_LOCK_FILES=false"
 error_log="${TEDGE_LOGFILE}"
 
+# Prints the first of the given processes that is running
+running() {
+    command -v pidof >/dev/null 2>&1 || return 1
+    for name in "$@"; do
+        if pidof "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
 start_pre()
 {
+    # tedge run all replaces the separate tedge-agent and tedge-mapper-* services
+    if other=$(running tedge-agent tedge-mapper); then
+        echo "Not starting tedge (tedge run all): $other is running. Stop and disable the tedge-agent and tedge-mapper-* services first." >&2
+        return 1
+    fi
+    # With broker.enable, tedge run all is the MQTT broker
+    if [ "$(tedge config get broker.enable 2>/dev/null)" = true ] && other=$(running mosquitto tedge-broker); then
+        echo "Not starting tedge (tedge run all) with broker.enable: $other is running. Stop and disable it first." >&2
+        return 1
+    fi
+    # The pid file directory, which only some systems create at boot
+    [ -d /run/lock ] || checkpath --directory --mode 1777 /run/lock
     tedge init ||:
-    if [ -n "tedge" ]; then
-        checkpath --file --owner "tedge" "$TEDGE_LOGFILE"
+    if [ -n "$command_user" ]; then
+        checkpath --file --owner "$command_user" "$TEDGE_LOGFILE"
     fi
 }
 

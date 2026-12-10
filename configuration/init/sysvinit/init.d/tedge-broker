@@ -77,10 +77,28 @@ if [ -f /etc/init.d/functions ]; then
 	. /etc/init.d/functions
 fi
 
+# Prints the first of the given processes that is running
+running() {
+    command -v pidof >/dev/null 2>&1 || return 1
+    for name in "$@"; do
+        if pidof "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
 do_start() {
     if [ $run_service = 1 ]
     then
         log_begin_msg "Starting tedge-broker daemon..."
+        # Only one MQTT broker can listen on the MQTT port
+        if other=$(running mosquitto); then
+            echo "Not starting tedge-broker: $other is running. Stop and disable it first." >&2
+            log_end_msg 1
+            return 1
+        fi
         tedge init ||:
 
         # Create log file with given user so it can write to it (for non-root users)

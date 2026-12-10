@@ -102,13 +102,23 @@ Definitions for the other init systems that thin-edge.io supports are in:
 
 They are generated from the templates of [thin-edge/tedge-services](https://github.com/thin-edge/tedge-services),
 like the definitions of the other thin-edge.io services, with an open file limit of 65536 added.
-The s6-overlay services are disabled unless `SERVICE_TEDGE=1` or `SERVICE_TEDGE_BROKER=1` is set,
-as they replace the tedge-agent and tedge-mapper-* services, and mosquitto.
+They are not packaged: install them as the other definitions of tedge-services are installed.
+They were tested on Alpine 3.20 (OpenRC), Debian 12 (SysVinit scripts and runit) and
+the tedge-container-bundle image (s6-overlay).
 
 Only one of `tedge` and the separate `tedge-agent` and `tedge-mapper-*` services can run,
 and only one of `tedge-broker`, mosquitto and `tedge` with `broker.enable` can listen on the
-MQTT port. Unlike systemd, these init systems do not stop the other one: stop and disable it first.
+MQTT port. Unlike systemd, these init systems do not stop the other one, so the definitions
+refuse to start when the other one is in use, and say what to stop:
+
+| Init system | Conflict check |
+|---|---|
+| OpenRC, SysVinit | a running `mosquitto`, `tedge-broker`, `tedge-agent` or `tedge-mapper` process (`pidof`) |
+| runit | the same; as runit starts the services in parallel at boot, a service started after this one is not seen, so enable only one of them |
+| s6-overlay | the `SERVICE_*` settings: `tedge` needs `SERVICE_TEDGE_AGENT=0` and `SERVICE_TEDGE_MAPPER_*=0`, `tedge-broker` needs `SERVICE_MOSQUITTO=0`. A refused service is not restarted |
 
 `tedge connect` and `tedge disconnect` use the `is_enabled` action of `/etc/tedge/system.toml`,
 when it is defined, to find the broker and whether `tedge run all` is in use
-(see `../contrib/system/*/system.toml`).
+(see `../contrib/system/*/system.toml`). Without it, as with the `tedgectl` system.toml of
+tedge-services, they use `is_active`: a `tedge` or `tedge-broker` service that is enabled but
+not running is then not detected.

@@ -1,18 +1,37 @@
 #!/sbin/openrc-run
 description="tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto"
 command="/usr/bin/tedge-broker"
-: ${command_args=}
-: ${command_user=tedge}
+: "${command_args=}"
+: "${command_user=tedge}"
 pidfile="/run/lock/${RC_SVCNAME}.lock"
 TEDGE_LOGFILE="${TEDGE_LOGFILE:-/var/log/${RC_SVCNAME}.log}"
 supervise_daemon_args=" --env TEDGE_RUN_LOCK_FILES=false"
 error_log="${TEDGE_LOGFILE}"
 
+# Prints the first of the given processes that is running
+running() {
+    command -v pidof >/dev/null 2>&1 || return 1
+    for name in "$@"; do
+        if pidof "$name" >/dev/null 2>&1; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
 start_pre()
 {
+    # Only one MQTT broker can listen on the MQTT port
+    if other=$(running mosquitto); then
+        echo "Not starting tedge-broker: $other is running. Stop and disable it first." >&2
+        return 1
+    fi
+    # The pid file directory, which only some systems create at boot
+    [ -d /run/lock ] || checkpath --directory --mode 1777 /run/lock
     tedge init ||:
-    if [ -n "tedge" ]; then
-        checkpath --file --owner "tedge" "$TEDGE_LOGFILE"
+    if [ -n "$command_user" ]; then
+        checkpath --file --owner "$command_user" "$TEDGE_LOGFILE"
     fi
 }
 
