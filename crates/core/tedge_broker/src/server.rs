@@ -53,9 +53,9 @@ use tracing::warn;
 /// until a client actually falls behind.
 const OUTBOUND_QUEUE: usize = 65_536;
 
-/// How long a publisher waits, at most, for a subscriber whose queue is
-/// filling up, each time it has read a batch of messages: nats-server's
-/// total stall per read
+/// How long a publisher waits, at most, for the subscribers whose queues are
+/// filling up, all together, each time it has read a batch of messages:
+/// nats-server's total stall per read
 const STALL: Duration = Duration::from_millis(10);
 
 /// Messages queued for a NATS subscriber beyond which a publisher waits
@@ -242,24 +242,43 @@ impl ClientHandle {
     }
 }
 
-/// A message for a full queue, held by its publisher's connection, which
-/// stops reading until there is room (back-pressure); or, without a
-/// message, a subscriber whose queue is filling up, which the publisher
-/// gives a moment to catch up (a stall)
-pub(crate) struct Blocked {
+/// What a publisher's connection waits on after a read, before it reads
+/// again
+pub(crate) enum Blocked {
+    /// A message for a full queue of an online MQTT session: the publisher
+    /// stops reading until there is room (back-pressure)
+    Held(Held),
+    /// Subscribers whose queues are filling up, which the publisher gives a
+    /// moment to catch up, all of them together within one [STALL]. A read
+    /// batch has at most one, however many subscribers lag.
+    Stall(Vec<Arc<ClientHandle>>),
+}
+
+pub(crate) struct Held {
     client: Arc<ClientHandle>,
     out: Option<Outbound>,
     log: Option<Arc<dyn DeliveryLog>>,
-    stall: bool,
 }
 
 impl Blocked {
+    /// Waits for room in the queue or for the lagging subscribers
+    pub(crate) async fn wait(self) {
+        match self {
+            Blocked::Held(held) => held.wait().await,
+            Blocked::Stall(clients) => stall(&clients).await,
+        }
+    }
+
+    /// Whether this holds a message for `client`
+    fn holds_for(&self, client: u64) -> bool {
+        matches!(self, Blocked::Held(held) if held.client.id == client)
+    }
+}
+
+impl Held {
     /// Waits for room in the queue. Drops the message if the client goes
     /// offline or makes no room within [BACKPRESSURE_TIMEOUT].
-    pub(crate) async fn wait(mut self) {
-        if self.stall {
-            return stall(&self.client).await;
-        }
+    async fn wait(mut self) {
         let client = self.client.clone();
         let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
         loop {
@@ -295,18 +314,34 @@ impl Blocked {
     }
 }
 
-/// Waits up to [STALL] for a subscriber to get its queue down to
+/// Waits up to [STALL] in all for subscribers to get their queues down to
 /// [STALL_QUEUE] messages, as nats-server slows a fast producer down instead
 /// of disconnecting a subscriber that falls behind at once. The messages
-/// are queued already.
-async fn stall(client: &ClientHandle) {
+/// are queued already. Like nats-server, which stops stalling a producer
+/// once its stalls in one read add up to 10 ms, the bound is for the whole
+/// read batch, not for each lagging subscriber.
+async fn stall(clients: &[Arc<ClientHandle>]) {
     let deadline = tokio::time::Instant::now() + STALL;
-    while queued(client) > stall_queue(client)
-        && !client.tx.is_closed()
-        && !client.closed.is_cancelled()
-        && tokio::time::Instant::now() < deadline
-    {
+    let lagging = |client: &Arc<ClientHandle>| {
+        queued(client) > stall_queue(client)
+            && !client.tx.is_closed()
+            && !client.closed.is_cancelled()
+    };
+    while clients.iter().any(lagging) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Adds `client` to the read batch's one stall
+fn add_stall(blocked: &mut Vec<Blocked>, client: &Arc<ClientHandle>) {
+    let stalled = blocked.iter_mut().find_map(|b| match b {
+        Blocked::Stall(clients) => Some(clients),
+        Blocked::Held(_) => None,
+    });
+    match stalled {
+        Some(clients) if clients.iter().any(|c| c.id == client.id) => {}
+        Some(clients) => clients.push(client.clone()),
+        None => blocked.push(Blocked::Stall(vec![client.clone()])),
     }
 }
 
@@ -325,7 +360,7 @@ fn stall_queue(client: &ClientHandle) -> usize {
     STALL_QUEUE.min(client.tx.max_capacity() / 4)
 }
 
-impl Drop for Blocked {
+impl Drop for Held {
     /// A message that was not queued is no longer owed
     fn drop(&mut self) {
         if let (Some(log), Some(out)) = (&self.log, &self.out) {
@@ -516,6 +551,10 @@ impl Broker {
     /// stores it; returns whether such an ack will come. Messages for full
     /// queues of online MQTT sessions are put in `blocked`, if given, for the
     /// publisher to wait on.
+    ///
+    /// The publisher is not stalled for NATS subscribers that fall behind:
+    /// an MQTT connection reads a few packets at a time, so even 10 ms per
+    /// read would slow it down to a crawl.
     pub(crate) fn publish_and_store(
         &self,
         msg: Message,
@@ -524,6 +563,42 @@ impl Broker {
         qos: u8,
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
+    ) -> bool {
+        self.publish_inner(
+            msg,
+            from,
+            from_wants_no_responders,
+            qos,
+            store_ack,
+            blocked,
+            false,
+        )
+    }
+
+    /// Routes a message from a NATS connection: as [Self::publish_and_store],
+    /// and in addition puts NATS subscribers whose queues are filling up in
+    /// `blocked`, for the publisher to give them a moment (a stall) after
+    /// reading its batch
+    fn publish_from_nats(
+        &self,
+        msg: Message,
+        from: u64,
+        wants_no_responders: bool,
+        blocked: &mut Vec<Blocked>,
+    ) {
+        self.publish_inner(msg, from, wants_no_responders, 0, None, Some(blocked), true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_inner(
+        &self,
+        msg: Message,
+        from: u64,
+        from_wants_no_responders: bool,
+        qos: u8,
+        store_ack: Option<Bytes>,
+        blocked: Option<&mut Vec<Blocked>>,
+        stall: bool,
     ) -> bool {
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
@@ -543,7 +618,7 @@ impl Broker {
         let subject = msg.subject.clone();
         let reply = msg.reply.clone();
         let delivered =
-            self.fan_out(&subject, Arc::new(msg), from, qos, blocked) + usize::from(claimed);
+            self.fan_out(&subject, Arc::new(msg), from, qos, blocked, stall) + usize::from(claimed);
 
         if delivered == 0 && from_wants_no_responders {
             if let Some(reply) = reply {
@@ -562,11 +637,12 @@ impl Broker {
         from: u64,
         qos: u8,
         blocked: Option<&mut Vec<Blocked>>,
+        stall: bool,
     ) -> usize {
         MATCHES.with(|scratch| match scratch.try_borrow_mut() {
             Ok(mut matches) => {
                 self.subs.read().unwrap().matches_into(route, &mut matches);
-                let delivered = self.deliver_all(&matches, &msg, from, qos, blocked);
+                let delivered = self.deliver_all(&matches, &msg, from, qos, blocked, stall);
                 matches.clear();
                 if matches.capacity() > KEEP_MATCHES {
                     *matches = Vec::new();
@@ -576,7 +652,7 @@ impl Broker {
             // Routing from within a delivery: not done today, but safe
             Err(_) => {
                 let matches = self.subs.read().unwrap().matches(route);
-                self.deliver_all(&matches, &msg, from, qos, blocked)
+                self.deliver_all(&matches, &msg, from, qos, blocked, stall)
             }
         })
     }
@@ -590,6 +666,7 @@ impl Broker {
         from: u64,
         qos: u8,
         mut blocked: Option<&mut Vec<Blocked>>,
+        stall: bool,
     ) -> usize {
         let mut delivered = 0usize;
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
@@ -601,8 +678,14 @@ impl Broker {
             match &sub.queue {
                 Some(queue) => groups.entry(queue).or_default().push(sub),
                 None => {
-                    delivered +=
-                        usize::from(self.deliver(sub, msg, qos, from, blocked.as_deref_mut()))
+                    delivered += usize::from(self.deliver(
+                        sub,
+                        msg,
+                        qos,
+                        from,
+                        blocked.as_deref_mut(),
+                        stall,
+                    ))
                 }
             }
         }
@@ -612,7 +695,7 @@ impl Broker {
             let start = fastrand::usize(..members.len());
             let rotated = members[start..].iter().chain(&members[..start]);
             for sub in rotated {
-                if self.deliver(sub, msg, qos, from, blocked.as_deref_mut()) {
+                if self.deliver(sub, msg, qos, from, blocked.as_deref_mut(), stall) {
                     delivered += 1;
                     break;
                 }
@@ -631,12 +714,13 @@ impl Broker {
         });
         let matches = self.subs.read().unwrap().matches(&status.subject);
         for sub in matches.iter().filter(|s| s.client.id == to) {
-            self.deliver(sub, &status, 0, SERVER_CLIENT_ID, None);
+            self.deliver(sub, &status, 0, SERVER_CLIENT_ID, None, false);
         }
     }
 
     /// Queues `msg` for one subscription (or holds it in `blocked`); returns
-    /// whether it was queued
+    /// whether it was queued. With `stall`, a NATS subscriber whose queue is
+    /// filling up is added to the publisher's stall in `blocked`.
     fn deliver(
         &self,
         sub: &Arc<Subscription>,
@@ -644,6 +728,7 @@ impl Broker {
         qos: u8,
         from: u64,
         blocked: Option<&mut Vec<Blocked>>,
+        stall: bool,
     ) -> bool {
         if let Some(deny) = &sub.deny {
             if deny.iter().any(|d| subject_matches(d, &msg.subject)) {
@@ -691,13 +776,8 @@ impl Broker {
             Ok(()) => {
                 // Not for itself: a client reading its own messages would wait on itself
                 if let Some(blocked) = blocked.filter(|_| client.id != from) {
-                    if should_stall(client) && !blocked.iter().any(|b| b.client.id == client.id) {
-                        blocked.push(Blocked {
-                            client: client.clone(),
-                            out: None,
-                            log: None,
-                            stall: true,
-                        });
+                    if stall && should_stall(client) {
+                        add_stall(blocked, client);
                     }
                 }
                 true
@@ -738,14 +818,15 @@ impl Broker {
         forget: impl Fn(),
     ) -> bool {
         let client = &sub.client;
-        let hold = |out| Blocked {
-            client: client.clone(),
-            out: Some(out),
-            log: sub.log.clone(),
-            stall: false,
+        let hold = |out| {
+            Blocked::Held(Held {
+                client: client.clone(),
+                out: Some(out),
+                log: sub.log.clone(),
+            })
         };
         // Behind a message already held for this client, to keep the order
-        if blocked.iter().any(|b| b.client.id == client.id) {
+        if blocked.iter().any(|b| b.holds_for(client.id)) {
             blocked.push(hold(out));
             return true;
         }
@@ -800,7 +881,14 @@ impl Router for Broker {
             subject.extend_from_slice(to);
             cache.generation = generation;
         }
-        self.deliver_all(&cache.matches, &Arc::new(msg), SERVER_CLIENT_ID, 0, None)
+        self.deliver_all(
+            &cache.matches,
+            &Arc::new(msg),
+            SERVER_CLIENT_ID,
+            0,
+            None,
+            false,
+        )
     }
 
     fn has_interest(&self, subject: &[u8]) -> bool {
@@ -988,13 +1076,11 @@ impl Connection {
                 }
                 ClientOp::Pub(msg) => {
                     let no_responders = self.options.no_responders && self.options.headers;
-                    self.broker.publish_and_store(
+                    self.broker.publish_from_nats(
                         msg,
                         self.client.id,
                         no_responders,
-                        0,
-                        None,
-                        Some(&mut self.blocked),
+                        &mut self.blocked,
                     );
                 }
                 ClientOp::Sub { subject, .. } if !self.may_subscribe(&subject) => {
@@ -1308,12 +1394,12 @@ mod tests {
 
         // Up to a quarter full: no stall
         for _ in 0..4 {
-            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
         }
         assert!(blocked.is_empty());
         // Beyond: one stall, however many messages
         for _ in 0..10 {
-            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
         }
         assert_eq!(blocked.len(), 1);
 
@@ -1334,7 +1420,7 @@ mod tests {
         broker.add_subscription(&sub);
         let mut blocked = Vec::new();
         for _ in 0..10 {
-            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
         }
         let [stall] = <[Blocked; 1]>::try_from(blocked).ok().unwrap();
 
@@ -1349,15 +1435,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_batch_stalls_once_for_all_lagging_subscribers() {
+        let broker = Broker::new(BrokerConfig::default());
+        let subs: Vec<_> = (1..=10).map(|id| subscription(id, "s", None)).collect();
+        for (sub, _) in &subs {
+            broker.add_subscription(sub);
+        }
+        let mut blocked = Vec::new();
+        for _ in 0..10 {
+            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+        }
+        let [Blocked::Stall(stalled)] = &blocked[..] else {
+            panic!("expected one stall for the batch");
+        };
+        assert_eq!(stalled.len(), 10);
+
+        // Nobody reads: the publisher waits one STALL in all, not one each
+        let started = std::time::Instant::now();
+        for b in std::mem::take(&mut blocked) {
+            b.wait().await;
+        }
+        let waited = started.elapsed();
+        assert!(waited >= STALL, "waited {waited:?}");
+        assert!(waited < 4 * STALL, "waited {waited:?} for 10 subscribers");
+        for (sub, _) in &subs {
+            assert!(!sub.client.closed.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_stall_lasts_while_any_subscriber_lags() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (first, mut first_rx) = subscription(1, "s", None);
+        let (second, mut second_rx) = subscription(2, "s", None);
+        broker.add_subscription(&first);
+        broker.add_subscription(&second);
+        let mut blocked = Vec::new();
+        for _ in 0..10 {
+            broker.publish_from_nats(message("s"), 99, false, &mut blocked);
+        }
+        let [stall] = <[Blocked; 1]>::try_from(blocked).ok().unwrap();
+
+        for _ in 0..6 {
+            first_rx.try_recv().unwrap();
+        }
+        let mut stall = Box::pin(stall.wait());
+        assert!(
+            timeout(Duration::ZERO, &mut stall).await.is_err(),
+            "stopped waiting although the second subscriber still lags"
+        );
+        for _ in 0..6 {
+            second_rx.try_recv().unwrap();
+        }
+        assert!(
+            timeout(Duration::from_millis(5), stall).await.is_ok(),
+            "waited although both had caught up"
+        );
+    }
+
+    #[tokio::test]
     async fn a_publisher_does_not_stall_on_itself() {
         let broker = Broker::new(BrokerConfig::default());
         let (sub, _rx) = subscription(1, "s", None);
         broker.add_subscription(&sub);
         let mut blocked = Vec::new();
         for _ in 0..15 {
-            broker.publish_and_store(message("s"), 1, false, 0, None, Some(&mut blocked));
+            broker.publish_from_nats(message("s"), 1, false, &mut blocked);
         }
         assert!(blocked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_mqtt_publisher_is_not_stalled_by_nats_subscribers() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (sub, mut rx) = subscription(1, "s", None);
+        broker.add_subscription(&sub);
+        let mut blocked = Vec::new();
+        for _ in 0..15 {
+            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+        }
+        assert!(blocked.is_empty());
+        assert_eq!(drain(&mut rx), 15);
     }
 
     struct TestClient {

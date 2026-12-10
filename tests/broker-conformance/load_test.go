@@ -1,10 +1,13 @@
 package conformance
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -310,5 +313,90 @@ func TestLoad_ReplayDeliversEveryMessageInOrder(t *testing.T) {
 	}
 	if info.NumPending != 0 || info.Delivered.Consumer != n {
 		t.Errorf("after the replay: %d pending, %d delivered; want 0 and %d", info.NumPending, info.Delivered.Consumer, n)
+	}
+}
+
+// slowSubscribers connects k NATS subscribers to subject that read nothing
+// after subscribing, so their queues in the broker fill up.
+func slowSubscribers(t *testing.T, subject string, k int) {
+	t.Helper()
+	addr := strings.TrimPrefix(broker.NATSURL(), "nats://")
+	for i := 0; i < k; i++ {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		r := bufio.NewReader(conn)
+		if _, err := r.ReadString('\n'); err != nil {
+			t.Fatalf("read INFO: %v", err)
+		}
+		if _, err := fmt.Fprintf(conn, "CONNECT {\"verbose\":false,\"pedantic\":false}\r\nSUB %s 1\r\nPING\r\n", subject); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := r.ReadString('\n'); err != nil || line != "PONG\r\n" {
+			t.Fatalf("want PONG, got %q (%v)", line, err)
+		}
+	}
+}
+
+// slowLimit is far more than publishing takes, and far less than 10 ms per
+// read for each of the slow subscribers
+const slowLimit = 5 * time.Second
+
+// Subscribers that fall behind may slow a publisher down only briefly per
+// read, all of them together: nats-server stops stalling a producer once
+// its stalls in one read add up to 10 ms. Twenty subscribers that never
+// read must not make the publisher wait 10 ms for each of them.
+func TestLoad_ManySlowSubscribersDoNotThrottleAPublisher(t *testing.T) {
+	requireTier(t, "load")
+	const slow = 20
+	const n = 50_000
+	subject := uniq("load.slow.")
+	slowSubscribers(t, subject, slow)
+
+	pub := connectNATS(t)
+	payload := make([]byte, 64)
+	started := time.Now()
+	for i := 0; i < n; i++ {
+		if err := pub.Publish(subject, payload); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	if err := pub.FlushTimeout(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(started)
+	t.Logf("published %d messages to %d slow subscribers in %v", n, slow, elapsed)
+	if elapsed > slowLimit {
+		t.Errorf("the publisher took %v: slow subscribers throttled it", elapsed)
+	}
+}
+
+// The same for an MQTT publisher, such as thin-edge's mapper or agent,
+// whose messages reach slow NATS subscribers
+func TestLoad_ManySlowSubscribersDoNotThrottleAnMQTTPublisher(t *testing.T) {
+	requireTier(t, "load")
+	const slow = 20
+	const n = 50_000
+	subject := uniq("load.slow.mqtt.")
+	slowSubscribers(t, subject, slow)
+
+	pub := connectMQTT(t, uniq("slow-pub-"))
+	topic := strings.ReplaceAll(subject, ".", "/")
+	payload := make([]byte, 64)
+	started := time.Now()
+	for i := 0; i < n; i++ {
+		pub.Publish(topic, 0, false, payload)
+	}
+	// Acknowledged once the broker has read everything before it
+	tok := pub.Publish(topic, 1, false, payload)
+	if !tok.WaitTimeout(time.Minute) || tok.Error() != nil {
+		t.Fatalf("QoS 1 publish: %v", tok.Error())
+	}
+	elapsed := time.Since(started)
+	t.Logf("published %d messages to %d slow subscribers in %v", n, slow, elapsed)
+	if elapsed > slowLimit {
+		t.Errorf("the publisher took %v: slow subscribers throttled it", elapsed)
 	}
 }
