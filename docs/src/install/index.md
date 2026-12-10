@@ -13,6 +13,7 @@ Systemd is still the default init system (aka. service manager), however if you 
 ## Install/update
 
 The easiest way to get started with %%te%% is to use the installation script which will auto detect the installation method appropriate for your Linux distribution. The script will configure the package manager and install %%te%% and its dependencies (e.g. mosquitto). If your distribution does not have one of the supported package managers, then the tarball will be used to install %%te%%.
+To use the broker built into %%te%% instead of mosquitto, see [switching to tedge-broker](../operate/tedge-broker/install.md).
 
 To install or update to the latest version, run the following command:
 

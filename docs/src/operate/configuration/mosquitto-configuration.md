@@ -4,6 +4,11 @@ tags: [Operate, Configuration, MQTT]
 description: Mosquitto specific configuration guide
 ---
 
+:::tip
+%%te%% can also use its built-in broker, `tedge-broker`, in place of mosquitto.
+It does not read the mosquitto configuration described on this page: see [built-in message broker](../tedge-broker/index.md).
+:::
+
 ## Disabling the default mosquitto listener configuration {#mosquitto-bind-enabled}
 
 By default, `tedge connect`, `tedge reconnect`, and `tedge refresh-bridges` create the file

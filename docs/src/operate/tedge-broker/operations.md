@@ -1,0 +1,140 @@
+---
+title: Operating tedge-broker
+tags: [Operate, Troubleshooting, MQTT, tedge-broker]
+sidebar_position: 6
+description: Service user, logs, health, ports, limits and troubleshooting of tedge-broker
+---
+
+## Service user {#user}
+
+As mosquitto does, the broker is started as root by its service, and switches to an unprivileged user before it opens any file or port:
+the `user` and `group` of `/etc/tedge/system.toml` (`tedge` and `tedge` by default), with the supplementary groups of that user.
+A device that runs %%te%% as a custom user therefore needs no service override for the broker:
+
+```toml title="file: /etc/tedge/system.toml"
+user = "edge"
+group = "edge"
+```
+
+The broker logs the user and group it switched to when it starts.
+If the user or the group does not exist, it does not start, and says which one is missing.
+
+When it is started as any other user, the broker keeps that user: for example a systemd drop-in with `User=`,
+`tedge run all` in the `tedge` service (which runs as `tedge`), or a developer's shell.
+
+As the broker is no longer root when it opens its listeners, it cannot listen on a port below 1024 by default.
+To use one, run it as the user directly, with the capability to bind such ports (`sudo systemctl edit tedge-broker`):
+
+```text
+[Service]
+User=tedge
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+```
+
+## Logs
+
+| Runs as | Logs |
+|---|---|
+| systemd `tedge-broker` service | `journalctl -u tedge-broker` |
+| inside `tedge run all` (systemd `tedge` service) | `journalctl -u tedge` |
+| OpenRC, SysVinit and runit definitions | `/var/log/tedge-broker.log` |
+| s6-overlay | the output of the `tedge-broker-log` service |
+
+The log level is set as for the other %%te%% services (see [log files](../troubleshooting/log-files.md#configure-log-levels)):
+with `--log-level`, or in `system.toml`:
+
+```toml title="file: /etc/tedge/system.toml"
+[log]
+tedge-broker = "debug"
+```
+
+Send `SIGHUP` to the broker to apply a changed log level without a restart (`sudo systemctl kill -s HUP tedge-broker`).
+`SIGTERM`, `SIGINT` and `SIGQUIT` stop it and save its state.
+
+## Health and diagnostics
+
+As the other %%te%% services, `tedge-broker` publishes its health status on
+`te/device/main/service/tedge-broker/status/health` (see [monitoring service health](../troubleshooting/monitoring-service-health.md)):
+
+```sh
+tedge mqtt sub 'te/device/main/service/tedge-broker/status/health'
+```
+
+`tedge diag collect` includes a `tedge-broker` section (the `09_tedge_broker.sh` diagnostic plugin),
+next to the mosquitto one (see [collecting diagnostic logs](../troubleshooting/tedge-diag.md)).
+
+To see what is stored, list the streams and the state of a consumer:
+
+```sh
+tedge nats stream ls
+tedge nats stream info TEDGE
+```
+
+## Ports
+
+| Port | Setting | Default |
+|---|---|---|
+| MQTT | `mqtt.bind.address`, `mqtt.bind.port` | `127.0.0.1:1883` |
+| MQTT for child devices | `mqtt.external.bind.*` | off |
+| NATS | `broker.nats.bind.address`, `broker.nats.bind.port` | `127.0.0.1:4222` |
+| MQTT over websockets | `broker.mqtt.websocket.bind.*` | off |
+| NATS over websockets | `broker.nats.websocket.bind.*` | off |
+
+## Limits {#limits}
+
+| Limit | Value |
+|---|---|
+| MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`; see `max_payload` for a [configuration file](configuration.md#config-file)) |
+| Messages queued per MQTT session | 10,000 |
+| QoS 1 and 2 messages in flight per MQTT client | 20, or fewer if an MQTT 5 client asks for fewer |
+| MQTT 5 topic aliases | 10 per client, in each direction |
+| Open files (systemd and other init definitions) | 65,536, one per client connection |
+
+When the queue of a connected client is full, the broker stops reading from the publishers that send it messages,
+so they slow down instead of losing messages. A client that makes no room for 5 seconds is marked as lagging,
+and messages for it are dropped until its queue empties, so that one stuck client cannot hold up the others.
+The queue of an offline session is not drained, so new messages for it are dropped once it holds 10,000.
+
+## Troubleshooting
+
+### The broker exits at start, with status 255
+
+A port it needs is in use, usually by mosquitto:
+
+```text
+Error: Another broker, such as mosquitto, is using the port. ...
+```
+
+systemd does not restart the service after this exit status, as a restart cannot free the port.
+Stop and disable the other broker, then start `tedge-broker` again:
+
+```sh
+sudo systemctl disable --now mosquitto
+sudo systemctl restart tedge-broker
+```
+
+Or move the broker to free ports with `mqtt.bind.port` and `broker.nats.bind.port`.
+`systemctl status tedge-broker` shows the error.
+
+### No messages reach the cloud
+
+Check that the built-in bridge is used: `tedge config get mqtt.bridge.built_in` must print `true`.
+The broker warns at start when it is `false`, and `tedge connect` refuses to run.
+Set it to `true` and run `tedge reconnect <cloud>`.
+
+### tedge connect restarts mosquitto
+
+`tedge connect` restarts `tedge-broker` only while the `tedge-broker` service is running or enabled,
+or the `tedge` service when `broker.enable` is `true`.
+On init systems other than systemd, `system.toml` needs the `is_enabled` action to detect an enabled service that is not running
+(see [switching to tedge-broker](install.md#other-init-systems)).
+
+### Child devices cannot connect
+
+Check the warnings of the broker at start: it does not open the external listener when its TLS settings are incomplete,
+or when `mqtt.external.bind.interface` has no address that the broker can use.
+With `broker.config_file`, the external listener has to be defined in that file.
+
+### Retained messages are missing after switching from mosquitto
+
+They are not migrated. See [migrating from mosquitto](migrate-from-mosquitto.md#what-does-not-carry-over).

@@ -16,8 +16,12 @@ Commands:
   c8y-remote-access-plugin  thin-edge.io plugin for the Cumulocity Cloud Remote Access feature
   tedge-agent               tedge-agent interacts with a Cloud Mapper and one or more Software Plugins
   tedge-apt-plugin          Thin-edge.io plugin for software management using apt
+  tedge-broker              MQTT and NATS message broker for thin-edge.io, in place of mosquitto
+  tedge-flows-plugin        Thin-edge.io plugin for software management using flows
+  tedge-file-config-plugin  Thin-edge.io plugin for file-based configuration management
   tedge-file-log-plugin     Thin-edge.io plugin for file-based log management
   tedge-mapper              tedge-mapper translates thin-edge.io data model to c8y/az/aws data model
+  tedge-shell-plugin        Thin-edge.io plugin executing shell commands on behalf of the shell_execute operation
   tedge-watchdog            tedge-watchdog checks the health of all the thin-edge.io components/services
   tedge-write               tee-like helper for writing to files which `tedge` user does not have write permissions to
   help                      Print this message or the help of the given subcommand(s)
@@ -40,5 +44,9 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
-
 ```
+
+`tedge run tedge-broker` runs [tedge-broker](../../operate/tedge-broker/index.md), the built-in MQTT and NATS broker, as the `tedge-broker` service does.
+
+`tedge run all` runs the agent and the configured mappers in one process, and also the broker when `broker.enable` is `true`
+(see [running tedge-broker inside tedge run all](../../operate/tedge-broker/install.md#tedge-run-all)).

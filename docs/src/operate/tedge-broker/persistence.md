@@ -1,0 +1,73 @@
+---
+title: Persistence and Durability
+tags: [Operate, MQTT, NATS, tedge-broker]
+sidebar_position: 4
+description: What tedge-broker stores on disk, when it acknowledges a message, and what survives a crash or a power cut
+---
+
+`tedge-broker` stores its state in `broker.state.path` (`/var/tedge/broker` by default),
+or in the `store_dir` of the `jetstream` block of a [configuration file](configuration.md#config-file):
+
+| Path | Content |
+|---|---|
+| `jetstream/` | The streams, such as `TEDGE`, and their consumers |
+| `mqtt-queue/` | QoS 1 and 2 messages queued for persistent MQTT sessions |
+| `mqtt-retained/` | Retained MQTT messages |
+| `mqtt.dat` | The subscriptions of persistent MQTT sessions |
+
+Records are appended to segment files, each with a checksum. When the broker starts after a crash,
+it discards a record whose write was cut short, and restores everything before it.
+
+## When a message is acknowledged
+
+With storage configured (always the case with `tedge.toml`), an MQTT QoS 1 or 2 publish is acknowledged
+(PUBACK, or PUBREC for QoS 2) only after it is stored:
+
+- in every stream that captures its topic, such as the `TEDGE` stream for the %%te%% topics;
+- in the queue of every offline or online persistent session that subscribed to it with QoS 1 or 2;
+- in the retained message log, for a retained message (setting or clearing it).
+
+Acknowledgements are sent in the order of the publishes. A subscription of a persistent session
+is stored before the SUBACK is sent. A queued message is deleted once the subscriber acknowledges it.
+
+A NATS client that publishes to a stream gets the same guarantee from the stream's publish acknowledgement
+(for example with `tedge nats pub --ack`).
+
+## Crashes and power cuts
+
+"Stored" depends on `sync_interval`:
+
+| `sync_interval` | Before acknowledging, the message is | Survives a crash of the broker | Survives a power cut |
+|---|---|---|---|
+| a duration, `1s` by default | written to the operating system; synced to disk every interval | yes | everything except the messages acknowledged since the last sync |
+| `always` | synced to disk | yes | yes |
+
+With `tedge.toml`, `sync_interval` is always `1s`.
+To use `always`, set it in the `jetstream` block of a [configuration file](configuration.md#config-file).
+With `always`, publishes that arrive together share one sync, so the cost per message stays small under load,
+but each acknowledgement waits for the disk.
+
+A crash of the broker (or of `tedge run all`) loses no acknowledged message, because the operating system still writes what it was given.
+A power cut, a kernel crash or a reset of the device can lose what was not yet synced to disk.
+
+The QoS 0 messages queued for a session are not stored, nor are QoS 0 deliveries in progress.
+Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
+
+## The TEDGE stream
+
+When `tedge-broker` is configured by `tedge.toml`, it creates or updates a stream named `TEDGE` each time it starts:
+
+| | |
+|---|---|
+| Subjects | `te.>`, every message on the %%te%% topics (`mqtt.topic_root`) |
+| Storage | file, in `broker.state.path` |
+| Limits | `broker.stream.max_age` (`7d`) and `broker.stream.max_bytes` (64 MiB); the oldest messages are dropped first |
+
+Every message is stored, whatever its QoS, including those published by NATS clients.
+Read it back with [`tedge nats replay`](nats.md#replay).
+As the stream captures every %%te%% topic, QoS 1 and 2 publishes on them are acknowledged only once stored in it.
+
+Each start resets the limits to the `tedge.toml` settings, so change them with `tedge config set`, not with `tedge nats stream edit`.
+To manage the streams on the %%te%% topics yourself, set `broker.stream.enable false`:
+the `TEDGE` stream is then no longer updated, but it is not deleted (use `tedge nats stream rm TEDGE` for that).
+No other stream can store subjects that the `TEDGE` stream stores.

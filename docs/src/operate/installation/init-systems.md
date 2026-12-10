@@ -17,6 +17,9 @@ Support for different init systems (service managers) is provided by a community
 * SysVinit
 * supervisord
 
+Definitions of the `tedge-broker` service (the [built-in broker](../tedge-broker/index.md)) and the `tedge` service (`tedge run all`)
+for these init systems are in the %%te%% repository instead; see [other init systems](../tedge-broker/install.md#other-init-systems).
+
 You are also free to use any service manager to run %%te%% how you want. Check out the [init system reference](../../references/init-system-configuration.md) guide to see how to create a configuration to interact with your preferred init system.
 
 :::tip
