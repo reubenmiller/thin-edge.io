@@ -16,6 +16,8 @@ bytes = { workspace = true }
 camino = { workspace = true }
 clap = { workspace = true }
 crc32fast = { workspace = true }
+# getifaddrs, for mqtt.external.bind.interface
+nix = { workspace = true, features = ["net"] }
 fastrand = { workspace = true }
 # 64-bit atomics on targets without them, such as armv5te
 portable-atomic = { workspace = true }

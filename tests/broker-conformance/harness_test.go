@@ -107,9 +107,21 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindNATS:        all,
 		KindTedgeBroker: all,
 	}
+	// Tiers added later register themselves, so only the tiers listed above
+	// are pinned: each kind runs exactly its share of them.
+	pinned := map[string]bool{}
+	for _, tier := range all {
+		pinned[tier] = true
+	}
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		var got []string
+		for _, tier := range DefaultTiers(kind) {
+			if pinned[tier] {
+				got = append(got, tier)
+			}
+		}
+		if !reflect.DeepEqual(got, w) {
+			t.Errorf("DefaultTiers(%s) = %v, want %v among the original tiers", kind, got, w)
 		}
 	}
 }

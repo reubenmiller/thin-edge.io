@@ -8,6 +8,7 @@
 pub mod client;
 mod conf;
 mod config;
+mod interface;
 mod jetstream;
 mod mqtt;
 mod protocol;
@@ -154,27 +155,33 @@ no messages are forwarded to or from the cloud. Set mqtt.bridge.built_in to true
 
 /// The listener for clients outside the device, such as child devices, as
 /// mosquitto serves it from `mqtt.external.*`: on all interfaces unless
-/// `mqtt.external.bind.address` is set, over TLS with `cert_file` and
+/// `mqtt.external.bind.address` is set, or on an address of the network interface
+/// `mqtt.external.bind.interface` (which has to be `mqtt.external.bind.address` when set), over TLS with `cert_file` and
 /// `key_file`, and only for clients with a certificate signed by a CA in
 /// `ca_path` when it is set. `None`, with a warning, for settings mosquitto
 /// would apply but tedge-broker cannot.
 fn external_mqtt(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
     let external = &config.mqtt.external;
     let port = *external.bind.port.or_none()?;
-    if let Some(interface) = external.bind.interface.or_none() {
-        warn!(
-            "Not listening for external MQTT clients on port {port}: tedge-broker cannot limit \
-connections to the network interface {interface} (mqtt.external.bind.interface). Use \
-mqtt.external.bind.address instead"
-        );
-        return None;
-    }
-    let address = external
-        .bind
-        .address
-        .or_none()
-        .copied()
-        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
+    let address = external.bind.address.or_none().copied();
+    let listen = match external.bind.interface.or_none() {
+        // As mosquitto's bind_interface: an address of the interface, which has
+        // to be mqtt.external.bind.address when that is set
+        Some(interface) => match interface::listen_address(interface, address, port) {
+            Ok(listen) => listen,
+            Err(err) => {
+                warn!(
+                    "Not listening for external MQTT clients on port {port} of the network interface \
+{interface} (mqtt.external.bind.interface): {err}"
+                );
+                return None;
+            }
+        },
+        None => SocketAddr::new(
+            address.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            port,
+        ),
+    };
     let ca_file = external
         .ca_path
         .or_none()
@@ -197,10 +204,7 @@ mqtt.external.cert_file and mqtt.external.key_file, and mqtt.external.ca_path ne
             return None;
         }
     };
-    Some(config::ExternalMqttConfig {
-        listen: SocketAddr::new(address, port),
-        tls,
-    })
+    Some(config::ExternalMqttConfig { listen, tls })
 }
 
 /// Whether the broker failed to start because a port it needs is in use
@@ -670,11 +674,46 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_external_listener_is_bound_to_the_address_of_its_interface() {
+        let loopback = nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .find(|i| {
+                i.address
+                    .and_then(|a| a.as_sockaddr_in().map(|v4| v4.ip().is_loopback()))
+                    .unwrap_or(false)
+            })
+            .expect("a loopback interface")
+            .interface_name;
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "mqtt.external.bind.port = 8883\n\
+             mqtt.external.bind.interface = \"{loopback}\"\n"
+        ));
+        let listen = external_mqtt(&config).unwrap().listen;
+
+        assert!(listen.ip().is_loopback(), "{listen}");
+        assert_eq!(listen.port(), 8883);
+
+        // As mosquitto, an address that is not the interface's is refused
+        for (address, expected) in [("127.0.0.1", Some("127.0.0.1:8883")), ("0.0.0.0", None)] {
+            let config = TEdgeConfig::load_toml_str(&format!(
+                "mqtt.external.bind.port = 8883\n\
+                 mqtt.external.bind.address = \"{address}\"\n\
+                 mqtt.external.bind.interface = \"{loopback}\"\n"
+            ));
+            assert_eq!(
+                external_mqtt(&config).map(|external| external.listen),
+                expected.map(|e| e.parse().unwrap())
+            );
+        }
+    }
+
     #[test]
     fn the_external_listener_is_not_served_when_it_would_be_less_restricted_than_with_mosquitto() {
         let no_external = TEdgeConfig::load_toml_str("mqtt.external.bind.address = \"0.0.0.0\"");
         let interface = TEdgeConfig::load_toml_str(
-            "mqtt.external.bind.port = 8883\nmqtt.external.bind.interface = \"wlan0\"",
+            "mqtt.external.bind.port = 8883\nmqtt.external.bind.interface = \"no-such-interface0\"",
         );
         let ca_without_tls = TEdgeConfig::load_toml_str(
             "mqtt.external.bind.port = 8883\nmqtt.external.ca_path = \"/etc/ssl/certs\"",

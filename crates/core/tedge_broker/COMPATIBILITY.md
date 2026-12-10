@@ -101,6 +101,7 @@ until it lands, treat it as not supported.
 | MQTT and NATS sharing one namespace (`a/b` = `a.b`) | supported | mapping as nats-server; tier `interop` |
 | Streams storing MQTT publishes, PUBACK after storage | supported | tier `interop`, `mqtt-restart` |
 | Maximum packet size | supported | 256 MiB, as mosquitto |
+| External listener for child devices (`mqtt.external.*` in tedge.toml), `bind.interface` | supported | bound to an address of the interface when the broker starts, as mosquitto's `bind_interface`; a `bind.address` that is not one of them is refused, as in mosquitto. One address is used (IPv4 first) where mosquitto opens one per address family; tier `external-listener` |
 | Topic levels `*` or `>` | not supported | refused, as in nats-server, since they are NATS wildcards |
 | MQTT 5 | in progress | |
 | MQTT over websockets | in progress | |
