@@ -25,12 +25,15 @@ use crate::sublist::Sublist;
 use bytes::Bytes;
 use bytes::BytesMut;
 use portable_atomic::AtomicU64;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::sync::RwLockWriteGuard;
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
@@ -50,14 +53,28 @@ use tracing::warn;
 /// until a client actually falls behind.
 const OUTBOUND_QUEUE: usize = 65_536;
 
+/// How long a publisher waits, at most, for a subscriber whose queue is
+/// filling up, each time it has read a batch of messages: nats-server's
+/// total stall per read
+const STALL: Duration = Duration::from_millis(10);
+
+/// Messages queued for a NATS subscriber beyond which a publisher waits
+/// (up to [STALL]) for it to catch up. Well below [OUTBOUND_QUEUE], so a
+/// subscriber that keeps up on average holds about 2 MiB of 128-byte
+/// messages at most, instead of the whole queue's worth.
+const STALL_QUEUE: usize = 8192;
+
 /// How long a publisher waits for room in an online MQTT session's queue.
 /// After that the message is dropped and the session counts as lagging:
 /// its messages are dropped without waiting until it empties its queue.
 const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Initial size of a connection's read buffer; it grows for large messages
-/// and shrinks back once drained, so idle connections stay small
+/// Smallest and largest read of a connection. Like nats-server, a
+/// connection reads more at a time while its reads fill the buffer and less
+/// once they do not, so a busy publisher needs few system calls and an idle
+/// connection keeps a small buffer.
 const READ_BUFFER: usize = 512;
+const MAX_READ: usize = 64 * 1024;
 const SHRINK_ABOVE: usize = 16 * 1024;
 
 const PING_INTERVAL: Duration = Duration::from_secs(120);
@@ -76,11 +93,62 @@ pub(crate) struct Broker {
     pub(crate) config: BrokerConfig,
     server_id: String,
     subs: RwLock<Sublist<Subscription>>,
+    /// Changes with every change to `subs`, so that lookups can be reused
+    /// while it stays the same
+    generation: AtomicU64,
+    /// The last lookup of [Router::route], which JetStream calls for every
+    /// message it delivers, mostly to the same reply subject in a row
+    route_cache: Mutex<RouteCache>,
     next_client_id: AtomicU64,
     jetstream: OnceLock<JetStream>,
     tls: Option<Tls>,
     auth: Authenticator,
 }
+
+/// The subscribers of one subject, as found at one generation of the index
+#[derive(Default)]
+struct RouteCache {
+    subject: Vec<u8>,
+    generation: u64,
+    matches: Vec<Arc<Subscription>>,
+}
+
+/// Write access to the subscription index; changes the generation when dropped
+struct SubsWrite<'a> {
+    list: RwLockWriteGuard<'a, Sublist<Subscription>>,
+    generation: &'a AtomicU64,
+}
+
+impl Drop for SubsWrite<'_> {
+    fn drop(&mut self) {
+        // Still under the lock: a lookup that saw the old generation cannot
+        // have seen the change, and one that sees the new one has.
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl std::ops::Deref for SubsWrite<'_> {
+    type Target = Sublist<Subscription>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for SubsWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
+}
+
+thread_local! {
+    /// Matching subscriptions of the message being routed, reused from
+    /// message to message
+    static MATCHES: RefCell<Vec<Arc<Subscription>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Larger scratch vectors are freed after use rather than kept
+const KEEP_MATCHES: usize = 1024;
 
 pub(crate) struct Subscription {
     client: Arc<ClientHandle>,
@@ -175,17 +243,23 @@ impl ClientHandle {
 }
 
 /// A message for a full queue, held by its publisher's connection, which
-/// stops reading until there is room (back-pressure)
+/// stops reading until there is room (back-pressure); or, without a
+/// message, a subscriber whose queue is filling up, which the publisher
+/// gives a moment to catch up (a stall)
 pub(crate) struct Blocked {
     client: Arc<ClientHandle>,
     out: Option<Outbound>,
     log: Option<Arc<dyn DeliveryLog>>,
+    stall: bool,
 }
 
 impl Blocked {
     /// Waits for room in the queue. Drops the message if the client goes
     /// offline or makes no room within [BACKPRESSURE_TIMEOUT].
     pub(crate) async fn wait(mut self) {
+        if self.stall {
+            return stall(&self.client).await;
+        }
         let client = self.client.clone();
         let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
         loop {
@@ -221,6 +295,36 @@ impl Blocked {
     }
 }
 
+/// Waits up to [STALL] for a subscriber to get its queue down to
+/// [STALL_QUEUE] messages, as nats-server slows a fast producer down instead
+/// of disconnecting a subscriber that falls behind at once. The messages
+/// are queued already.
+async fn stall(client: &ClientHandle) {
+    let deadline = tokio::time::Instant::now() + STALL;
+    while queued(client) > stall_queue(client)
+        && !client.tx.is_closed()
+        && !client.closed.is_cancelled()
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Whether a publisher should give this subscriber a moment to catch up:
+/// a connected subscriber with more than [STALL_QUEUE] messages queued
+fn should_stall(client: &ClientHandle) -> bool {
+    !client.drop_when_full && queued(client) > stall_queue(client)
+}
+
+fn queued(client: &ClientHandle) -> usize {
+    client.tx.max_capacity() - client.tx.capacity()
+}
+
+/// [STALL_QUEUE], or a quarter of a smaller queue
+fn stall_queue(client: &ClientHandle) -> usize {
+    STALL_QUEUE.min(client.tx.max_capacity() / 4)
+}
+
 impl Drop for Blocked {
     /// A message that was not queued is no longer owed
     fn drop(&mut self) {
@@ -254,6 +358,8 @@ impl Broker {
             config,
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
             subs: RwLock::new(Sublist::default()),
+            generation: AtomicU64::new(0),
+            route_cache: Mutex::new(RouteCache::default()),
             next_client_id: AtomicU64::new(1),
             jetstream: OnceLock::new(),
             tls,
@@ -275,12 +381,19 @@ impl Broker {
         self.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn subs_write(&self) -> SubsWrite<'_> {
+        SubsWrite {
+            list: self.subs.write().unwrap(),
+            generation: &self.generation,
+        }
+    }
+
     pub(crate) fn add_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs.write().unwrap().insert(&sub.subject, sub.clone());
+        self.subs_write().insert(&sub.subject, sub.clone());
     }
 
     pub(crate) fn remove_subscription(&self, sub: &Arc<Subscription>) {
-        self.subs.write().unwrap().remove(&sub.subject, sub);
+        self.subs_write().remove(&sub.subject, sub);
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
@@ -315,12 +428,22 @@ impl Broker {
     }
 
     /// Serves a TCP client, starting TLS after INFO if it is configured
-    async fn serve_socket(self: Arc<Self>, mut stream: TcpStream, peer: String) {
+    async fn serve_socket(self: Arc<Self>, stream: TcpStream, peer: String) {
         let id = self.next_client_id();
-        let Some(tls) = &self.tls else {
+        if self.tls.is_none() {
             return self
                 .serve_connection(stream, peer, id, true, Vec::new())
                 .await;
+        }
+        // Boxed: a TLS connection's state is several times larger than a plain
+        // one's, and every connection task would otherwise be allocated at
+        // the larger size
+        Box::pin(self.serve_tls(stream, peer, id)).await
+    }
+
+    async fn serve_tls(self: Arc<Self>, mut stream: TcpStream, peer: String, id: u64) {
+        let Some(tls) = &self.tls else {
+            return;
         };
         // As nats-server: INFO in plain text, then the client starts TLS.
         if let Err(e) = stream.write_all(self.info(id).as_bytes()).await {
@@ -438,13 +561,40 @@ impl Broker {
         msg: Arc<Message>,
         from: u64,
         qos: u8,
+        blocked: Option<&mut Vec<Blocked>>,
+    ) -> usize {
+        MATCHES.with(|scratch| match scratch.try_borrow_mut() {
+            Ok(mut matches) => {
+                self.subs.read().unwrap().matches_into(route, &mut matches);
+                let delivered = self.deliver_all(&matches, &msg, from, qos, blocked);
+                matches.clear();
+                if matches.capacity() > KEEP_MATCHES {
+                    *matches = Vec::new();
+                }
+                delivered
+            }
+            // Routing from within a delivery: not done today, but safe
+            Err(_) => {
+                let matches = self.subs.read().unwrap().matches(route);
+                self.deliver_all(&matches, &msg, from, qos, blocked)
+            }
+        })
+    }
+
+    /// Delivers `msg` to the matching subscriptions: to each plain one, and
+    /// to one member of each queue group; returns how many got it
+    fn deliver_all(
+        &self,
+        matches: &[Arc<Subscription>],
+        msg: &Arc<Message>,
+        from: u64,
+        qos: u8,
         mut blocked: Option<&mut Vec<Blocked>>,
     ) -> usize {
-        let matches = self.subs.read().unwrap().matches(route);
         let mut delivered = 0usize;
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
 
-        for sub in &matches {
+        for sub in matches {
             if sub.client.id == from && !sub.client.echo.load(Ordering::Relaxed) {
                 continue;
             }
@@ -452,7 +602,7 @@ impl Broker {
                 Some(queue) => groups.entry(queue).or_default().push(sub),
                 None => {
                     delivered +=
-                        usize::from(self.deliver(sub, &msg, qos, from, blocked.as_deref_mut()))
+                        usize::from(self.deliver(sub, msg, qos, from, blocked.as_deref_mut()))
                 }
             }
         }
@@ -462,7 +612,7 @@ impl Broker {
             let start = fastrand::usize(..members.len());
             let rotated = members[start..].iter().chain(&members[..start]);
             for sub in rotated {
-                if self.deliver(sub, &msg, qos, from, blocked.as_deref_mut()) {
+                if self.deliver(sub, msg, qos, from, blocked.as_deref_mut()) {
                     delivered += 1;
                     break;
                 }
@@ -507,7 +657,7 @@ impl Broker {
                 return false;
             }
             if n == max {
-                self.subs.write().unwrap().remove(&sub.subject, sub);
+                self.subs_write().remove(&sub.subject, sub);
             }
         }
         let qos = qos.min(sub.qos);
@@ -528,36 +678,30 @@ impl Broker {
         };
         // The publisher waits for an online MQTT session, but never for itself.
         let client = &sub.client;
-        let held = blocked.filter(|_| {
-            client.backpressure.load(Ordering::Relaxed)
-                && !client.lagging.load(Ordering::Relaxed)
-                && client.id != from
-        });
-        if let Some(blocked) = held {
-            let hold = |out| Blocked {
-                client: client.clone(),
-                out: Some(out),
-                log: sub.log.clone(),
-            };
-            // Behind a message already held for this client, to keep the order
-            if blocked.iter().any(|b| b.client.id == client.id) {
-                blocked.push(hold(out));
-                return true;
+        let held = client.backpressure.load(Ordering::Relaxed)
+            && !client.lagging.load(Ordering::Relaxed)
+            && client.id != from;
+        let blocked = match blocked {
+            Some(blocked) if held => {
+                return self.hold_or_queue(sub, out, blocked, forget);
             }
-            return match client.tx.try_send(out) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(out)) => {
-                    blocked.push(hold(out));
-                    true
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    forget();
-                    false
-                }
-            };
-        }
+            blocked => blocked,
+        };
         match sub.client.tx.try_send(out) {
-            Ok(()) => true,
+            Ok(()) => {
+                // Not for itself: a client reading its own messages would wait on itself
+                if let Some(blocked) = blocked.filter(|_| client.id != from) {
+                    if should_stall(client) && !blocked.iter().any(|b| b.client.id == client.id) {
+                        blocked.push(Blocked {
+                            client: client.clone(),
+                            out: None,
+                            log: None,
+                            stall: true,
+                        });
+                    }
+                }
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) if sub.client.drop_when_full => {
                 debug!(
                     "Queue of client {} is full; dropping a message",
@@ -566,6 +710,8 @@ impl Broker {
                 forget();
                 false
             }
+            // Already being disconnected
+            Err(mpsc::error::TrySendError::Full(_)) if sub.client.closed.is_cancelled() => false,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 warn!(
                     "Client {} is a slow consumer ({OUTBOUND_QUEUE} messages pending); disconnecting",
@@ -575,6 +721,40 @@ impl Broker {
                 false
             }
             // The connection is closing; its subscriptions are being removed.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                forget();
+                false
+            }
+        }
+    }
+
+    /// Queues `out` for an online MQTT session, or holds it for the
+    /// publisher to wait on if the session's queue is full
+    fn hold_or_queue(
+        &self,
+        sub: &Arc<Subscription>,
+        out: Outbound,
+        blocked: &mut Vec<Blocked>,
+        forget: impl Fn(),
+    ) -> bool {
+        let client = &sub.client;
+        let hold = |out| Blocked {
+            client: client.clone(),
+            out: Some(out),
+            log: sub.log.clone(),
+            stall: false,
+        };
+        // Behind a message already held for this client, to keep the order
+        if blocked.iter().any(|b| b.client.id == client.id) {
+            blocked.push(hold(out));
+            return true;
+        }
+        match client.tx.try_send(out) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(out)) => {
+                blocked.push(hold(out));
+                true
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 forget();
                 false
@@ -604,12 +784,27 @@ impl Broker {
 }
 
 impl Router for Broker {
+    /// Looks the subscribers up once for messages to the same subject in a
+    /// row, as long as no subscription changes in between: a pull request
+    /// gets a batch of messages on one reply subject.
     fn route(&self, to: &[u8], msg: Message) -> usize {
-        self.fan_out(to, Arc::new(msg), SERVER_CLIENT_ID, 0, None)
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut cache = self.route_cache.lock().unwrap();
+        if cache.generation != generation || cache.subject != to {
+            let RouteCache {
+                subject, matches, ..
+            } = &mut *cache;
+            matches.clear();
+            self.subs.read().unwrap().matches_into(to, matches);
+            subject.clear();
+            subject.extend_from_slice(to);
+            cache.generation = generation;
+        }
+        self.deliver_all(&cache.matches, &Arc::new(msg), SERVER_CLIENT_ID, 0, None)
     }
 
     fn has_interest(&self, subject: &[u8]) -> bool {
-        !self.subs.read().unwrap().matches(subject).is_empty()
+        self.subs.read().unwrap().has_match(subject)
     }
 }
 
@@ -663,6 +858,7 @@ impl Connection {
             max_payload: self.broker.config.max_payload,
         };
         let mut rbuf = BytesMut::with_capacity(READ_BUFFER);
+        let mut read_size = ReadSize::default();
         let mut wbuf = BytesMut::new();
         let mut ping =
             tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -676,14 +872,16 @@ impl Connection {
         tokio::pin!(auth_deadline);
 
         let result = loop {
-            if rbuf.capacity() - rbuf.len() < READ_BUFFER / 2 {
-                rbuf.reserve(READ_BUFFER.max(rbuf.len()));
+            if rbuf.capacity() - rbuf.len() < read_size.0 / 2 {
+                rbuf.reserve(read_size.0.max(rbuf.len()));
             }
             tokio::select! {
                 read = reader.read_buf(&mut rbuf) => {
-                    if read? == 0 {
+                    let read = read?;
+                    if read == 0 {
                         break Ok(());
                     }
+                    read_size.after_read(read);
                     let processed = self.process(&parser, &mut rbuf, &mut wbuf);
                     // Read no more until the subscribers have room
                     for blocked in std::mem::take(&mut self.blocked) {
@@ -693,8 +891,8 @@ impl Connection {
                         wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
                         break Err(e);
                     }
-                    if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE {
-                        rbuf = BytesMut::with_capacity(READ_BUFFER);
+                    if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE.max(read_size.0) {
+                        rbuf = BytesMut::with_capacity(read_size.0);
                     }
                 }
                 Some(out) = self.rx.recv() => {
@@ -706,6 +904,11 @@ impl Connection {
                     }
                 }
                 _ = ping.tick() => {
+                    // A connection quiet since the last ping goes back to a small buffer
+                    if rbuf.is_empty() && rbuf.capacity() > READ_BUFFER {
+                        rbuf = BytesMut::with_capacity(READ_BUFFER);
+                        read_size = ReadSize::default();
+                    }
                     if self.pings_out >= MAX_PINGS_OUT {
                         wbuf.extend_from_slice(b"-ERR 'Stale Connection'\r\n");
                         break Err(ConnectionError::Stale);
@@ -869,14 +1072,10 @@ impl Connection {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
         });
-        self.broker
-            .subs
-            .write()
-            .unwrap()
-            .insert(&subject, sub.clone());
+        self.broker.subs_write().insert(&subject, sub.clone());
         // A client reusing a sid replaces its earlier subscription.
         if let Some(old) = self.subs.insert(sid, sub) {
-            self.broker.subs.write().unwrap().remove(&old.subject, &old);
+            self.broker.subs_write().remove(&old.subject, &old);
         }
     }
 
@@ -891,14 +1090,36 @@ impl Connection {
             }
         }
         if let Some(sub) = self.subs.remove(sid) {
-            self.broker.subs.write().unwrap().remove(&sub.subject, &sub);
+            self.broker.subs_write().remove(&sub.subject, &sub);
         }
     }
 
     fn remove_all_subscriptions(&mut self) {
-        let mut index = self.broker.subs.write().unwrap();
+        let mut index = self.broker.subs_write();
         for (_, sub) in self.subs.drain() {
             index.remove(&sub.subject, &sub);
+        }
+    }
+}
+
+/// How much a connection reads at a time
+#[derive(Debug, PartialEq, Eq)]
+struct ReadSize(usize);
+
+impl Default for ReadSize {
+    fn default() -> Self {
+        ReadSize(READ_BUFFER)
+    }
+}
+
+impl ReadSize {
+    /// Doubles after a read that filled the buffer, halves after one that
+    /// used less than half of it
+    fn after_read(&mut self, read: usize) {
+        if read >= self.0 {
+            self.0 = (self.0 * 2).min(MAX_READ);
+        } else if read < self.0 / 2 {
+            self.0 = (self.0 / 2).max(READ_BUFFER);
         }
     }
 }
@@ -944,19 +1165,11 @@ mod tests {
         let mut receivers = Vec::new();
         for id in 1..=3 {
             let (sub, rx) = subscription(id, "jobs.*", Some("workers"));
-            broker
-                .subs
-                .write()
-                .unwrap()
-                .insert(&sub.subject.clone(), sub);
+            broker.subs_write().insert(&sub.subject.clone(), sub);
             receivers.push(rx);
         }
         let (plain, mut plain_rx) = subscription(4, "jobs.>", None);
-        broker
-            .subs
-            .write()
-            .unwrap()
-            .insert(&plain.subject.clone(), plain);
+        broker.subs_write().insert(&plain.subject.clone(), plain);
 
         for _ in 0..10 {
             broker.publish(message("jobs.backup"), 99, false, 0);
@@ -1018,6 +1231,133 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(broker.subs.read().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reads_grow_while_they_fill_the_buffer_and_shrink_when_they_do_not() {
+        let mut size = ReadSize::default();
+        for _ in 0..20 {
+            size.after_read(size.0);
+        }
+        assert_eq!(size, ReadSize(MAX_READ));
+
+        size.after_read(MAX_READ / 2 + 1);
+        assert_eq!(
+            size,
+            ReadSize(MAX_READ),
+            "a read of over half keeps the size"
+        );
+
+        for _ in 0..20 {
+            size.after_read(10);
+        }
+        assert_eq!(size, ReadSize(READ_BUFFER));
+    }
+
+    #[tokio::test]
+    async fn delivers_messages_that_span_many_reads_intact() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut sub = TestClient::connect(&broker).await;
+        let mut publisher = TestClient::connect(&broker).await;
+        sub.send("SUB big 1\r\nPING\r\n").await;
+        sub.expect("PONG").await;
+
+        let payload = "y".repeat(200_000);
+        let mut batch = String::new();
+        for i in 0..20 {
+            batch.push_str(&format!("PUB small.{i} 1\r\n{}\r\n", i % 10));
+        }
+        batch.push_str(&format!("PUB big {}\r\n{payload}\r\n", payload.len()));
+        publisher.send(&batch).await;
+
+        sub.expect(&format!("MSG big 1 {}", payload.len())).await;
+        sub.expect(&payload).await;
+    }
+
+    /// The JetStream engine's way in: the same reply subject many times in a row
+    #[test]
+    fn routing_follows_subscription_changes_between_messages_to_one_subject() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (first, mut first_rx) = subscription(1, "_INBOX.a", None);
+        broker.add_subscription(&first);
+
+        assert_eq!(broker.route(b"_INBOX.a", message("_INBOX.a")), 1);
+        assert_eq!(broker.route(b"_INBOX.a", message("_INBOX.a")), 1);
+        assert_eq!(drain(&mut first_rx), 2);
+
+        let (second, mut second_rx) = subscription(2, "_INBOX.*", None);
+        broker.add_subscription(&second);
+        assert_eq!(broker.route(b"_INBOX.a", message("_INBOX.a")), 2);
+
+        broker.remove_subscription(&first);
+        assert_eq!(broker.route(b"_INBOX.a", message("_INBOX.a")), 1);
+        assert_eq!(drain(&mut first_rx), 1);
+        assert_eq!(drain(&mut second_rx), 2);
+
+        broker.remove_subscription(&second);
+        assert_eq!(broker.route(b"_INBOX.a", message("_INBOX.a")), 0);
+        assert!(!broker.has_interest(b"_INBOX.a"));
+    }
+
+    #[tokio::test]
+    async fn a_publisher_waits_briefly_for_a_subscriber_that_falls_behind() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (sub, mut rx) = subscription(1, "s", None);
+        broker.add_subscription(&sub);
+        let mut blocked = Vec::new();
+
+        // Up to a quarter full: no stall
+        for _ in 0..4 {
+            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+        }
+        assert!(blocked.is_empty());
+        // Beyond: one stall, however many messages
+        for _ in 0..10 {
+            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+        }
+        assert_eq!(blocked.len(), 1);
+
+        // Nobody reads: the stall ends on its own, and nothing was dropped
+        let started = tokio::time::Instant::now();
+        for b in std::mem::take(&mut blocked) {
+            b.wait().await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(drain(&mut rx), 14);
+        assert!(!sub.client.closed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_stall_ends_once_the_subscriber_has_caught_up() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (sub, mut rx) = subscription(1, "s", None);
+        broker.add_subscription(&sub);
+        let mut blocked = Vec::new();
+        for _ in 0..10 {
+            broker.publish_and_store(message("s"), 99, false, 0, None, Some(&mut blocked));
+        }
+        let [stall] = <[Blocked; 1]>::try_from(blocked).ok().unwrap();
+
+        for _ in 0..6 {
+            rx.try_recv().unwrap();
+        }
+        // Done at the first poll: a zero timeout polls the future once
+        assert!(
+            timeout(Duration::ZERO, stall.wait()).await.is_ok(),
+            "waited although there was room"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publisher_does_not_stall_on_itself() {
+        let broker = Broker::new(BrokerConfig::default());
+        let (sub, _rx) = subscription(1, "s", None);
+        broker.add_subscription(&sub);
+        let mut blocked = Vec::new();
+        for _ in 0..15 {
+            broker.publish_and_store(message("s"), 1, false, 0, None, Some(&mut blocked));
+        }
+        assert!(blocked.is_empty());
     }
 
     struct TestClient {
