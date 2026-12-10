@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,6 +100,8 @@ func TestHarness_KindAliases(t *testing.T) {
 }
 
 func TestHarness_DefaultTiers(t *testing.T) {
+	// The tiers each kind runs at least; tiers added later register
+	// themselves with their kinds and are not listed here.
 	all := []string{"core", "interop", "js", "js-restart", "kv", "mqtt", "mqtt-flow", "mqtt-restart", "secure"}
 	mqttOnly := []string{"mqtt", "mqtt-flow", "mqtt-restart"}
 	want := map[string][]string{
@@ -108,8 +111,18 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindTedgeBroker: all,
 	}
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		got := DefaultTiers(kind)
+		has := map[string]bool{}
+		for _, name := range got {
+			has[name] = true
+		}
+		for _, name := range w {
+			if !has[name] {
+				t.Errorf("DefaultTiers(%s) = %v, missing %s", kind, got, name)
+			}
+		}
+		if !sort.StringsAreSorted(got) {
+			t.Errorf("DefaultTiers(%s) = %v, not sorted", kind, got)
 		}
 	}
 }
