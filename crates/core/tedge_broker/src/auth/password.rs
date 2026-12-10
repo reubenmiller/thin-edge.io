@@ -82,8 +82,10 @@ impl Password {
         }
     }
 
-    pub fn is_hashed(&self) -> bool {
-        !matches!(self, Password::Plain(_))
+    /// Whether checking this password costs enough CPU time to be done off
+    /// the async runtime (bcrypt and PBKDF2 are slow by design)
+    pub fn is_slow(&self) -> bool {
+        matches!(self, Password::Bcrypt(_) | Password::Pbkdf2Sha512 { .. })
     }
 
     /// Whether `password` is this password
@@ -238,7 +240,8 @@ bob:$7$1000$UrCu1fyJgUk0wGYqKEUI3RraIHlbLKyY4YDTQYEHMHq8+e3VnsUhkBJ7KQ/j9z0p6wDl
         assert!(!is_bcrypt("$2a$1$abc"));
         assert!(!is_bcrypt("s3cret"));
         let plain = Password::from_config("$notbcrypt");
-        assert!(!plain.is_hashed());
+        assert!(!plain.is_slow());
+        assert!(Password::from_config("$2a$11$abc").is_slow());
         assert!(plain.verify("$notbcrypt"));
     }
 

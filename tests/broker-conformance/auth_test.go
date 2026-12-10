@@ -5,7 +5,9 @@ package conformance
 
 import (
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,4 +264,61 @@ func TestAuth_AllowResponsesMaxAndExpiry(t *testing.T) {
 	req.Respond([]byte("late"))
 	svc.Flush()
 	expectPublishViolation(t, errs, "late response")
+}
+
+// Clients sending wrong passwords for a bcrypt user in a loop must not hold
+// up the broker's other clients while the hashes are checked.
+func TestAuth_WrongBcryptPasswordsDoNotStallOtherClients(t *testing.T) {
+	requireTier(t, "auth")
+	h, err := bcrypt.GenerateFromPassword([]byte("s3cret"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := startBroker(t, `
+authorization {
+  users = [
+    {user: alice, password: "`+string(h)+`"}
+    {user: bob, password: plain}
+  ]
+}
+`, "")
+	nc := mustNATS(t, b, nats.UserInfo("bob", "plain"))
+	stop := make(chan struct{})
+	var attackers sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		attackers.Add(1)
+		go func(i int) {
+			defer attackers.Done()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				pass := fmt.Sprintf("wrong-%d-%d", i, n)
+				if c, err := tryNATS(b, nats.UserInfo("alice", pass), nats.Timeout(10*time.Second)); err == nil {
+					c.Close()
+				}
+			}
+		}(i)
+	}
+	var slowest time.Duration
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		start := time.Now()
+		if err := nc.FlushTimeout(10 * time.Second); err != nil {
+			t.Fatalf("round trip during wrong logins: %v", err)
+		}
+		if d := time.Since(start); d > slowest {
+			slowest = d
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	close(stop)
+	attackers.Wait()
+	t.Logf("slowest round trip while wrong passwords were checked: %v", slowest)
+	if slowest > time.Second {
+		t.Fatalf("a round trip took %v while wrong passwords were checked", slowest)
+	}
+	roundTrip(t, mustNATS(t, b, nats.UserInfo("alice", "s3cret")), uniq("bcrypt"))
 }

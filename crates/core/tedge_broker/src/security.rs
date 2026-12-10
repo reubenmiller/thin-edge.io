@@ -13,8 +13,9 @@ use crate::auth::nkey::KeyKind;
 use crate::auth::nkey::Nonces;
 use crate::auth::nkey::PublicKey;
 use crate::auth::password::read_password_file;
-use crate::auth::password::same;
 use crate::auth::password::Password;
+use crate::auth::verify::Login;
+use crate::auth::verify::Verifier;
 use crate::config::AuthConfig;
 use crate::config::Permissions;
 use crate::config::Rules;
@@ -31,7 +32,6 @@ use rustls::RootCertStore;
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
@@ -206,10 +206,8 @@ pub(crate) struct Authenticator {
     /// Only users of [Accounts::home] may connect (MQTT)
     home_only: bool,
     nonces: Nonces,
-    /// Users whose hashed password was verified, with a salted digest of
-    /// it, so that a client reconnecting does not pay for bcrypt again
-    verified: Mutex<HashMap<String, ring::digest::Digest>>,
-    salt: [u8; 16],
+    /// Checks hashed passwords off the async runtime, and remembers results
+    verifier: Verifier,
     pub timeout: Duration,
 }
 
@@ -226,9 +224,6 @@ pub(crate) enum Scope {
     /// are in the account of JetStream and MQTT
     MqttOwn,
 }
-
-/// Users verified with a hashed password that are remembered
-const VERIFIED_CACHE: usize = 1024;
 
 impl Authenticator {
     /// Lets every client in without restrictions
@@ -313,9 +308,7 @@ impl Authenticator {
             ),
             None => None,
         };
-        let mut salt = [0; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
-            .map_err(|_| anyhow::anyhow!("The system random number generator failed"))?;
+        let timeout = config.map_or(Duration::from_secs(2), |c| c.timeout);
         Ok(Authenticator {
             users,
             nkeys,
@@ -328,9 +321,8 @@ impl Authenticator {
             scope,
             home_only: scope != Scope::Nats,
             nonces: Nonces::new(),
-            verified: Mutex::new(HashMap::new()),
-            salt,
-            timeout: config.map_or(Duration::from_secs(2), |c| c.timeout),
+            verifier: Verifier::new(timeout)?,
+            timeout,
         })
     }
 
@@ -364,8 +356,14 @@ impl Authenticator {
 
     /// The user the client connects as; `None` means no restrictions, in
     /// the global account
-    pub fn authenticate(&self, creds: &Credentials) -> Result<Option<Arc<User>>, AuthError> {
-        let user = self.find_user(creds)?;
+    ///
+    /// Hashed passwords are checked on the blocking thread pool, so this can
+    /// wait, at most for the authentication timeout to start the check.
+    pub async fn authenticate(
+        &self,
+        creds: &Credentials<'_>,
+    ) -> Result<Option<Arc<User>>, AuthError> {
+        let user = self.find_user(creds).await?;
         // Without any users, every client is let in, in the home account
         if self.home_only && self.required() {
             let account = user.as_ref().map_or(self.accounts.global(), |u| &u.account);
@@ -376,7 +374,7 @@ impl Authenticator {
         Ok(user)
     }
 
-    fn find_user(&self, creds: &Credentials) -> Result<Option<Arc<User>>, AuthError> {
+    async fn find_user(&self, creds: &Credentials<'_>) -> Result<Option<Arc<User>>, AuthError> {
         if !self.required() {
             return Ok(None);
         }
@@ -405,7 +403,7 @@ impl Authenticator {
             };
         }
         if let (Some(expected), Some(token)) = (&self.token, creds.token) {
-            return if expected.verify(token) {
+            return if self.verifier.verify(Login::Token, expected, token).await {
                 Ok(None)
             } else {
                 Err(AuthError)
@@ -414,7 +412,12 @@ impl Authenticator {
         if let Some(name) = creds.user {
             let user = self.users.get(name).ok_or(AuthError)?;
             return match (&user.password, creds.password) {
-                (Some(expected), Some(password)) if self.check(name, expected, password) => {
+                (Some(expected), Some(password))
+                    if self
+                        .verifier
+                        .verify(Login::User(name), expected, password)
+                        .await =>
+                {
                     Ok(Some(user.clone()))
                 }
                 _ => Err(AuthError),
@@ -453,31 +456,6 @@ impl Authenticator {
                 Err(AuthError)
             }
         }
-    }
-
-    /// Verifies a password; hashed ones once per user and password
-    fn check(&self, name: &str, expected: &Password, password: &str) -> bool {
-        if !expected.is_hashed() {
-            return expected.verify(password);
-        }
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        ctx.update(&self.salt);
-        ctx.update(password.as_bytes());
-        let digest = ctx.finish();
-        if let Some(known) = self.verified.lock().unwrap().get(name) {
-            if same(known.as_ref(), digest.as_ref()) {
-                return true;
-            }
-        }
-        if !expected.verify(password) {
-            return false;
-        }
-        let mut verified = self.verified.lock().unwrap();
-        if verified.len() >= VERIFIED_CACHE {
-            verified.clear();
-        }
-        verified.insert(name.to_string(), digest);
-        true
     }
 }
 
@@ -626,8 +604,8 @@ mod tests {
         assert!(allows(&Rules::default(), b"anything.>"));
     }
 
-    #[test]
-    fn authenticates_users_tokens_and_anonymous_clients() {
+    #[tokio::test]
+    async fn authenticates_users_tokens_and_anonymous_clients() {
         let auth = authenticator(None, Some("guest"));
         let creds = |user, password| Credentials {
             user,
@@ -635,19 +613,19 @@ mod tests {
             ..Credentials::default()
         };
         assert_eq!(
-            name(auth.authenticate(&creds(Some("alice"), Some("pw")))),
+            name(auth.authenticate(&creds(Some("alice"), Some("pw"))).await),
             Ok(Some("alice".into()))
         );
         assert_eq!(
-            name(auth.authenticate(&creds(Some("alice"), Some("px")))),
+            name(auth.authenticate(&creds(Some("alice"), Some("px"))).await),
             Err(AuthError)
         );
         assert_eq!(
-            name(auth.authenticate(&creds(Some("guest"), Some("")))),
+            name(auth.authenticate(&creds(Some("guest"), Some(""))).await),
             Err(AuthError)
         );
         assert_eq!(
-            name(auth.authenticate(&creds(None, None))),
+            name(auth.authenticate(&creds(None, None)).await),
             Ok(Some("guest".into()))
         );
 
@@ -656,16 +634,19 @@ mod tests {
             token,
             ..Credentials::default()
         };
-        assert_eq!(name(auth.authenticate(&token(Some("t0ken")))), Ok(None));
         assert_eq!(
-            name(auth.authenticate(&token(Some("t0ke")))),
+            name(auth.authenticate(&token(Some("t0ken"))).await),
+            Ok(None)
+        );
+        assert_eq!(
+            name(auth.authenticate(&token(Some("t0ke"))).await),
             Err(AuthError)
         );
-        assert_eq!(name(auth.authenticate(&token(None))), Err(AuthError));
+        assert_eq!(name(auth.authenticate(&token(None)).await), Err(AuthError));
     }
 
-    #[test]
-    fn maps_a_certificate_to_a_user_by_its_names() {
+    #[tokio::test]
+    async fn maps_a_certificate_to_a_user_by_its_names() {
         let config = AuthConfig {
             users: vec![UserConfig {
                 name: "CN=alice".into(),
@@ -684,15 +665,18 @@ mod tests {
             certificate: &ids,
             ..Credentials::default()
         };
-        assert_eq!(name(auth.authenticate(&creds)), Ok(Some("CN=alice".into())));
         assert_eq!(
-            name(auth.authenticate(&Credentials::default())),
+            name(auth.authenticate(&creds).await),
+            Ok(Some("CN=alice".into()))
+        );
+        assert_eq!(
+            name(auth.authenticate(&Credentials::default()).await),
             Err(AuthError)
         );
     }
 
-    #[test]
-    fn authenticates_nkey_users_by_a_signature_of_the_nonce() {
+    #[tokio::test]
+    async fn authenticates_nkey_users_by_a_signature_of_the_nonce() {
         use crate::auth::jwt::tests::Key;
         let key = Key::new(KeyKind::User);
         let config: crate::config::BrokerConfig = format!(
@@ -719,16 +703,16 @@ mod tests {
             ..Credentials::default()
         };
         assert_eq!(
-            name(auth.authenticate(&creds(Some(&nonce), Some(&sig)))),
+            name(auth.authenticate(&creds(Some(&nonce), Some(&sig))).await),
             Ok(Some(key.public.clone()))
         );
         let other = auth.nonce(2);
         assert_eq!(
-            name(auth.authenticate(&creds(Some(&other), Some(&sig)))),
+            name(auth.authenticate(&creds(Some(&other), Some(&sig))).await),
             Err(AuthError)
         );
         assert_eq!(
-            name(auth.authenticate(&creds(Some(&nonce), None))),
+            name(auth.authenticate(&creds(Some(&nonce), None)).await),
             Err(AuthError)
         );
 
@@ -741,15 +725,18 @@ mod tests {
         };
         for _ in 0..2 {
             assert_eq!(
-                name(auth.authenticate(&password("pw"))),
+                name(auth.authenticate(&password("pw")).await),
                 Ok(Some("a".into()))
             );
-            assert_eq!(name(auth.authenticate(&password("px"))), Err(AuthError));
+            assert_eq!(
+                name(auth.authenticate(&password("px")).await),
+                Err(AuthError)
+            );
         }
     }
 
-    #[test]
-    fn mqtt_takes_only_users_of_the_jetstream_account() {
+    #[tokio::test]
+    async fn mqtt_takes_only_users_of_the_jetstream_account() {
         let config: crate::config::BrokerConfig = r#"
             accounts {
               JS { users: [{user: js, password: js}], jetstream: enabled }
@@ -763,32 +750,36 @@ mod tests {
         let auth = |scope| {
             Authenticator::new(config.auth.as_ref(), None, false, &accounts, scope).unwrap()
         };
-        let login = |auth: &Authenticator, user| {
+        async fn login(auth: &Authenticator, user: &str) -> Result<Option<String>, AuthError> {
             auth.authenticate(&Credentials {
                 user: Some(user),
                 password: Some(user),
                 ..Credentials::default()
             })
+            .await
             .map(|u| u.map(|u| u.account.name.clone()))
-        };
+        }
         let nats = auth(Scope::Nats);
-        assert_eq!(login(&nats, "js"), Ok(Some("JS".into())));
-        assert_eq!(login(&nats, "other"), Ok(Some("OTHER".into())));
-        assert_eq!(login(&nats, "global"), Ok(Some("$G".into())));
+        assert_eq!(login(&nats, "js").await, Ok(Some("JS".into())));
+        assert_eq!(login(&nats, "other").await, Ok(Some("OTHER".into())));
+        assert_eq!(login(&nats, "global").await, Ok(Some("$G".into())));
         let mqtt = auth(Scope::Mqtt);
-        assert_eq!(login(&mqtt, "js"), Ok(Some("JS".into())));
-        assert_eq!(login(&mqtt, "other"), Err(AuthError));
-        assert_eq!(login(&mqtt, "global"), Err(AuthError));
+        assert_eq!(login(&mqtt, "js").await, Ok(Some("JS".into())));
+        assert_eq!(login(&mqtt, "other").await, Err(AuthError));
+        assert_eq!(login(&mqtt, "global").await, Err(AuthError));
         // mqtt.authorization users are in the JetStream account
         let own = auth(Scope::MqttOwn);
-        assert_eq!(login(&own, "global"), Ok(Some("JS".into())));
-        assert_eq!(login(&own, "js"), Err(AuthError));
+        assert_eq!(login(&own, "global").await, Ok(Some("JS".into())));
+        assert_eq!(login(&own, "js").await, Err(AuthError));
     }
 
-    #[test]
-    fn open_when_no_authorization_is_configured() {
+    #[tokio::test]
+    async fn open_when_no_authorization_is_configured() {
         let auth = Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats).unwrap();
         assert!(!auth.required());
-        assert_eq!(name(auth.authenticate(&Credentials::default())), Ok(None));
+        assert_eq!(
+            name(auth.authenticate(&Credentials::default()).await),
+            Ok(None)
+        );
     }
 }

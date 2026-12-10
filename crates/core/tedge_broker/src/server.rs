@@ -841,7 +841,7 @@ impl Connection {
                     if read? == 0 {
                         break Ok(());
                     }
-                    let processed = self.process(&parser, &mut rbuf, &mut wbuf);
+                    let processed = self.process(&parser, &mut rbuf, &mut wbuf).await;
                     // Read no more until the subscribers have room
                     for blocked in std::mem::take(&mut self.blocked) {
                         blocked.wait().await;
@@ -900,7 +900,7 @@ impl Connection {
         result
     }
 
-    fn process(
+    async fn process(
         &mut self,
         parser: &Parser,
         rbuf: &mut BytesMut,
@@ -913,7 +913,7 @@ impl Connection {
             let ok = self.options.verbose && !matches!(op, ClientOp::Ping | ClientOp::Pong);
             match op {
                 ClientOp::Connect(options) => {
-                    self.authenticate(&options)?;
+                    self.authenticate(&options).await?;
                     self.client.echo.store(options.echo, Ordering::Relaxed);
                     if let Some(name) = &options.name {
                         debug!("Client {} is {name:?}", self.client.id);
@@ -976,7 +976,7 @@ impl Connection {
         Ok(())
     }
 
-    fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
+    async fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
         if !self.broker.auth.required() {
             return Ok(());
         }
@@ -990,7 +990,7 @@ impl Connection {
             jwt: options.jwt.as_deref(),
             nonce: self.nonce.as_deref(),
         };
-        match self.broker.auth.authenticate(&creds) {
+        match self.broker.auth.authenticate(&creds).await {
             Ok(user) => {
                 if self.authenticated {
                     // As nats-server: a client that logs in again, possibly

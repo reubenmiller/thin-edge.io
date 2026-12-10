@@ -6,3 +6,4 @@ pub(crate) mod config;
 pub(crate) mod jwt;
 pub(crate) mod nkey;
 pub(crate) mod password;
+pub(crate) mod verify;
