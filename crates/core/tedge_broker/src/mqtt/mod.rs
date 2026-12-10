@@ -62,6 +62,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -136,6 +137,8 @@ pub(crate) struct Mqtt {
     logs: Vec<Arc<Journal>>,
     /// Commits sync to disk (`sync_interval: always`)
     sync_always: bool,
+    /// How many filters, of any session, ask for Retain As Published
+    rap_filters: Arc<AtomicUsize>,
 }
 
 enum Slot {
@@ -272,6 +275,24 @@ struct Filter {
     /// Subscription identifier, 0 for none
     sub_id: u32,
     subs: Vec<Arc<Subscription>>,
+    /// Counts the filter while it asks for Retain As Published
+    _rap: Option<RapFilter>,
+}
+
+/// One filter that asks for Retain As Published, counted while it exists
+struct RapFilter(Arc<AtomicUsize>);
+
+impl RapFilter {
+    fn new(count: &Arc<AtomicUsize>) -> RapFilter {
+        count.fetch_add(1, Ordering::Relaxed);
+        RapFilter(count.clone())
+    }
+}
+
+impl Drop for RapFilter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What SUBSCRIBE asks for one filter
@@ -550,6 +571,7 @@ impl Mqtt {
             journal: None,
             logs,
             sync_always: persistence.as_ref().is_some_and(|p| p.sync_always),
+            rap_filters: Arc::new(AtomicUsize::new(0)),
         };
         mqtt.journal = journal;
         if let Some(path) = &mqtt.state_file {
@@ -602,7 +624,14 @@ impl Mqtt {
                         options: f.options,
                         sub_id: f.sub_id,
                     };
-                    session.subscribe(&self.broker, f.filter.clone(), &subjects, group, request);
+                    session.subscribe(
+                        &self.broker,
+                        &self.rap_filters,
+                        f.filter.clone(),
+                        &subjects,
+                        group,
+                        request,
+                    );
                 }
             }
             session.queued = owed
@@ -1350,7 +1379,14 @@ impl Mqtt {
                     let send_retained = group.is_none()
                         && (f.retain_handling == 0 || (f.retain_handling == 1 && !existed));
                     let request = FilterRequest::new(&f, qos, sub_id);
-                    session.subscribe(&self.broker, f.filter, &subjects, group, request);
+                    session.subscribe(
+                        &self.broker,
+                        &self.rap_filters,
+                        f.filter,
+                        &subjects,
+                        group,
+                        request,
+                    );
                     codes.push(qos);
                     if send_retained {
                         retained.push((subjects, qos, sub_id));
@@ -1520,11 +1556,22 @@ impl Mqtt {
     ) -> bool {
         let none = Properties::default();
         let props = publish.props.as_deref().unwrap_or(&none);
-        let headers = meta::headers(props, publish.retain, meta::now_ms());
+        let now_ms = meta::now_ms();
+        // The retain flag travels as a header only while an MQTT 5 filter
+        // asks for Retain As Published: NATS clients that do not take
+        // headers, and plain MQTT 3.1.1 traffic, stay without them.
+        let rap = publish.retain && self.rap_filters.load(Ordering::Relaxed) > 0;
+        let headers = meta::headers(props, rap, now_ms);
         if publish.retain {
-            let extra = (headers.is_some() || reply.is_some()).then(|| {
+            // A retained message is sent with the retain flag set anyway.
+            let stored = if rap {
+                meta::headers(props, false, now_ms)
+            } else {
+                headers.clone()
+            };
+            let extra = (stored.is_some() || reply.is_some()).then(|| {
                 Box::new(Extra {
-                    headers: headers.clone(),
+                    headers: stored,
                     reply: reply.clone(),
                     sub_id: 0,
                 })
@@ -1889,6 +1936,7 @@ impl Session {
     fn subscribe(
         &mut self,
         broker: &Broker,
+        rap_filters: &Arc<AtomicUsize>,
         filter: Bytes,
         subjects: &[Bytes],
         group: Option<Bytes>,
@@ -1905,6 +1953,10 @@ impl Session {
             }) as Arc<dyn DeliveryLog>
         });
         let sid = sid(request.retain_as_published(), request.sub_id);
+        // Counted before the subscriptions exist, so none misses the flag
+        let rap = request
+            .retain_as_published()
+            .then(|| RapFilter::new(rap_filters));
         let subs: Vec<Arc<Subscription>> = subjects
             .iter()
             .map(|s| {
@@ -1929,6 +1981,7 @@ impl Session {
                 options: request.options,
                 sub_id: request.sub_id,
                 subs,
+                _rap: rap,
             },
         );
     }
@@ -2450,6 +2503,41 @@ mod tests {
             store_error_reason(b"{\"error\":{}}"),
             reason::UNSPECIFIED_ERROR
         );
+    }
+
+    #[test]
+    fn retain_as_published_filters_are_counted_while_they_exist() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let a = RapFilter::new(&count);
+        let b = RapFilter::new(&count);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        drop(a);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        drop(b);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn retain_as_published_filters_of_sessions_are_counted() {
+        let mqtt = memory_only();
+        let rap = || mqtt.rap_filters.load(Ordering::Relaxed);
+        let mut sub = TestClient::connect5(&mqtt, "rap", true, 0, None).await;
+        sub.read().await;
+        assert_eq!(rap(), 0);
+        // SUBSCRIBE t with Retain As Published (options 0x08)
+        sub.packet(0x82, &[0, 1, 0, 0, 1, b't', 0x08]).await;
+        assert_eq!(sub.read().await, Packet::SubAck5(1, vec![0]));
+        sub.packet(0x82, &[0, 2, 0, 0, 1, b'u', 0x08]).await;
+        assert_eq!(sub.read().await, Packet::SubAck5(2, vec![0]));
+        assert_eq!(rap(), 2);
+        // UNSUBSCRIBE t
+        sub.packet(0xa2, &[0, 3, 0, 0, 1, b't']).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rap(), 1);
+        // The session ends with the connection
+        sub.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rap(), 0);
     }
 
     fn memory_only() -> Arc<Mqtt> {

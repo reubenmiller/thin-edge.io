@@ -12,7 +12,7 @@
 //! | correlation data | header `Nmqtt-Correlation`, base64 |
 //! | payload format indicator 1 (UTF-8) | header `Nmqtt-Format: 1` |
 //! | message expiry interval, if not 0 | header `Nmqtt-Expires`: when it expires, in milliseconds since the Unix epoch |
-//! | the retain flag of the publish | header `Nmqtt-Retain: 1`, for Retain As Published |
+//! | the retain flag of the publish | header `Nmqtt-Retain: 1`, only while a subscription asks for Retain As Published |
 //!
 //! Headers of NATS messages become user properties the same way, so a NATS
 //! request reaches an MQTT 5 client with a response topic it can answer to.
