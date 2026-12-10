@@ -36,6 +36,8 @@ use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::warn;
@@ -192,6 +194,31 @@ pub struct StreamStore {
     /// Segment files were created or removed since the directory's last sync
     dir_dirty: bool,
     last_sync: Instant,
+    /// Number of the last `SyncWork` taken
+    sync_taken: u64,
+    /// Which `SyncWork`s are done, updated by whichever thread runs them
+    synced: Arc<Mutex<SyncProgress>>,
+}
+
+/// `SyncWork`s are numbered as they are taken, and may complete out of order
+#[derive(Default)]
+struct SyncProgress {
+    /// Every `SyncWork` up to this one is done
+    done_through: u64,
+    /// Done ones beyond `done_through`
+    done_later: BTreeSet<u64>,
+}
+
+impl SyncProgress {
+    fn done(&mut self, number: u64) {
+        if number <= self.done_through {
+            return;
+        }
+        self.done_later.insert(number);
+        while self.done_later.remove(&(self.done_through + 1)) {
+            self.done_through += 1;
+        }
+    }
 }
 
 struct ReadCache {
@@ -206,15 +233,28 @@ struct ReadCache {
 pub struct SyncWork {
     files: Vec<(Utf8PathBuf, File)>,
     dir: Option<Utf8PathBuf>,
+    number: u64,
+    synced: Arc<Mutex<SyncProgress>>,
 }
 
 impl SyncWork {
     pub fn run(self) -> Result<(), StoreError> {
-        for (path, file) in self.files {
-            file.sync_data().ctx("sync", &path)?;
+        let result = self.sync();
+        // Counted as done even if it failed: the caller reports the error,
+        // and what waits on it must not wait forever.
+        self.synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .done(self.number);
+        result
+    }
+
+    fn sync(&self) -> Result<(), StoreError> {
+        for (path, file) in &self.files {
+            file.sync_data().ctx("sync", path)?;
         }
-        if let Some(dir) = self.dir {
-            sync_dir(&dir)?;
+        if let Some(dir) = &self.dir {
+            sync_dir(dir)?;
         }
         Ok(())
     }
@@ -264,6 +304,8 @@ impl StreamStore {
             unsynced: Vec::new(),
             dir_dirty: false,
             last_sync: Instant::now(),
+            sync_taken: 0,
+            synced: Arc::new(Mutex::new(SyncProgress::default())),
         };
 
         let count = names.len();
@@ -373,7 +415,36 @@ impl StreamStore {
         self.dirty = false;
         self.dir_dirty = false;
         self.last_sync = Instant::now();
-        Ok((!files.is_empty() || dir.is_some()).then_some(SyncWork { files, dir }))
+        if files.is_empty() && dir.is_none() {
+            return Ok(None);
+        }
+        self.sync_taken += 1;
+        Ok(Some(SyncWork {
+            files,
+            dir,
+            number: self.sync_taken,
+            synced: self.synced.clone(),
+        }))
+    }
+
+    /// A mark for everything written so far: once [`Self::is_synced`] says
+    /// so for it, all of that is on disk, whichever thread synced it
+    pub fn sync_mark(&self) -> u64 {
+        // As `take_sync_work` decides whether there is anything to sync
+        let unsynced = !self.wbuf.is_empty()
+            || (self.dirty && self.writer.is_some())
+            || !self.unsynced.is_empty()
+            || self.dir_dirty;
+        self.sync_taken + u64::from(unsynced)
+    }
+
+    /// Whether what was written before `mark` was taken is on disk
+    pub fn is_synced(&self, mark: u64) -> bool {
+        self.synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .done_through
+            >= mark
     }
 
     /// Appends a message and returns its sequence number

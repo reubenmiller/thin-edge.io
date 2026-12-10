@@ -419,3 +419,33 @@ fn a_skipped_message_takes_a_sequence_and_stores_nothing() {
     assert_eq!(store.state().first_seq, 2);
     assert_eq!(store.state().last_seq, 2);
 }
+
+#[test]
+fn sync_marks_are_reached_only_when_every_earlier_sync_is_done() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    let clean = store.sync_mark();
+    assert!(store.is_synced(clean));
+
+    append(&mut store, "s", "1");
+    let first = store.sync_mark();
+    assert!(!store.is_synced(first));
+    let work1 = store.take_sync_work().unwrap().expect("something to sync");
+    assert_eq!(store.sync_mark(), first);
+
+    append(&mut store, "s", "2");
+    let second = store.sync_mark();
+    let work2 = store.take_sync_work().unwrap().expect("something to sync");
+
+    // The later sync finishing first does not cover the earlier writes.
+    work2.run().unwrap();
+    assert!(!store.is_synced(first));
+    assert!(!store.is_synced(second));
+    work1.run().unwrap();
+    assert!(store.is_synced(first));
+    assert!(store.is_synced(second));
+
+    // Nothing written since: nothing to wait for.
+    assert!(store.take_sync_work().unwrap().is_none());
+    assert!(store.is_synced(store.sync_mark()));
+}

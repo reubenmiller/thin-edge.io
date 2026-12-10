@@ -63,8 +63,11 @@ pub(super) struct Stream {
     pub consumers: BTreeMap<String, Consumer>,
     /// The mirror (alone) or the sources this stream takes messages from
     pub sources: Vec<Source>,
-    /// Source positions changed since `sources.json` was written
+    /// Source positions changed since they were last saved or set aside
     sources_dirty: bool,
+    /// Source positions set aside until the messages they cover are on
+    /// disk, with the store's sync mark for those messages
+    sources_unsynced: Option<(u64, BTreeMap<String, SavedSource>)>,
 }
 
 /// Messages taken from one origin per call, so the engine stays responsive
@@ -176,6 +179,7 @@ impl Stream {
             consumers: BTreeMap::new(),
             sources: Vec::new(),
             sources_dirty: false,
+            sources_unsynced: None,
         }
         .with_sources(HashMap::new())
     }
@@ -212,6 +216,9 @@ impl Stream {
                 mirror.seq = mirror.seq.max(last);
             }
         }
+        // Positions set aside for the old sources are dropped: the saved
+        // ones are older, so the worst is taking some messages again.
+        self.sources_unsynced = None;
         self.sources_dirty = true;
         Ok(())
     }
@@ -395,17 +402,38 @@ impl Stream {
             .collect()
     }
 
-    /// Writes where the sources got to, if that changed
-    pub fn save_sources(&mut self) -> Result<(), ApiError> {
+    /// Writes where the sources got to, once the messages taken up to
+    /// there are on disk
+    ///
+    /// Saving a position before its messages are synced would lose them for
+    /// good on a power cut: after the restart the source would carry on past
+    /// them. So positions are set aside with the store's sync mark, and
+    /// written once the store got that far. With `wait`, the store is synced
+    /// at once instead.
+    pub fn save_sources(&mut self, wait: bool) -> Result<(), ApiError> {
+        if let Some((mark, _)) = &self.sources_unsynced {
+            if wait && !self.store.is_synced(*mark) {
+                self.store.sync()?;
+            }
+        }
+        if let Some((mark, saved)) = self.sources_unsynced.take() {
+            if self.store.is_synced(mark) {
+                save_json(&self.dir.join("sources.json"), &saved)?;
+            } else {
+                self.sources_unsynced = Some((mark, saved));
+                return Ok(());
+            }
+        }
         if !self.sources_dirty {
             return Ok(());
         }
-        let saved: BTreeMap<&str, SavedSource> = self
+        self.sources_dirty = false;
+        let saved: BTreeMap<String, SavedSource> = self
             .sources
             .iter()
             .map(|s| {
                 (
-                    s.key.as_str(),
+                    s.key.clone(),
                     SavedSource {
                         seq: s.seq,
                         ident: s.ident.clone(),
@@ -413,8 +441,15 @@ impl Stream {
                 )
             })
             .collect();
-        save_json(&self.dir.join("sources.json"), &saved)?;
-        self.sources_dirty = false;
+        let mark = self.store.sync_mark();
+        if wait && !self.store.is_synced(mark) {
+            self.store.sync()?;
+        }
+        if self.store.is_synced(mark) {
+            save_json(&self.dir.join("sources.json"), &saved)?;
+        } else {
+            self.sources_unsynced = Some((mark, saved));
+        }
         Ok(())
     }
 
@@ -516,6 +551,7 @@ impl Stream {
             consumers,
             sources: Vec::new(),
             sources_dirty: false,
+            sources_unsynced: None,
         }
         .with_sources(saved_sources)
     }
@@ -537,7 +573,7 @@ impl Stream {
         self.config = config;
         if sources_changed {
             self.set_sources(&mut HashMap::new())?;
-            self.save_sources()?;
+            self.save_sources(false)?;
         }
         if !self.tracks_subjects() {
             self.per_subject.clear();
@@ -1160,11 +1196,13 @@ impl Stream {
         self.pump_consumer(consumer, router)
     }
 
-    pub fn tick(&mut self, router: &dyn Router) -> Result<(), ApiError> {
+    /// Periodic work; `sync` says that the engine syncs only on demand, so
+    /// source positions waiting for a sync get one
+    pub fn tick(&mut self, router: &dyn Router, sync: bool) -> Result<(), ApiError> {
         if self.config.max_age > 0 {
             self.store.expire(now_nanos())?;
         }
-        self.save_sources()?;
+        self.save_sources(sync)?;
         let consumer_dir = self.dir.join("consumers");
         for c in self.consumers.values_mut() {
             c.tick(&self.name, &mut self.store, router)?;
@@ -1187,7 +1225,7 @@ impl Stream {
     /// Writes everything to disk, for a clean shutdown
     pub fn flush(&mut self) -> Result<(), ApiError> {
         self.store.sync()?;
-        self.save_sources()?;
+        self.save_sources(true)?;
         let consumer_dir = self.dir.join("consumers");
         for c in self.consumers.values_mut() {
             c.save(&consumer_dir)?;

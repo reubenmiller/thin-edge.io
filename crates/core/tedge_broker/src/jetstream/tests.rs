@@ -1290,3 +1290,58 @@ fn cycles_and_mirrors_with_sources_are_refused() {
     .collect();
     assert_eq!(codes, vec![10052, 10052, 10031, 10034, 10140]);
 }
+
+#[test]
+fn source_positions_are_saved_only_once_their_messages_are_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = JetStreamConfig {
+        store_dir: Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap(),
+        sync_interval: Some(Duration::from_secs(3600)),
+    };
+    let router = Arc::new(RecordingRouter::default());
+    let mut engine = Engine::open(config.clone(), router, Arc::default()).unwrap();
+    let request = |engine: &mut Engine, subject: &str, body: Value| {
+        engine.handle(Message {
+            subject: Bytes::from(subject.to_string()),
+            reply: Some(Bytes::from_static(b"r")),
+            headers: None,
+            payload: Bytes::from(body.to_string()),
+        });
+        engine.commit();
+    };
+    request(
+        &mut engine,
+        "$JS.API.STREAM.CREATE.O",
+        json!({"name": "O", "subjects": ["o"]}),
+    );
+    request(
+        &mut engine,
+        "$JS.API.STREAM.CREATE.S",
+        json!({"name": "S", "sources": [{"name": "O"}]}),
+    );
+    request(&mut engine, "o", json!(1));
+    request(&mut engine, "o", json!(2));
+    let saved = dir.path().join("jetstream/S/sources.json");
+    let position = || -> u64 {
+        let Ok(data) = std::fs::read(&saved) else {
+            return 0;
+        };
+        let json: Value = serde_json::from_slice(&data).unwrap();
+        json.as_object()
+            .and_then(|o| o.values().next())
+            .map_or(0, |s| s["seq"].as_u64().unwrap())
+    };
+    assert_eq!(engine.streams["S"].store.state().msgs, 2);
+
+    // Not synced yet: the saved position stays behind the sourced messages.
+    engine.tick();
+    assert_eq!(position(), 0);
+
+    engine.sync_in_background();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while position() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        engine.tick();
+    }
+    assert_eq!(position(), 2);
+}

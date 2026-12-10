@@ -388,8 +388,11 @@ impl Engine {
         for stream in self.streams.values_mut() {
             match stream.store.take_sync_work() {
                 Ok(Some(work)) => {
-                    if syncer.send(work).is_err() {
+                    if let Err(mpsc::SendError(work)) = syncer.send(work) {
                         error!("JetStream sync thread has stopped");
+                        if let Err(e) = work.run() {
+                            error!("Failed to sync stream {}: {e}", stream.name);
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -406,8 +409,9 @@ impl Engine {
         {
             self.sync_in_background();
         }
+        let sync_on_demand = self.syncer.is_none();
         for stream in self.streams.values_mut() {
-            if let Err(e) = stream.tick(self.router.as_ref()) {
+            if let Err(e) = stream.tick(self.router.as_ref(), sync_on_demand) {
                 error!("Stream {}: {}", stream.name, e.description);
             }
         }
