@@ -3,7 +3,7 @@
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization` and `mqtt` (`listen`, `host`, `port`, `tls`,
-//! `authorization`). Other keys are reported back so the caller can warn that
+//! `authorization`, `max_keepalive`). Other keys are reported back so the caller can warn that
 //! they are ignored.
 
 use crate::conf;
@@ -124,6 +124,10 @@ pub(crate) struct MqttConfig {
     pub auth: Option<AuthConfig>,
     /// A second listener, as mosquitto's for `mqtt.external.*` in tedge.toml
     pub external: Option<ExternalMqttConfig>,
+    /// The longest keep alive a client may use, as mosquitto's
+    /// `max_keepalive`: MQTT 5 clients are told to use it instead,
+    /// MQTT 3.1.1 clients asking for more (or for none) are refused
+    pub max_keepalive: Option<u16>,
 }
 
 /// An MQTT listener for clients outside the device, such as child devices:
@@ -241,6 +245,7 @@ fn read_mqtt(
     let mut port = DEFAULT_MQTT_PORT;
     let mut tls = None;
     let mut auth = None;
+    let mut max_keepalive = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -252,6 +257,10 @@ fn read_mqtt(
             "port" => port = parse(key, value)?,
             "tls" => tls = Some(read_tls("mqtt.tls", value, ignored)?),
             "authorization" => auth = Some(read_auth("mqtt.authorization", value, ignored)?),
+            "max_keepalive" => match parse(key, value)? {
+                0 => return Err(invalid(key, value)),
+                max => max_keepalive = Some(max),
+            },
             _ => ignored.push(format!("mqtt.{key}")),
         }
     }
@@ -261,6 +270,7 @@ fn read_mqtt(
         tls,
         auth,
         external: None,
+        max_keepalive,
     })
 }
 

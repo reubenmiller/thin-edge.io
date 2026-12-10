@@ -23,9 +23,21 @@ pub(crate) struct Snapshot {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SavedSession {
     pub client_id: String,
-    /// MQTT topic filter and granted QoS
-    pub filters: Vec<(Bytes, u8)>,
+    /// Session expiry interval in seconds; `u32::MAX` never expires
+    pub expiry: u32,
+    pub filters: Vec<SavedFilter>,
     pub queued: Vec<SavedMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedFilter {
+    /// MQTT topic filter, `$share/<group>/` included
+    pub filter: Bytes,
+    /// The subscription options byte of MQTT 5: granted QoS, No Local,
+    /// Retain As Published and Retain Handling
+    pub options: u8,
+    /// Subscription identifier, 0 for none
+    pub sub_id: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +67,14 @@ impl Snapshot {
             out.put_u8(*qos);
         }
         for session in &self.sessions {
-            out.put_u8(2);
+            out.put_u8(3);
             put_bytes(&mut out, session.client_id.as_bytes());
+            out.put_u32(session.expiry);
             out.put_u32(session.filters.len() as u32);
-            for (filter, qos) in &session.filters {
-                put_bytes(&mut out, filter);
-                out.put_u8(*qos);
+            for f in &session.filters {
+                put_bytes(&mut out, &f.filter);
+                out.put_u8(f.options);
+                out.put_u32(f.sub_id);
             }
             out.put_u32(session.queued.len() as u32);
             for m in &session.queued {
@@ -95,16 +109,31 @@ impl Snapshot {
                     let qos = get_u8(&mut buf)?;
                     snapshot.retained.push((subject, payload, qos));
                 }
-                2 => {
+                // 2: sessions of MQTT 3.1.1 clients, saved by earlier versions
+                version @ (2 | 3) => {
                     let client_id = String::from_utf8(get_bytes(&mut buf)?.to_vec())
                         .map_err(|_| SnapshotError::Corrupt)?;
+                    let expiry = match version {
+                        2 => u32::MAX,
+                        _ => get_u32(&mut buf)?,
+                    };
                     let mut session = SavedSession {
                         client_id,
+                        expiry,
                         ..SavedSession::default()
                     };
                     for _ in 0..get_u32(&mut buf)? {
                         let filter = get_bytes(&mut buf)?;
-                        session.filters.push((filter, get_u8(&mut buf)?));
+                        let options = get_u8(&mut buf)?;
+                        let sub_id = match version {
+                            2 => 0,
+                            _ => get_u32(&mut buf)?,
+                        };
+                        session.filters.push(SavedFilter {
+                            filter,
+                            options,
+                            sub_id,
+                        });
                     }
                     for _ in 0..get_u32(&mut buf)? {
                         session.queued.push(SavedMessage {
@@ -186,7 +215,19 @@ mod tests {
             )],
             sessions: vec![SavedSession {
                 client_id: "tedge-mapper-c8y".into(),
-                filters: vec![(Bytes::from_static(b"te/+/+/+/+/m/+"), 1)],
+                expiry: 3600,
+                filters: vec![
+                    SavedFilter {
+                        filter: Bytes::from_static(b"te/+/+/+/+/m/+"),
+                        options: 1,
+                        sub_id: 0,
+                    },
+                    SavedFilter {
+                        filter: Bytes::from_static(b"$share/g/te/+/+/+/+/cmd/+"),
+                        options: 0x2e,
+                        sub_id: 268_435_455,
+                    },
+                ],
                 queued: vec![SavedMessage {
                     topic: Bytes::from_static(b"te/device/main///m/env"),
                     payload: Bytes::from_static(b"{\"temp\":21}"),
@@ -204,6 +245,32 @@ mod tests {
         assert_eq!(Snapshot::load(&path).unwrap(), Snapshot::default());
         example().save(&path).unwrap();
         assert_eq!(Snapshot::load(&path).unwrap(), example());
+    }
+
+    #[test]
+    fn reads_sessions_saved_by_an_earlier_version() {
+        let mut data = Vec::from(MAGIC);
+        data.put_u8(2);
+        put_bytes(&mut data, b"dev");
+        data.put_u32(1);
+        put_bytes(&mut data, b"cmd/#");
+        data.put_u8(1);
+        data.put_u32(0);
+        let crc = crc32fast::hash(&data);
+        data.put_u32(crc);
+        assert_eq!(
+            Snapshot::decode(&data).unwrap().sessions,
+            vec![SavedSession {
+                client_id: "dev".into(),
+                expiry: u32::MAX,
+                filters: vec![SavedFilter {
+                    filter: Bytes::from_static(b"cmd/#"),
+                    options: 1,
+                    sub_id: 0,
+                }],
+                queued: vec![],
+            }]
+        );
     }
 
     #[test]

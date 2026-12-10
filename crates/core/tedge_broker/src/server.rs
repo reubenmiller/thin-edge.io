@@ -96,6 +96,8 @@ pub(crate) struct Subscription {
     delivered: AtomicU64,
     /// Auto-unsubscribe after this many messages; 0 means no limit
     max: AtomicU64,
+    /// Not delivered the subscriber's own messages (MQTT 5 No Local)
+    no_local: bool,
 }
 
 impl Subscription {
@@ -117,6 +119,35 @@ impl Subscription {
             log,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
+            no_local: false,
+        })
+    }
+
+    /// An MQTT subscription: `queue` is the group of a shared subscription,
+    /// `sid` comes back with each delivery ([Outbound::sid]), and with
+    /// `no_local` the client's own messages are not delivered to it
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mqtt(
+        client: Arc<ClientHandle>,
+        subject: Bytes,
+        queue: Option<Bytes>,
+        sid: Bytes,
+        no_local: bool,
+        qos: u8,
+        deny: Option<Arc<Vec<Bytes>>>,
+        log: Option<Arc<dyn DeliveryLog>>,
+    ) -> Arc<Self> {
+        Arc::new(Subscription {
+            client,
+            subject,
+            queue,
+            sid,
+            qos,
+            deny,
+            log,
+            delivered: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+            no_local,
         })
     }
 }
@@ -240,6 +271,13 @@ pub(crate) struct Outbound {
     pub(crate) qos: u8,
     /// Sequence in the subscription's [DeliveryLog], or 0
     pub(crate) seq: u64,
+}
+
+impl Outbound {
+    /// The sid of the subscription the message was delivered to
+    pub(crate) fn sid(&self) -> &Bytes {
+        &self.sid
+    }
 }
 
 impl Broker {
@@ -445,7 +483,7 @@ impl Broker {
         let mut groups: HashMap<&Bytes, Vec<&Arc<Subscription>>> = HashMap::new();
 
         for sub in &matches {
-            if sub.client.id == from && !sub.client.echo.load(Ordering::Relaxed) {
+            if sub.client.id == from && (sub.no_local || !sub.client.echo.load(Ordering::Relaxed)) {
                 continue;
             }
             match &sub.queue {
@@ -868,6 +906,7 @@ impl Connection {
             log: None,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
+            no_local: false,
         });
         self.broker
             .subs
@@ -1083,6 +1122,7 @@ mod tests {
             log: None,
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
+            no_local: false,
         });
         (sub, rx)
     }

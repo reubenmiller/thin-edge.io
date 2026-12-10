@@ -290,6 +290,7 @@ impl Config {
                 tls: None,
                 auth: None,
                 external: None,
+                max_keepalive: None,
             }),
             ..BrokerConfig::default()
         })

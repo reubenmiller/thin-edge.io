@@ -67,7 +67,29 @@ pub(crate) struct Owed {
     pub payload: Bytes,
     pub qos: u8,
     pub retain: bool,
+    pub extra: Extra,
 }
+
+/// What a message owed to a session carries for MQTT 5 clients
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Extra {
+    /// Properties as NATS headers ([super::meta])
+    pub headers: Option<Bytes>,
+    /// The response topic, as a NATS subject
+    pub reply: Option<Bytes>,
+    /// Subscription identifier, 0 for none
+    pub sub_id: u32,
+}
+
+impl Extra {
+    fn is_empty(&self) -> bool {
+        self.headers.is_none() && self.reply.is_none() && self.sub_id == 0
+    }
+}
+
+/// Record flags: the message is retained, the record has an [Extra]
+const RETAINED: u8 = 1;
+const EXTENDED: u8 = 2;
 
 impl Journal {
     /// Opens a journal and returns the records in it, in the order they
@@ -136,6 +158,7 @@ impl Journal {
     }
 
     /// Records a message owed to `client_id`; returns its sequence
+    #[cfg(test)]
     pub fn append(
         &self,
         client_id: &[u8],
@@ -144,11 +167,35 @@ impl Journal {
         qos: u8,
         retain: bool,
     ) -> Result<u64, StoreError> {
+        self.append_with(client_id, topic, payload, qos, retain, &Extra::default())
+    }
+
+    /// Records a message owed to `client_id`, with its MQTT 5 extras;
+    /// returns its sequence
+    pub fn append_with(
+        &self,
+        client_id: &[u8],
+        topic: &[u8],
+        payload: &[u8],
+        qos: u8,
+        retain: bool,
+        extra: &Extra,
+    ) -> Result<u64, StoreError> {
         let mut record = Vec::with_capacity(4 + topic.len() + payload.len());
         record.put_u8(qos);
-        record.put_u8(u8::from(retain));
+        let flags = if retain { RETAINED } else { 0 };
+        record.put_u8(if extra.is_empty() {
+            flags
+        } else {
+            flags | EXTENDED
+        });
         record.put_u16(topic.len() as u16);
         record.put_slice(topic);
+        if !extra.is_empty() {
+            record.put_u32(extra.sub_id);
+            put_optional(&mut record, extra.headers.as_deref());
+            put_optional(&mut record, extra.reply.as_deref());
+        }
         record.put_slice(payload);
         self.append_record(client_id, &record)
     }
@@ -263,23 +310,56 @@ fn order(record: &StoredMessage) -> u64 {
         .map_or(record.seq, u64::from_be_bytes)
 }
 
+/// Writes a length (u32, `u32::MAX` for none) and the bytes
+pub(crate) fn put_optional(out: &mut Vec<u8>, bytes: Option<&[u8]>) {
+    match bytes {
+        Some(bytes) => {
+            out.put_u32(bytes.len() as u32);
+            out.put_slice(bytes);
+        }
+        None => out.put_u32(u32::MAX),
+    }
+}
+
+/// Reads what [put_optional] wrote; `None` if the record is cut short
+pub(crate) fn get_optional(record: &mut Bytes) -> Option<Option<Bytes>> {
+    if record.remaining() < 4 {
+        return None;
+    }
+    match record.get_u32() {
+        u32::MAX => Some(None),
+        len if record.remaining() >= len as usize => Some(Some(record.split_to(len as usize))),
+        _ => None,
+    }
+}
+
 fn decode(seq: u64, mut record: Bytes) -> Option<Owed> {
     if record.remaining() < 4 {
         return None;
     }
     let qos = record.get_u8();
-    let retain = record.get_u8() == 1;
+    let flags = record.get_u8();
     let topic_len = usize::from(record.get_u16());
     if record.remaining() < topic_len {
         return None;
     }
     let topic = record.split_to(topic_len);
+    let mut extra = Extra::default();
+    if flags & EXTENDED != 0 {
+        if record.remaining() < 4 {
+            return None;
+        }
+        extra.sub_id = record.get_u32();
+        extra.headers = get_optional(&mut record)?;
+        extra.reply = get_optional(&mut record)?;
+    }
     Some(Owed {
         seq,
         topic,
         payload: record,
         qos,
-        retain,
+        retain: flags & RETAINED != 0,
+        extra,
     })
 }
 
@@ -311,9 +391,50 @@ mod tests {
                 payload: Bytes::from_static(b"2"),
                 qos: 2,
                 retain: true,
+                extra: Extra::default(),
             }]
         );
         assert_eq!(owed["dev2"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn keeps_the_mqtt_5_extras_of_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8Path::from_path(dir.path()).unwrap();
+        let extra = Extra {
+            headers: Some(Bytes::from_static(b"NATS/1.0\r\na: 1\r\n\r\n")),
+            reply: None,
+            sub_id: 7,
+        };
+        {
+            let (journal, _) = Journal::open(path, false).unwrap();
+            journal
+                .append_with(b"dev1", b"cmd/a", b"1", 1, true, &extra)
+                .unwrap();
+            journal
+                .append_with(
+                    b"dev1",
+                    b"cmd/b",
+                    b"",
+                    2,
+                    false,
+                    &Extra {
+                        reply: Some("r".into()),
+                        ..Extra::default()
+                    },
+                )
+                .unwrap();
+            Arc::new(journal).commit().await;
+        }
+        let (_, owed) = Journal::open(path, false).unwrap();
+        let owed = &owed["dev1"];
+        assert_eq!(
+            (owed[0].extra.clone(), owed[0].retain, &owed[0].payload[..]),
+            (extra, true, &b"1"[..])
+        );
+        assert_eq!(owed[1].extra.reply.as_deref(), Some(&b"r"[..]));
+        assert_eq!(owed[1].extra.headers, None);
+        assert!(owed[1].payload.is_empty());
     }
 
     #[tokio::test]
