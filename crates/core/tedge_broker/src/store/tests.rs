@@ -339,3 +339,83 @@ fn sync_work_covers_segments_closed_since_the_last_sync() {
     assert!(!store.is_dirty());
     assert!(store.take_sync_work().unwrap().is_none());
 }
+
+#[test]
+fn purge_before_removes_older_messages_and_survives_reopening() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=20 {
+        append(&mut store, "s", &format!("m{i}"));
+    }
+    store.delete(3).unwrap();
+    assert_eq!(store.purge_before(10).unwrap(), 8);
+    assert_eq!(store.state().first_seq, 10);
+    assert_eq!(store.state().msgs, 11);
+    assert_eq!(store.purge_before(5).unwrap(), 0);
+    drop(store);
+    let mut store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 10);
+    assert_eq!(
+        payloads(&mut store).first().map(String::as_str),
+        Some("m10")
+    );
+    assert_eq!(store.purge_before(100).unwrap(), 11);
+    assert_eq!(store.state().first_seq, 21);
+}
+
+#[test]
+fn purge_to_continues_numbering_further_on() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "s", "a");
+    store.purge_to(50).unwrap();
+    assert_eq!(append(&mut store, "s", "b"), 50);
+    drop(store);
+    let mut store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 50);
+    assert_eq!(append(&mut store, "s", "c"), 51);
+}
+
+#[test]
+fn skipped_sequences_are_a_gap_that_reads_and_limits_step_over() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "a", "1");
+    append(&mut store, "b", "2");
+    store.skip_to(1_000_000).unwrap();
+    assert_eq!(append(&mut store, "a", "3"), 1_000_000);
+    assert_eq!(store.state().msgs, 3);
+    assert_eq!(store.num_deleted(), 1_000_000 - 3);
+    assert!(store.contains(2) && !store.contains(3) && store.contains(1_000_000));
+    assert_eq!(store.next_from(3).unwrap().unwrap().seq, 1_000_000);
+    assert_eq!(store.last_for_subject(b"b").unwrap().unwrap().seq, 2);
+    assert!(!store.delete(500).unwrap());
+    drop(store);
+
+    let mut store = t.open(small_segments());
+    assert_eq!(payloads(&mut store), vec!["1", "2", "3"]);
+    assert_eq!(append(&mut store, "a", "4"), 1_000_001);
+    // Removing the oldest steps over the gap.
+    store
+        .reconfigure(StoreConfig {
+            max_msgs: Some(2),
+            ..small_segments()
+        })
+        .unwrap();
+    assert_eq!(store.state().first_seq, 1_000_000);
+    assert_eq!(payloads(&mut store), vec!["3", "4"]);
+}
+
+#[test]
+fn a_skipped_message_takes_a_sequence_and_stores_nothing() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    assert_eq!(store.skip_msg(now_nanos()).unwrap(), 1);
+    assert_eq!(append(&mut store, "s", "x"), 2);
+    assert_eq!(store.state().msgs, 1);
+    assert_eq!(store.state().first_seq, 2);
+    drop(store);
+    let store = t.open(small_segments());
+    assert_eq!(store.state().first_seq, 2);
+    assert_eq!(store.state().last_seq, 2);
+}

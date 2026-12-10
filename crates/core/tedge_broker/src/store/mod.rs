@@ -307,6 +307,7 @@ impl StreamStore {
         for seq in tombstones {
             store.forget(seq)?;
         }
+        store.skip_dead_front();
         store.drop_consumed_segments()?;
         store.apply_limits(now_nanos())?;
         Ok(store)
@@ -520,6 +521,30 @@ impl StreamStore {
         Ok(record)
     }
 
+    /// Whether the message with this sequence is stored
+    pub fn contains(&self, seq: u64) -> bool {
+        seq >= self.first_seq
+            && seq <= self.last_seq
+            && !self.deleted.contains(&seq)
+            && self.segment_of(seq).is_some()
+    }
+
+    /// Sequences between the first and the last that hold no message
+    pub fn num_deleted(&self) -> u64 {
+        if self.msgs == 0 {
+            return 0;
+        }
+        (self.last_seq + 1 - self.first_seq).saturating_sub(self.msgs)
+    }
+
+    /// Uses up one sequence number without storing a message, as an
+    /// interest stream does for a message nobody is interested in
+    pub fn skip_msg(&mut self, timestamp: i64) -> Result<u64, StoreError> {
+        let seq = self.append(b"", None, b"", timestamp)?;
+        self.delete(seq)?;
+        Ok(seq)
+    }
+
     /// Returns the first stored message with a sequence of at least `seq`
     pub fn next_from(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = seq.max(self.first_seq);
@@ -527,7 +552,7 @@ impl StreamStore {
             if let Some(msg) = self.get(seq)? {
                 return Ok(Some(msg));
             }
-            seq += 1;
+            seq = self.after_gap(seq + 1);
         }
         Ok(None)
     }
@@ -563,6 +588,21 @@ impl StreamStore {
     ) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = self.last_seq;
         while seq >= self.first_seq && seq > 0 {
+            if self.segment_of(seq).is_none() {
+                // In a gap: continue with the segment before it
+                let i = self.segments.partition_point(|s| s.first_seq <= seq);
+                match i.checked_sub(1) {
+                    Some(i) if self.segments[i].next_seq > 0 => {
+                        seq = self.segments[i].next_seq - 1;
+                        if self.segment_of(seq).is_none() {
+                            // An empty segment; look before it
+                            seq = self.segments[i].first_seq.saturating_sub(1);
+                        }
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
             if let Some(msg) = self.get(seq)? {
                 if msg.subject == subject {
                     return Ok(Some(msg));
@@ -575,7 +615,11 @@ impl StreamStore {
 
     /// Removes one message; returns `false` if it was not stored
     pub fn delete(&mut self, seq: u64) -> Result<bool, StoreError> {
-        if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(&seq) {
+        if seq < self.first_seq
+            || seq > self.last_seq
+            || self.deleted.contains(&seq)
+            || self.segment_of(seq).is_none()
+        {
             return Ok(false);
         }
         self.roll_if_needed(self.last_seq + 1)?;
@@ -594,14 +638,17 @@ impl StreamStore {
 
     /// Removes every message; sequence numbers continue from where they were
     pub fn purge(&mut self) -> Result<u64, StoreError> {
+        self.purge_to(self.last_seq + 1)
+    }
+
+    /// Removes every message, and continues numbering at `next_seq` if that
+    /// is beyond the last sequence
+    pub fn purge_to(&mut self, next_seq: u64) -> Result<u64, StoreError> {
         let purged = self.msgs;
+        let next_seq = next_seq.max(self.last_seq + 1);
         // Record the new start before removing files, so a crash in between
         // cannot bring the purged messages back.
-        let head = Head {
-            first_seq: self.last_seq + 1,
-        };
-        let json = serde_json::to_vec(&head).expect("Head serializes");
-        tedge_utils::fs::atomically_write_file_sync(self.dir.join(HEAD_FILE), json.as_slice())?;
+        self.write_head(next_seq)?;
         self.wbuf.clear();
         self.writer = None;
         self.unsynced.clear();
@@ -610,12 +657,54 @@ impl StreamStore {
             std::fs::remove_file(&segment.path).ctx("remove", &segment.path)?;
         }
         sync_dir(&self.dir)?;
-        self.first_seq = self.last_seq + 1;
+        self.last_seq = next_seq - 1;
+        self.first_seq = next_seq;
         self.deleted.clear();
         self.cached.clear();
         self.msgs = 0;
         self.bytes = 0;
         Ok(purged)
+    }
+
+    /// Removes every message before `seq`; returns how many were removed
+    pub fn purge_before(&mut self, seq: u64) -> Result<u64, StoreError> {
+        if seq > self.last_seq {
+            return self.purge();
+        }
+        if seq <= self.first_seq {
+            return Ok(0);
+        }
+        let before = self.msgs;
+        self.write_head(seq)?;
+        while self.first_seq < seq {
+            self.remove_first()?;
+        }
+        self.skip_dead_front();
+        self.drop_consumed_segments()?;
+        Ok(before - self.msgs)
+    }
+
+    /// Continues numbering at `next_seq`, leaving the sequences in between
+    /// unused, as a mirror does for messages its origin no longer holds
+    pub fn skip_to(&mut self, next_seq: u64) -> Result<(), StoreError> {
+        if next_seq <= self.last_seq + 1 {
+            return Ok(());
+        }
+        if self.msgs == 0 {
+            self.purge_to(next_seq)?;
+            return Ok(());
+        }
+        // A new segment named after `next_seq` leaves a gap that costs
+        // nothing, however long it is.
+        self.start_segment(next_seq)?;
+        self.last_seq = next_seq - 1;
+        Ok(())
+    }
+
+    fn write_head(&self, first_seq: u64) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(&Head { first_seq }).expect("Head serializes");
+        tedge_utils::fs::atomically_write_file_sync(self.dir.join(HEAD_FILE), json.as_slice())?;
+        Ok(())
     }
 
     /// Removes messages older than `max_age`; call it periodically
@@ -659,6 +748,11 @@ impl StreamStore {
             }
             return Ok(());
         }
+        self.start_segment(next_seq)
+    }
+
+    /// Closes the active segment and starts a new one at `next_seq`
+    fn start_segment(&mut self, next_seq: u64) -> Result<(), StoreError> {
         // The closed segment is synced with the next sync, not now: waiting
         // for the disk here would hold up every publish.
         self.flush()?;
@@ -727,14 +821,39 @@ impl StreamStore {
         while self.deleted.contains(&seq) {
             seq += 1;
         }
-        seq
+        self.after_gap(seq)
+    }
+
+    /// `seq`, or the first sequence after it that a segment can hold
+    fn after_gap(&self, seq: u64) -> u64 {
+        if seq > self.last_seq || self.segment_of(seq).is_some() {
+            return seq;
+        }
+        let i = self.segments.partition_point(|s| s.first_seq <= seq);
+        self.segments[i..]
+            .iter()
+            .find(|s| s.next_seq > s.first_seq)
+            .map_or(self.last_seq + 1, |s| s.first_seq)
+    }
+
+    /// Moves `first_seq` past deleted messages and unused sequences
+    fn skip_dead_front(&mut self) {
+        loop {
+            if self.deleted.remove(&self.first_seq) {
+                self.first_seq += 1;
+                continue;
+            }
+            let next = self.after_gap(self.first_seq);
+            if next == self.first_seq {
+                break;
+            }
+            self.first_seq = next;
+        }
     }
 
     /// Moves the start of the stream past its oldest message
     fn remove_first(&mut self) -> Result<(), StoreError> {
-        while self.deleted.remove(&self.first_seq) {
-            self.first_seq += 1;
-        }
+        self.skip_dead_front();
         if self.first_seq > self.last_seq {
             return Ok(());
         }
@@ -745,6 +864,7 @@ impl StreamStore {
             self.bytes -= u64::from(len);
         }
         self.first_seq += 1;
+        self.skip_dead_front();
         Ok(())
     }
 
@@ -761,9 +881,7 @@ impl StreamStore {
         self.bytes -= u64::from(len);
         if seq == self.first_seq {
             self.first_seq += 1;
-            while self.deleted.remove(&self.first_seq) {
-                self.first_seq += 1;
-            }
+            self.skip_dead_front();
         } else {
             self.deleted.insert(seq);
         }
