@@ -1,6 +1,6 @@
 [package]
 name = "tedge_broker"
-description = "Experimental message broker speaking the NATS client protocol"
+description = "MQTT and NATS message broker for thin-edge.io, in place of mosquitto"
 version = { workspace = true }
 authors = { workspace = true }
 edition = { workspace = true }

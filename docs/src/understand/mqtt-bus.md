@@ -8,7 +8,8 @@ description: Overview of the MQTT Bus
 %%te%% uses a combination of MQTT and HTTP to coordinate the interactions
 between the miscellaneous hardware and software components that make up a piece of equipment.
 
-- A local MQTT broker is deployed along each %%te%% enabled piece of equipment.
+- A local MQTT broker is deployed along each %%te%% enabled piece of equipment:
+  mosquitto by default, or [tedge-broker](../operate/tedge-broker/index.md), the broker built into %%te%%.
 - Each device and service is given dedicated MQTT topics to publish their measurements, events and alarms
   as well as to receive targeted operation requests.
 - Similarly, a local HTTP server is used to transfer files to and from child devices,

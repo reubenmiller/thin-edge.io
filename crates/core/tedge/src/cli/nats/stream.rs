@@ -158,7 +158,7 @@ impl StreamCmd {
                     Err(err) if err.to_string().contains("overlap") => {
                         return Err(anyhow::Error::new(err).context(format!(
                             "cannot create the stream {name}: another stream already keeps some of \
-these subjects (see tedge nats stream ls). tedge run all keeps everything under the topic root \
+these subjects (see tedge nats stream ls). tedge-broker keeps everything under the topic root \
 in the TEDGE stream; use other subjects, or set broker.stream.enable to false to manage those \
 streams yourself"
                         )))
@@ -217,7 +217,7 @@ streams yourself"
                 print_info(&info);
                 if name == "TEDGE" {
                     eprintln!(
-                        "Note: tedge run all resets the TEDGE stream to broker.stream.max_age and \
+                        "Note: tedge-broker resets the TEDGE stream to broker.stream.max_age and \
 broker.stream.max_bytes when it starts; set those to keep this change"
                     );
                 }

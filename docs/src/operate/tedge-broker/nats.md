@@ -1,0 +1,136 @@
+---
+title: Using NATS and JetStream
+tags: [Operate, NATS, tedge-broker]
+sidebar_position: 5
+description: Publishing, subscribing and replaying messages over NATS with tedge nats
+---
+
+Besides MQTT, `tedge-broker` serves the [NATS](https://docs.nats.io/nats-concepts/overview) client protocol,
+with [JetStream](https://docs.nats.io/nats-concepts/jetstream) streams.
+Any NATS client works with it: the [`tedge nats`](../../references/cli/tedge-nats.md) command,
+the `nats` CLI, or a NATS client library in an application.
+
+`tedge nats` does over NATS what `tedge mqtt` does over MQTT. It reads `tedge.toml`, so it needs no options on the device itself.
+
+## Topics and subjects {#topics-and-subjects}
+
+MQTT and NATS clients see the same messages. An MQTT topic is a NATS subject, mapped as nats-server does:
+
+| MQTT | NATS |
+|---|---|
+| level separator `/` | token separator `.` |
+| `+` and `#` wildcards | `*` and `>` wildcards; `a/#` matches the subjects `a` and `a.>` |
+| empty level, as in `te/device/main///m/env` | token `/`: `te.device.main././.m.env` |
+| `.` inside a level | `//` |
+
+Most %%te%% topics have empty levels, so their subjects have `/` tokens:
+
+| MQTT topic | NATS subject |
+|---|---|
+| `te/device/main///m/env` | `te.device.main././.m.env` |
+| `te/device/child1///a/temp_high` | `te.device.child1././.a.temp_high` |
+| `te/device/main/service/tedge-agent/status/health` | `te.device.main.service.tedge-agent.status.health` |
+
+A filter that ends in `>`, such as `te.device.child1.>`, catches both forms.
+To filter on the kind of message, give each level a wildcard: `te.*.*.*.*.m.>` matches the measurements of every entity.
+
+Messages published by NATS clients reach MQTT subscribers with QoS 0.
+An MQTT topic level that is exactly `*` or `>` is refused, as it would be a NATS wildcard.
+
+## Publish, subscribe and request
+
+```sh
+# Publish a measurement of the main device
+tedge nats pub te.device.main././.m.env '{"temperature":21.3}'
+
+# Wait for a stream to store the message, and fail if it does not
+tedge nats pub te.device.main././.m.env '{"temperature":21.3}' --ack
+
+# Subscribe to the measurements of every entity, and exit after 10 messages
+tedge nats sub 'te.*.*.*.*.m.>' --count 10
+
+# Send a request and print the first reply
+tedge nats req '$JS.API.INFO' ''
+```
+
+`--ack` prints the stream and sequence number that stored the message. It is on whenever a `Nats-*` header is given,
+for example `-H 'Nats-Msg-Id: m-1'`, which makes the stream drop a second message with the same id.
+
+## Replay {#replay}
+
+`tedge nats replay` reads back what a stream holds on a subject.
+It finds the stream that stores the subject (or takes `--stream`), and exits at the end of the stream unless `--follow` is given.
+
+```sh
+# Everything stored for a child device
+tedge nats replay 'te.device.child1.>'
+
+# The last message of each topic, such as the latest value of every measurement type
+tedge nats replay 'te.>' --last-per-subject
+
+# Messages of the last hour, with their sequence numbers and times
+tedge nats replay 'te.device.child1.>' --since 1h --show-seq
+
+# From a sequence number, then keep printing new messages
+tedge nats replay 'te.>' --seq 42 --follow
+```
+
+Replay works by subject. NATS does not record which connection published a message:
+"all the messages of one device" works because the %%te%% topics name the device.
+
+## Streams {#streams}
+
+A stream keeps the messages published on its subjects, up to its limits.
+The [`TEDGE` stream](persistence.md#the-tedge-stream) is created by the broker; create others for your own subjects:
+
+```sh
+tedge nats stream add APP --subject 'app.>' --max-age 1d --max-bytes 10MiB
+tedge nats stream ls
+tedge nats stream info APP
+tedge nats stream edit APP --max-age 7d     # keeps the settings that are not given
+tedge nats stream purge APP --subject 'app.orders.>'
+tedge nats stream rm APP
+```
+
+A stream cannot store subjects that another stream already stores, so a new stream cannot take subjects under `te.>` while the `TEDGE` stream exists.
+Streams are stored on disk only: `--storage memory` is refused.
+
+## Durable consumers
+
+A durable consumer remembers how far its readers got in a stream. Each message it hands out is delivered again
+until it is acknowledged, and readers sharing a consumer share its messages, as in a work queue.
+
+```sh
+# A consumer of the alarms of every entity
+tedge nats consumer add TEDGE alarms --filter 'te.*.*.*.*.a.>'
+
+# Take the next 10 messages, print and acknowledge them
+tedge nats consumer next TEDGE alarms --count 10
+
+# Keep taking messages as they come; hand each one back to be delivered again
+tedge nats consumer next TEDGE alarms --follow --answer nak
+
+tedge nats consumer ls TEDGE
+tedge nats consumer info TEDGE alarms
+tedge nats consumer rm TEDGE alarms          # the stream's messages are kept
+```
+
+A message that is not answered is delivered again after the ack wait (`--ack-wait`, 30 seconds by default).
+
+## Connecting from other clients
+
+| Setting | Default | `tedge nats` flag or variable |
+|---|---|---|
+| `broker.nats.client.host` | `mqtt.client.host` | `--server` or `NATS_URL` (the whole URL, such as `nats://127.0.0.1:4222` or `tls://...`) |
+| `broker.nats.client.port` | `broker.nats.bind.port` | |
+| `broker.nats.client.auth.username` | none | `--user` or `NATS_USER` |
+| `broker.nats.client.auth.password_file` | none | `--password` or `NATS_PASSWORD` |
+| `broker.nats.client.auth.token_file` | none | `--token` or `NATS_TOKEN` |
+| `broker.nats.client.auth.ca_file` | none; setting it turns on TLS | `--ca-file` |
+| `broker.nats.client.auth.cert_file`, `key_file` | none | `--cert-file`, `--key-file` |
+
+Flags and environment variables take precedence over `tedge.toml`.
+
+The broker reports itself as nats-server 2.11.0, so client libraries choose the API variants of that version.
+JetStream key/value buckets and the object store work through the client libraries.
+Only file storage and a single server are supported: see the [known limitations](limitations.md).

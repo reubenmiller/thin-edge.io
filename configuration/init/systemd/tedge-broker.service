@@ -1,5 +1,5 @@
 [Unit]
-Description=tedge-broker is an experimental MQTT and NATS broker for thin-edge.io, replacing mosquitto
+Description=tedge-broker is the MQTT and NATS broker of thin-edge.io, in place of mosquitto
 After=syslog.target network.target
 Conflicts=mosquitto.service
 

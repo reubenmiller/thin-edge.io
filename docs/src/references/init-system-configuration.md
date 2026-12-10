@@ -19,6 +19,7 @@ start =  ["/bin/systemctl", "start", "{}"]
 enable =  ["/bin/systemctl", "enable", "{}"]
 disable =  ["/bin/systemctl", "disable", "{}"]
 is_active = ["/bin/systemctl", "is-active", "{}"]
+is_enabled = ["/bin/systemctl", "is-enabled", "{}"]
 ```
 
 :::info
@@ -56,6 +57,7 @@ will be interpreted as
 | `enable`       | The command to enable a service by the init system                                                   |
 | `disable`      | The command to disable a service by the init system                                                  |
 | `is_active`    | The command to check if the service is running by the init system                                    |
+| `is_enabled`   | Optional. The command to check if the service is enabled (started at boot) by the init system. `tedge connect` uses it to detect an enabled `tedge-broker` or `tedge` service that is not running |
 
 Every key is an **action** of this init system, except `name` and `is_available`,
 which describe the init system rather than a service.

@@ -1,8 +1,8 @@
-//! Experimental message broker speaking the NATS client protocol
+//! tedge-broker: the thin-edge.io message broker, usable in place of mosquitto
 //!
-//! This is a feasibility spike: core NATS (publish/subscribe, wildcards,
+//! It serves MQTT 3.1, 3.1.1 and 5, core NATS (publish/subscribe, wildcards,
 //! queue groups, request/reply, headers, no-responders) and JetStream
-//! (streams, consumers, key/value), and MQTT 3.1.1 on the same subjects.
+//! (streams, consumers, key/value) on the same subjects.
 //! TLS, users, tokens, NKEYs, accounts and permissions follow nats-server.
 
 mod auth;
@@ -41,11 +41,12 @@ use tracing::warn;
 #[clap(
     name = "tedge-broker",
     version = clap::crate_version!(),
-    about = "Experimental message broker speaking the NATS client protocol and MQTT 3.1.1"
+    about = "MQTT and NATS message broker for thin-edge.io, in place of mosquitto"
 )]
 pub struct BrokerOpt {
-    /// nats-server style configuration file (`listen`, `host`, `port`,
-    /// `server_name`, `max_payload`, and `jetstream` and `mqtt` blocks)
+    /// nats-server style configuration file, such as /etc/tedge/tedge-broker.conf,
+    /// used instead of the broker settings of tedge.toml (default: broker.config_file
+    /// if set, otherwise tedge.toml)
     #[clap(short = 'c', long = "config")]
     pub config: Option<Utf8PathBuf>,
 

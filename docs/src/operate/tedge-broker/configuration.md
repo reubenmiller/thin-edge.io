@@ -1,0 +1,199 @@
+---
+title: Configuring tedge-broker
+tags: [Operate, Configuration, MQTT, NATS, tedge-broker]
+sidebar_position: 2
+description: The tedge.toml settings of tedge-broker, and its optional nats-server style configuration file
+---
+
+`tedge-broker` is configured in one of two ways:
+
+- **By `tedge.toml`** (the default), as the other %%te%% components are.
+  The `tedge-broker` service and `tedge run all` with `broker.enable true` read the same settings.
+- **By a configuration file** in the format of [nats-server](https://docs.nats.io/running-a-nats-service/configuration),
+  when `broker.config_file` is set (or with `tedge-broker -c <file>`).
+  This gives access to authentication, permissions and TLS on every listener, which `tedge.toml` does not cover.
+
+Run `tedge config list --doc broker` for the description of every `broker.*` setting.
+After changing a setting, restart the broker: `sudo systemctl restart tedge-broker`, or `sudo systemctl restart tedge` for `tedge run all`.
+
+## tedge.toml settings {#tedge-toml}
+
+### Listeners
+
+| Setting | Default | Description |
+|---|---|---|
+| `mqtt.bind.address` | `127.0.0.1` | Address of the MQTT listener, as for mosquitto |
+| `mqtt.bind.port` | `1883` | Port of the MQTT listener, as for mosquitto |
+| `broker.nats.bind.address` | `127.0.0.1` | Address of the NATS listener |
+| `broker.nats.bind.port` | `4222` | Port of the NATS listener |
+
+The NATS listener has no authentication when configured by `tedge.toml`:
+anyone who can reach it can read and publish any message, and change or delete streams.
+Keep it on the loopback interface, or use a [configuration file](#config-file) with users and permissions.
+
+The MQTT listener has no authentication either, as with the default mosquitto configuration of %%te%%.
+
+### External MQTT listener for child devices {#external-listener}
+
+As with mosquitto, an MQTT listener for clients outside the device, such as child devices, is opened when `mqtt.external.bind.port` is set
+(see [MQTT TLS configuration](../security/mqtt-tls-configuration.md)).
+
+| Setting | Description |
+|---|---|
+| `mqtt.external.bind.port` | Port of the external listener; not set means no external listener |
+| `mqtt.external.bind.address` | Address to listen on; `0.0.0.0` when not set |
+| `mqtt.external.bind.interface` | Network interface to listen on: the broker listens on an address of this interface, found when it starts |
+| `mqtt.external.cert_file`, `mqtt.external.key_file` | Server certificate and private key: clients connect over TLS when both are set |
+| `mqtt.external.ca_path` | CA certificates (a file or a directory): only clients with a certificate signed by one of them can connect. Needs TLS |
+
+The external listener shares sessions and retained messages with the local one.
+When the TLS settings are incomplete (only one of `cert_file` and `key_file`, or `ca_path` without TLS),
+the broker logs a warning and does not open the external listener, rather than opening it with less protection than asked for.
+
+### Websockets
+
+Websocket listeners are off unless their port is set.
+
+| Setting | Description |
+|---|---|
+| `broker.mqtt.websocket.bind.port` | Port for MQTT over websockets, on any path, as a mosquitto listener with `protocol websockets` |
+| `broker.mqtt.websocket.bind.address` | Address; `mqtt.bind.address` when not set |
+| `broker.nats.websocket.bind.port` | Port for NATS over websockets. MQTT clients can use it too, on a path ending in `/mqtt` |
+| `broker.nats.websocket.bind.address` | Address; `broker.nats.bind.address` when not set |
+
+Each websocket listener also has `cert_file` and `key_file` (for `wss://`), `ca_path` (to require client certificates)
+and `allowed_origins` (web page origins allowed to connect; when not set, any origin is allowed),
+for example `broker.mqtt.websocket.cert_file`.
+
+### Storage and the TEDGE stream
+
+| Setting | Default | Description |
+|---|---|---|
+| `broker.state.path` | `/var/tedge/broker` | Directory of the streams, MQTT sessions and retained messages |
+| `broker.stream.enable` | `true` | Keep every message on the %%te%% topics (`mqtt.topic_root`, `te`) in a stream named `TEDGE` |
+| `broker.stream.max_age` | `7d` | Drop messages of the `TEDGE` stream older than this |
+| `broker.stream.max_bytes` | `67108864` (64 MiB) | Drop the oldest messages of the `TEDGE` stream beyond this size |
+
+The `TEDGE` stream is created, or updated to these limits, each time the broker starts.
+See [persistence and durability](persistence.md) for what is stored, and when it reaches the disk.
+
+### Other settings
+
+| Setting | Description |
+|---|---|
+| `broker.enable` | Run the broker inside `tedge run all` (default `false`). Not used by the `tedge-broker` service |
+| `broker.config_file` | A [configuration file](#config-file) used instead of most of the settings above |
+| `broker.mqtt.message_log.path` | A directory where the broker records every MQTT message it receives, one JSON line per message, in daily files `mqtt-messages-YYYYMMDD.log` (the format of the mosquitto message logger plugin). Meant for tests and debugging: the files are never removed |
+| `broker.leaf.*` | Connect the broker to a NATS server (a hub) as a leaf node. See `tedge config list --doc broker.leaf` |
+| `broker.nats.client.*` | How [`tedge nats`](nats.md) connects to the broker |
+
+As for any %%te%% setting, each one can also be given as an environment variable, such as `TEDGE_BROKER_ENABLE=true`.
+
+The broker logs a warning at start for `tedge.toml` settings that it cannot apply, for example
+`mqtt.bridge.built_in false`, or `mqtt.external.bind.port` together with `broker.config_file`.
+
+## Configuration file {#config-file}
+
+A configuration file in the nats-server format replaces the listener, storage, stream and leaf node settings of `tedge.toml`:
+`mqtt.bind.*`, `mqtt.external.*`, `broker.nats.bind.*`, the websocket settings, `broker.state.path`, `broker.stream.*` and `broker.leaf.*`.
+`broker.mqtt.message_log.path` still applies.
+
+```sh
+sudo tedge config set broker.config_file /etc/tedge/tedge-broker.conf
+sudo systemctl restart tedge-broker
+```
+
+The `tedge` package installs an example, `/etc/tedge/tedge-broker.conf`:
+
+```text title="file: /etc/tedge/tedge-broker.conf"
+listen: 127.0.0.1:4222
+max_payload: 268435455
+
+mqtt {
+  listen: 127.0.0.1:1883
+}
+
+jetstream {
+  store_dir: "/var/tedge/broker"
+  sync_interval: 1s
+}
+```
+
+When you use a configuration file:
+
+- Keep `mqtt.bind.address`, `mqtt.bind.port` (or `mqtt.client.host` and `mqtt.client.port`) in `tedge.toml` in line with the `mqtt` block,
+  as the agent, the mappers and `tedge mqtt` still use them to connect.
+- MQTT is off without an `mqtt` block, and nothing is stored on disk without a `jetstream` block:
+  MQTT sessions and retained messages are then kept in memory only.
+- `max_payload` is 1 MiB unless set, as in nats-server, and also limits the size of MQTT packets (to `max_payload` plus 64 KiB).
+  Set it to `268435455` to accept MQTT packets as large as mosquitto does.
+- The `TEDGE` stream is not created. Create the streams you need with [`tedge nats stream add`](nats.md#streams).
+- The external listener for child devices is not opened from `mqtt.external.*`: add it to the file.
+
+The keys that are read are:
+
+| Key | Description |
+|---|---|
+| `listen`, or `host` and `port` | NATS listener (default `127.0.0.1:4222`) |
+| `server_name`, `max_payload` | As in nats-server |
+| `tls`, `authorization`, `no_auth_user` | TLS, users and permissions of the NATS listener, and of the MQTT listener unless its block has its own |
+| `accounts`, `system_account`, `operator`, `resolver`, `resolver_preload` | Accounts and operator mode (JWTs), as in nats-server |
+| `jetstream { store_dir, sync_interval, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1s` (the default); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
+| `mqtt { listen, host, port, tls, authorization, max_keepalive, websocket }` | MQTT listener (port 1883 by default) |
+| `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
+| `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server |
+
+Other keys are logged as ignored when the broker starts.
+
+### Example: users and permissions
+
+The `authorization` block follows nats-server. Permissions are NATS subjects (see [topics and subjects](nats.md#topics-and-subjects)):
+to subscribe to the MQTT topic filter `te/#`, a user needs both `te` and `te.>`.
+
+```text title="file: /etc/tedge/tedge-broker.conf"
+listen: 127.0.0.1:4222
+max_payload: 268435455
+
+mqtt {
+  listen: 0.0.0.0:1883
+  authorization {
+    users = [
+      {user: tedge, password: "$2a$11$..."}
+      {user: sensor, password: "$2a$11$...", permissions: {
+        publish: ["te.device.sensor1.>"]
+        subscribe: ["te.device.sensor1.>"]
+      }}
+    ]
+  }
+}
+
+jetstream {
+  store_dir: "/var/tedge/broker"
+}
+```
+
+Passwords can be in plain text, or bcrypt hashes (as written by `htpasswd -B` or `nats server passwd`).
+Keep the file readable only by the broker user when it holds passwords.
+A mosquitto password file can be used too, see [migrating from mosquitto](migrate-from-mosquitto.md#passwords).
+
+As the %%te%% components connect to this listener too, give them a user and its password with
+`mqtt.client.auth.username` and `mqtt.client.auth.password_file`
+(see [username/password authentication](../security/mqtt-tls-configuration.md#username-password-authentication)).
+A user denied a subscription gets a SUBACK failure, and a denied publish is acknowledged and dropped, as with mosquitto.
+
+### Example: TLS on the MQTT listener
+
+```text
+mqtt {
+  listen: 0.0.0.0:8883
+  tls {
+    cert_file: "/etc/tedge/device-local-certs/server.pem"
+    key_file: "/etc/tedge/device-local-certs/server.key"
+    ca_file: "/etc/tedge/device-local-certs/ca.pem"
+    verify: true
+  }
+}
+```
+
+With `verify_and_map: true` instead of `verify: true`, the client certificate also selects the user:
+its e-mail and DNS subject alternative names, then its subject (such as `CN=child1`), are matched against the user names.

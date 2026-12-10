@@ -1,0 +1,165 @@
+---
+title: Switching to tedge-broker
+tags: [Operate, Installation, MQTT, tedge-broker]
+sidebar_position: 1
+description: How to run tedge-broker in place of mosquitto, and how to switch back
+---
+
+`tedge-broker` is part of the `tedge` package, so there is nothing more to install.
+It is not started by default: a device keeps using mosquitto until you switch.
+
+Only one broker can listen on the MQTT port (`mqtt.bind.port`, 1883 by default),
+so mosquitto has to be stopped and disabled before `tedge-broker` starts.
+
+Before switching, check that the built-in bridge is in use, as `tedge-broker` cannot run the mosquitto bridge:
+
+```sh
+tedge config get mqtt.bridge.built_in
+```
+
+If it prints `false`, set it to `true` and reconnect to the cloud first:
+
+```sh
+sudo tedge config set mqtt.bridge.built_in true
+sudo tedge reconnect c8y
+```
+
+`tedge connect`, `tedge disconnect`, `tedge reconnect` and `tedge refresh-bridges` refuse to run
+with `mqtt.bridge.built_in false` while `tedge-broker` is the local broker.
+
+Also read [migrating from mosquitto](migrate-from-mosquitto.md) to see which mosquitto settings and data carry over.
+
+## As a service, in place of mosquitto (systemd) {#systemd}
+
+The `tedge-broker` service runs the broker on its own, next to the `tedge-agent` and `tedge-mapper-*` services.
+It is configured by `tedge.toml` (see [configuration](configuration.md)).
+
+```sh
+sudo systemctl disable --now mosquitto
+sudo systemctl enable --now tedge-broker
+```
+
+The agent and the mappers reconnect to the new broker on the same port.
+Restart them so that they publish their registration and capability messages to the new broker,
+which does not have the retained messages that mosquitto held:
+
+```sh
+sudo systemctl restart tedge-agent tedge-mapper-c8y
+```
+
+Check that the broker is running:
+
+```sh
+systemctl status tedge-broker
+tedge mqtt sub 'te/#' --duration 2s
+```
+
+While the `tedge-broker` service is running or enabled, `tedge connect`, `tedge disconnect`,
+`tedge reconnect` and `tedge refresh-bridges` restart `tedge-broker` instead of mosquitto.
+The `tedge-broker` unit declares `Conflicts=mosquitto.service`, so starting one stops the other.
+
+## Inside tedge run all {#tedge-run-all}
+
+`tedge run all` runs the agent and the mappers in one process.
+With `broker.enable true`, it runs the broker in that process too, before the other components start.
+The `tedge` service (packaged, disabled by default) runs `tedge run all`,
+in place of the separate `tedge-agent` and `tedge-mapper-*` services, which it conflicts with.
+
+```sh
+sudo tedge config set broker.enable true
+sudo systemctl disable --now mosquitto tedge-agent tedge-mapper-c8y
+sudo systemctl enable --now tedge
+```
+
+Disable the services of every mapper you use (for example `tedge-mapper-aws` or `tedge-mapper-az` as well).
+`tedge run all` runs every mapper configured in `tedge.toml`.
+
+With `broker.enable true`:
+
+- `tedge connect` restarts and enables the `tedge` service, and never starts mosquitto.
+  If you run `tedge run all` by hand instead of as a service, restart it yourself after `tedge connect`.
+- A restart of `tedge-agent` (from the cloud, or with `tedge service restart tedge-agent`) restarts only the agent:
+  the broker and the mappers stay up.
+- Upgrading the `tedge` package does not restart the `tedge` service, since the agent inside it may be running the upgrade.
+  Restart the service to use the new binary.
+
+The systemd watchdog is off for the `tedge` service by default.
+To turn it on, add `WatchdogSec=60` to the `[Service]` section with `sudo systemctl edit tedge`.
+
+## Other init systems {#other-init-systems}
+
+The `tedge-broker` and `tedge` services are packaged for systemd only.
+Definitions for OpenRC, SysVinit, s6-overlay and runit are in the
+[`configuration/init`](https://github.com/thin-edge/thin-edge.io/tree/main/configuration/init) folder of the %%te%% repository,
+next to a README that describes them. Install them as the other [tedge-services](../installation/init-systems.md) definitions are installed.
+
+These init systems do not stop a conflicting service, so the definitions refuse to start while the other broker is in use:
+
+| Init system | What is checked |
+|---|---|
+| OpenRC, SysVinit | a running `mosquitto` process; stop and disable mosquitto first |
+| runit | the same; runit starts services in parallel at boot, so enable only one broker |
+| s6-overlay | `tedge-broker` starts only with `SERVICE_TEDGE_BROKER=1`, and refuses to start unless `SERVICE_MOSQUITTO=0` |
+
+`tedge connect` and `tedge disconnect` find which broker is in use with the `is_enabled` action of
+`/etc/tedge/system.toml` (see [init system configuration](../../references/init-system-configuration.md)).
+Without it, only `is_active` is used, and a `tedge-broker` or `tedge` service that is enabled but not running is not detected.
+
+## Packages {#packages}
+
+The `tedge` package installs:
+
+- the broker itself, run as `tedge-broker` (a symbolic link to `tedge` created by `tedge init`) or as `tedge run tedge-broker`
+- the `tedge-broker` and `tedge` systemd services, disabled (deb and rpm packages)
+- an example configuration file, `/etc/tedge/tedge-broker.conf`, which is used only when `broker.config_file` points to it
+
+The `tedge-full` and `tedge-minimal` packages depend on mosquitto, or on the `tedge-broker` package, which is a virtual package
+that depends only on `tedge`. Installing it lets you remove mosquitto, and keep `tedge-full` or `tedge-minimal` installed:
+
+```sh tab={"label":"Debian/Ubuntu"}
+sudo apt-get install tedge-broker
+sudo apt-get remove mosquitto
+```
+
+```sh tab={"label":"RHEL/Fedora"}
+sudo dnf install tedge-broker
+sudo dnf remove mosquitto
+```
+
+Installing the `tedge-broker` package does not switch the broker: follow the steps above for that.
+mosquitto is the first alternative, so apt installs it by default: on a new device, install `tedge-broker` before `tedge-full` to do without mosquitto.
+The rpm dependency is a boolean dependency, which needs rpm 4.13 or later (RHEL 8 and later).
+
+:::note
+Alpine (apk) packages have no alternative dependencies, so `tedge-full` and `tedge-minimal` always install mosquitto there,
+and the `tedge-broker` package is not built for apk.
+You can still run `tedge-broker` on Alpine: stop and disable mosquitto, and use the OpenRC definitions described above.
+:::
+
+## Switching back to mosquitto {#switch-back}
+
+From the `tedge-broker` service:
+
+```sh
+sudo systemctl disable --now tedge-broker
+sudo systemctl enable --now mosquitto
+sudo tedge reconnect c8y
+```
+
+From `tedge run all`:
+
+```sh
+sudo systemctl disable --now tedge
+sudo tedge config set broker.enable false
+sudo systemctl enable --now mosquitto
+sudo tedge reconnect c8y
+```
+
+Then enable the separate services again, unless you keep using `tedge run all` with mosquitto:
+
+```sh
+sudo systemctl enable --now tedge-agent tedge-mapper-c8y
+```
+
+If you removed mosquitto, install it again first. The messages, sessions and streams stored by `tedge-broker`
+stay in `broker.state.path` (`/var/tedge/broker` by default) and are not moved to mosquitto. Delete that directory once you no longer need them.

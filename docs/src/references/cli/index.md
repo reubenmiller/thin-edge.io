@@ -15,6 +15,7 @@ Commands:
   init             Initialize Thin Edge
   cert             Create and manage device certificate
   config           Configure Thin Edge
+  hsm              Manage PKCS #11 (HSM/TPM) tokens and keys
   connect          Connect to cloud provider
   disconnect       Remove bridge connection for a provider
   diag             Collect diagnostic information to help with debugging
@@ -22,10 +23,11 @@ Commands:
   refresh-bridges  Refresh all currently active mosquitto bridges
   upload           Upload files to the cloud
   mqtt             Publish a message on a topic and subscribe a topic
+  nats             Publish, subscribe, send requests and replay streams over NATS
   http             Send HTTP requests to local thin-edge HTTP servers
   flows            Monitor and test flows
   mapper           Manage and inspect mappers
-  service          Run an action on a system service, whatever manages it
+  service          Run a control action on a service
   run              Run thin-edge services and plugins
   completions      
   bridge           

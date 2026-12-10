@@ -84,8 +84,7 @@ pub enum Component {
     #[clap(alias = "apt")]
     TedgeAptPlugin(AptCli),
 
-    /// Experimental message broker speaking the NATS client protocol
-    #[clap(hide = true)]
+    /// MQTT and NATS message broker for thin-edge.io, in place of mosquitto
     TedgeBroker(BrokerOpt),
 
     #[clap(alias = "flow")]

@@ -1,10 +1,11 @@
-# tedge_broker (experimental)
+# tedge_broker
 
 A message broker that speaks the [NATS client protocol](https://docs.nats.io/reference/reference-protocols/nats-protocol),
 built into the `tedge` multi-call binary as `tedge-broker`.
 
-This is a feasibility spike for replacing mosquitto with a NATS-compatible broker
-that has JetStream persistence and replay, and MQTT for existing clients. It supports:
+It replaces mosquitto with a NATS-compatible broker that has JetStream
+persistence and replay, and MQTT for existing clients. The user documentation is
+in `docs/src/operate/tedge-broker`. It supports:
 
 - core NATS: `PUB`, `HPUB`, `SUB`, `UNSUB` (including auto-unsubscribe), `PING`/`PONG`,
   `*` and `>` wildcards, queue groups, request/reply, headers, no-responders
@@ -169,7 +170,7 @@ The `tedge` package installs the broker (as the `tedge-broker` symlink made by
 `tedge init`), a disabled systemd service, configured by `tedge.toml`, and an
 example configuration file, `/etc/tedge/tedge-broker.conf`, for `broker.config_file`.
 The package never enables the `tedge-broker` or `tedge` services itself.
-`tedge-full` still depends on mosquitto, so disable it when switching:
+mosquitto may still be installed (by `tedge-full`, see below), so disable it when switching:
 
 ```sh
 systemctl disable --now mosquitto

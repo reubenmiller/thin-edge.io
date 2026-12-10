@@ -1398,12 +1398,15 @@ define_tedge_config! {
     },
 
     broker: {
-        /// Run the experimental tedge-broker inside `tedge run all`, in place of mosquitto.
+        /// Run tedge-broker inside `tedge run all`, in place of mosquitto.
         /// It serves MQTT on mqtt.bind.address and mqtt.bind.port, and NATS on broker.nats.bind.address and broker.nats.bind.port
         #[tedge_config(example = "true", default(value = false))]
         enable: bool,
 
-        /// A nats-server style configuration file for tedge-broker, used in place of the broker.* and mqtt.bind.* settings
+        /// A nats-server style configuration file for tedge-broker. It replaces the listener, storage, stream
+        /// and leaf settings of tedge.toml (broker.nats.bind.*, broker.nats.websocket.*, broker.mqtt.websocket.*,
+        /// broker.state.path, broker.stream.*, broker.leaf.*, mqtt.bind.* and mqtt.external.*);
+        /// broker.mqtt.message_log.path still applies
         #[tedge_config(example = "/etc/tedge/tedge-broker.conf")]
         config_file: AbsolutePath,
 
@@ -1568,7 +1571,8 @@ define_tedge_config! {
 
         stream: {
             /// Keep the messages on the thin-edge.io topics (mqtt.topic_root) in a JetStream stream named TEDGE,
-            /// so `tedge nats replay` can read them back. Created or updated when `tedge run all` starts the broker
+            /// so `tedge nats replay` can read them back. Created or updated each time tedge-broker starts,
+            /// as the tedge-broker service or inside `tedge run all`, unless broker.config_file is set
             #[tedge_config(example = "true", default(value = true))]
             enable: bool,
 
