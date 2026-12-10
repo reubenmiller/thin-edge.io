@@ -53,12 +53,12 @@ The supervisor is mutually exclusive with the standalone components
     # mapper fails fast on the lock, so this does not block.
     Execute Command    tedge-mapper c8y    exp_exit_code=!0
 
-A config update restarting the agent restarts the whole process
+A config update restarting the agent rebuilds only the agent in-process
     # A configuration update whose config type declares `service = "tedge-agent"`
-    # makes the agent request a restart of itself. Such a restart (like the one after
-    # a self-update) only takes effect by re-executing the binary, so the supervisor
-    # must exit the whole process and let the service manager start it again; the
-    # resumed operation then completes on the restarted agent.
+    # makes the agent request a restart of itself. The tedge binary is unchanged, so
+    # the supervisor rebuilds only the agent unit in-process and leaves the mapper
+    # running; the agent resumes the operation from its persisted state and completes
+    # it. Only a self-update (a replaced binary) makes the whole process exit.
     [Setup]    Start Supervisor With Restart On Failure
     Wait Until Keyword Succeeds
     ...    60s    2s    Service Health Status Should Be Up    tedge-agent
@@ -80,11 +80,13 @@ A config update restarting the agent restarts the whole process
     ${operation}=    Cumulocity.Set Configuration    dummy-restart    url=${config_url}
     ${operation}=    Operation Should Be SUCCESSFUL    ${operation}    timeout=120
 
-    # The whole process was re-executed by the service manager, not rebuilt in-process.
+    # The agent was rebuilt in the same process, which the service manager never restarted.
     ${pid_after}=    Get Service PID    tedge-run-all
-    Should Not Be Equal    ${pid_before}    ${pid_after}
+    Should Be Equal    ${pid_before}    ${pid_after}
+    ${log}=    Execute Command    journalctl -u tedge-run-all --no-pager
+    Should Contain    ${log}    requested a restart; rebuilding it in-process
 
-    # Both components come back up in the restarted process.
+    # Both components are up in the same process.
     Wait Until Keyword Succeeds
     ...    60s    2s    Service Health Status Should Be Up    tedge-agent
     Wait Until Keyword Succeeds

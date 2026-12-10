@@ -41,7 +41,7 @@ The tedge service does not run the collectd mapper by default
     ...    60s    2s    Service Health Status Should Be Up    tedge-agent
     # The logs of the current process only
     ${output}=    Execute Command
-    ...    journalctl --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show tedge -p InvocationID --value)
+    ...    journalctl --no-pager _SYSTEMD_INVOCATION_ID\=$(systemctl show tedge -p InvocationID --value)
     Should Contain    ${output}    started component=tedge-agent
     Should Not Contain    ${output}    component=tedge-mapper-collectd
 
@@ -102,7 +102,7 @@ Use The Packaged Tedge Service
 Turn On The Watchdog
     [Arguments]    ${seconds}
     Execute Command    mkdir -p /etc/systemd/system/tedge.service.d
-    Execute Command    printf '[Service]\\nWatchdogSec=${seconds}\\n' > ${WATCHDOG_DROPIN}
+    Execute Command    printf '[Service]\\nWatchdogSec\=${seconds}\\n' > ${WATCHDOG_DROPIN}
     Execute Command    systemctl daemon-reload && systemctl restart tedge
     ${watchdog}=    Execute Command    systemctl show tedge -p WatchdogUSec --value    strip=${True}
     Should Be Equal    ${watchdog}    ${seconds}s
