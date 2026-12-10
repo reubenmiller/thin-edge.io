@@ -833,11 +833,21 @@ impl Broker {
             }
         }
         let home = self.home();
-        self.fan_out_to(home, &route, Arc::new(msg), from, 0, None, Some(queues), false);
+        self.fan_out_to(
+            home,
+            &route,
+            Arc::new(msg),
+            from,
+            0,
+            None,
+            Some(queues),
+            false,
+        );
     }
 
     /// Delivers `msg` to the subscribers of `route`, which is usually but not
     /// always the message's own subject; returns how many got it
+    #[allow(clippy::too_many_arguments)]
     fn fan_out(
         &self,
         account: &Account,
@@ -867,7 +877,11 @@ impl Broker {
     ) -> usize {
         MATCHES.with(|scratch| match scratch.try_borrow_mut() {
             Ok(mut matches) => {
-                account.subs.read().unwrap().matches_into(route, &mut matches);
+                account
+                    .subs
+                    .read()
+                    .unwrap()
+                    .matches_into(route, &mut matches);
                 let delivered = self.deliver_all(
                     account, route, &matches, &msg, from, qos, blocked, queues, stall,
                 );
@@ -962,6 +976,7 @@ impl Broker {
     /// Queues `msg` for one subscription (or holds it in `blocked`); returns
     /// whether it was queued. With `stall`, a NATS subscriber whose queue is
     /// filling up is added to the publisher's stall in `blocked`.
+    #[allow(clippy::too_many_arguments)]
     fn deliver(
         &self,
         account: &Account,
@@ -1607,7 +1622,10 @@ mod tests {
             receivers.push(rx);
         }
         let (plain, mut plain_rx) = subscription(4, "jobs.>", None);
-        broker.home().subs_write().insert(&plain.subject.clone(), plain);
+        broker
+            .home()
+            .subs_write()
+            .insert(&plain.subject.clone(), plain);
 
         for _ in 0..10 {
             broker.publish(message("jobs.backup"), 99, false, 0);

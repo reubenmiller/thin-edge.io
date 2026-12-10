@@ -438,6 +438,34 @@ pub(crate) fn jetstream_not_enabled(api_subject: &[u8]) -> Bytes {
     ))
 }
 
+/// Write access to the subscription index; changes the generation when dropped
+pub(crate) struct SubsWrite<'a> {
+    list: RwLockWriteGuard<'a, Sublist<Subscription>>,
+    generation: &'a AtomicU64,
+}
+
+impl Drop for SubsWrite<'_> {
+    fn drop(&mut self) {
+        // Still under the lock: a lookup that saw the old generation cannot
+        // have seen the change, and one that sees the new one has.
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl std::ops::Deref for SubsWrite<'_> {
+    type Target = Sublist<Subscription>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for SubsWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,33 +623,5 @@ mod tests {
             json["type"],
             "io.nats.jetstream.api.v1.stream_create_response"
         );
-    }
-}
-
-/// Write access to the subscription index; changes the generation when dropped
-pub(crate) struct SubsWrite<'a> {
-    list: RwLockWriteGuard<'a, Sublist<Subscription>>,
-    generation: &'a AtomicU64,
-}
-
-impl Drop for SubsWrite<'_> {
-    fn drop(&mut self) {
-        // Still under the lock: a lookup that saw the old generation cannot
-        // have seen the change, and one that sees the new one has.
-        self.generation.fetch_add(1, Ordering::Release);
-    }
-}
-
-impl std::ops::Deref for SubsWrite<'_> {
-    type Target = Sublist<Subscription>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.list
-    }
-}
-
-impl std::ops::DerefMut for SubsWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.list
     }
 }

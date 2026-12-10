@@ -817,7 +817,9 @@ mod tests {
             password_file: None,
             timeout: Duration::from_secs(2),
         };
-        let mapping = Authenticator::new(Some(&config), None, true, &Accounts::single(), Scope::Nats).unwrap();
+        let mapping =
+            Authenticator::new(Some(&config), None, true, &Accounts::single(), Scope::Nats)
+                .unwrap();
         let auth = mapping.without_certificate_mapping();
         assert!(auth.required());
         let ids = ["CN=alice".to_string()];
@@ -844,7 +846,10 @@ mod tests {
             .unwrap()
             .without_certificate_mapping();
         assert!(only_mapping.required());
-        assert_eq!(name(only_mapping.authenticate(&alice).await), Err(AuthError));
+        assert_eq!(
+            name(only_mapping.authenticate(&alice).await),
+            Err(AuthError)
+        );
         assert_eq!(
             name(only_mapping.authenticate(&Credentials::default()).await),
             Err(AuthError)

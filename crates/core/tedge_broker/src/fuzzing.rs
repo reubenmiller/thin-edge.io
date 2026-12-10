@@ -109,7 +109,13 @@ pub fn config(text: &str) {
             Some(auth) => (Some(auth), Scope::MqttOwn),
             None => (config.auth.as_ref(), Scope::Mqtt),
         };
-        check_auth(auth, config.no_auth_user.as_deref(), false, &accounts, scope);
+        check_auth(
+            auth,
+            config.no_auth_user.as_deref(),
+            false,
+            &accounts,
+            scope,
+        );
     }
 }
 
