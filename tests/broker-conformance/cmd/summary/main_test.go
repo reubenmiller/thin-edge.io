@@ -51,3 +51,23 @@ func TestSummarizePass(t *testing.T) {
 		t.Fatal("all passed")
 	}
 }
+
+func TestSummarizeDeviations(t *testing.T) {
+	in := strings.Join([]string{
+		`{"Action":"output","Test":"TestMQTT5_X","Output":"    x_test.go:1: known deviation of mosquitto, check relaxed: why\n"}`,
+		`{"Action":"skip","Test":"TestMQTT5_X"}`,
+		`{"Action":"output","Test":"TestMQTT_Y/sub","Output":"    known deviation of nats, check relaxed: why\n"}`,
+		`{"Action":"pass","Test":"TestMQTT_Y/sub"}`,
+		`{"Action":"pass","Test":"TestMQTT_Y"}`,
+		`{"Action":"output","Test":"TestMQTT_Z","Output":"ok\n"}`,
+		`{"Action":"pass","Test":"TestMQTT_Z"}`,
+	}, "\n")
+	var out bytes.Buffer
+	if failed, err := summarize(strings.NewReader(in), "x", &out); failed || err != nil {
+		t.Fatalf("failed=%v err=%v", failed, err)
+	}
+	want := "known deviation of the reference broker (see the test log): TestMQTT5_X, TestMQTT_Y\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("missing %q in\n%s", want, out.String())
+	}
+}

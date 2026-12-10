@@ -27,8 +27,13 @@ func init() {
 	})
 }
 
-// From mosquitto_passwd 2.1 -H sha512-pbkdf2: alice/s3cret
+// From mosquitto_passwd 2.1 -H sha512-pbkdf2: alice/s3cret, with the 64 byte
+// salt of mosquitto 2.1. mosquitto 2.0 only reads 12 byte salts.
 const alicePBKDF2 = "alice:$7$1000$GdU8u3V78y393U9iH9s06pn3qIHTdu1AZ2c1J9qFCJCvBkXNp55YwK6BY/BRoCiTGpEexPUWBUdu64nmgxOyNg==$QNgBD9YfFVZue6KQfLBxx1rLsIa/toxPEdgjQH4oVykxaJAcXbzwWjHQ0HcVkz6ERGR2x0sqQxBlG4wchzTgug=="
+
+// From mosquitto_passwd 2.0.18 (Ubuntu 24.04): dave/d4ve, with a 12 byte salt
+// and 101 iterations
+const davePBKDF2 = "dave:$7$101$tkIbr2SR4vNGke+O$jE58abS4crqzaG1+EWReoxlV6g3OAB7k3bD4j0v8cS7iPcWEwWPfqQ5TyFXGuFQfChmS8zKNRwsepRxToUaH1w=="
 
 // sha512Line is a mosquitto 1.x style entry: SHA-512 of the password and the salt.
 func sha512Line(user, password string) string {
@@ -93,15 +98,19 @@ func mqttLogin(url, user, pass string) (mqtt.Client, error) {
 
 func TestMQTTPasswd_HashedPasswords(t *testing.T) {
 	requireTier(t, "mqtt-passwd")
-	url := startWithPasswordFile(t, "# test users\n"+alicePBKDF2+"\n\n"+sha512Line("bob", "b0b")+"\n")
+	url := startWithPasswordFile(t, "# test users\n"+alicePBKDF2+"\n\n"+sha512Line("bob", "b0b")+"\n"+davePBKDF2+"\n")
+	// mosquitto 2.0 drops alice's entry ("Unable to decode password salt")
+	salt64 := !knownDeviationBefore(t, "it reads only the 12 byte salts of mosquitto 2.0, not the 64 byte ones of mosquitto_passwd 2.1, so alice can not log in", KindMosquitto, 2, 1, 0)
 	for _, tc := range []struct {
 		user, pass string
 		ok         bool
 	}{
-		{"alice", "s3cret", true},
+		{"alice", "s3cret", salt64},
 		{"bob", "b0b", true},
+		{"dave", "d4ve", true},
 		{"alice", "wrong", false},
 		{"bob", "s3cret", false},
+		{"dave", "s3cret", false},
 		{"carol", "s3cret", false},
 		{"", "", false},
 	} {
@@ -114,7 +123,11 @@ func TestMQTTPasswd_HashedPasswords(t *testing.T) {
 		}
 	}
 
-	c, err := mqttLogin(url, "alice", "s3cret")
+	user, pass := "alice", "s3cret"
+	if !salt64 {
+		user, pass = "dave", "d4ve"
+	}
+	c, err := mqttLogin(url, user, pass)
 	if err != nil {
 		t.Fatal(err)
 	}

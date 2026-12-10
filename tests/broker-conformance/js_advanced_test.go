@@ -985,8 +985,29 @@ func TestJSAdv_Sources(t *testing.T) {
 	if err != nil || len(info.Sources) != 3 {
 		t.Fatalf("sources info: %+v %v", info, err)
 	}
-	if info.Sources[0].Name != a || info.Sources[2].FilterSubject != a+".y" {
-		t.Errorf("sources info: %+v %+v", info.Sources[0], info.Sources[2])
+	// The order of info.Sources is not defined: nats-server builds it from a
+	// map, so match each configured source wherever it is reported.
+	describe := func(name, filter string, transforms []jetstream.SubjectTransformConfig) string {
+		d := name + " filter=" + filter
+		for _, tr := range transforms {
+			d += " " + tr.Source + "->" + tr.Destination
+		}
+		return d
+	}
+	wantSources := map[string]bool{
+		describe(a, "", []jetstream.SubjectTransformConfig{{Source: a + ".*", Destination: "moved.{{wildcard(1)}}"}}): true,
+		describe(b, "", nil):     true,
+		describe(a, a+".y", nil): true,
+	}
+	for _, si := range info.Sources {
+		d := describe(si.Name, si.FilterSubject, si.SubjectTransforms)
+		if !wantSources[d] {
+			t.Errorf("sources info: unexpected or repeated source %q (%+v)", d, si)
+		}
+		delete(wantSources, d)
+	}
+	for d := range wantSources {
+		t.Errorf("sources info: source %q not reported", d)
 	}
 
 	// A source that does not exist reports an error. (nats-server retries

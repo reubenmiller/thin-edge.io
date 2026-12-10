@@ -4,8 +4,10 @@
 //	go run ./cmd/summary -title "tedge-broker" results.json >> "$GITHUB_STEP_SUMMARY"
 //
 // Tests are grouped by the part of their name between "Test" and the first
-// "_" (TestJSRestart_Crash is in group JSRestart). It exits 1 when a test
-// failed or no test result was found, so it can also gate a job.
+// "_" (TestJSRestart_Crash is in group JSRestart). Tests that relaxed or
+// skipped a check for a known deviation of a reference broker (their log
+// says "known deviation of") are listed under the table. It exits 1 when a
+// test failed or no test result was found, so it can also gate a job.
 package main
 
 import (
@@ -27,6 +29,9 @@ type event struct {
 
 type counts struct{ pass, fail, skip int }
 
+// deviationMarker starts the log line of knownDeviation in the suite.
+const deviationMarker = "known deviation of "
+
 func group(test string) string {
 	name := strings.TrimPrefix(test, "Test")
 	if i := strings.Index(name, "_"); i > 0 {
@@ -38,12 +43,20 @@ func group(test string) string {
 func summarize(r io.Reader, title string, w io.Writer) (failed bool, err error) {
 	byGroup := map[string]*counts{}
 	var failures []string
+	deviations := map[string]bool{}
 	seen := 0
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 16*1024*1024)
 	for sc.Scan() {
 		var e event
-		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Test == "" || strings.Contains(e.Test, "/") {
+		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Test == "" {
+			continue
+		}
+		if e.Action == "output" && strings.Contains(e.Output, deviationMarker) {
+			top, _, _ := strings.Cut(e.Test, "/")
+			deviations[top] = true
+		}
+		if strings.Contains(e.Test, "/") {
 			continue
 		}
 		g := byGroup[group(e.Test)]
@@ -86,6 +99,14 @@ func summarize(r io.Reader, title string, w io.Writer) (failed bool, err error) 
 	if len(failures) > 0 {
 		sort.Strings(failures)
 		fmt.Fprintf(w, "Failed: %s\n\n", strings.Join(failures, ", "))
+	}
+	if len(deviations) > 0 {
+		names := make([]string, 0, len(deviations))
+		for n := range deviations {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(w, "Checks relaxed or skipped for a known deviation of the reference broker (see the test log): %s\n\n", strings.Join(names, ", "))
 	}
 	if seen == 0 {
 		fmt.Fprintln(w, "No test results: the suite did not run (see the job log).")
