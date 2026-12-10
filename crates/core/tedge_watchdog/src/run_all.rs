@@ -7,6 +7,10 @@
 //! is up has answered a health check, as tedge-watchdog does for the separate services:
 //! a component that is stuck makes systemd restart the whole process.
 //!
+//! The watchdog is opt-in: the tedge service unit does not set `WatchdogSec=`, as each
+//! health check makes the components publish a health status that the mappers forward to
+//! the cloud. Only the components of `tedge run all` are checked, each on its own topic.
+//!
 //! A component that is down (crashed, and retried by the supervisor) is not waited for:
 //! restarting the process would not help it, and would stop the healthy ones.
 //! The health check also goes through the MQTT broker, so a broker that stops
@@ -14,6 +18,7 @@
 
 use mqtt_channel::MqttMessage;
 use mqtt_channel::PubChannel;
+use mqtt_channel::Topic;
 use mqtt_channel::TopicFilter;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -23,6 +28,7 @@ use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 use tedge_api::mqtt_topics::Channel;
+use tedge_api::mqtt_topics::EntityTopicId;
 use tedge_api::mqtt_topics::MqttSchema;
 use tedge_api::mqtt_topics::OperationType;
 use tedge_config::TEdgeConfig;
@@ -119,25 +125,13 @@ pub async fn watch_run_all(
     let mqtt_schema = MqttSchema::with_root(tedge_config.mqtt.topic_root.clone());
     let device = tedge_config.mqtt.device_topic_id.clone();
 
-    let check_topic = mqtt_schema.topic_for(
-        &device,
-        &Channel::Command {
-            operation: OperationType::Health,
-            cmd_id: "check".to_string(),
-        },
-    );
-    let mut health_topics = BTreeMap::new();
-    for service in &services {
-        match device.default_service_for_device(service) {
-            Some(service_id) => {
-                let topic = mqtt_schema.topic_for(&service_id, &Channel::Health);
-                health_topics.insert(topic.name, service.clone());
-            }
-            None => warn!("Watchdog: {service} is not in the default topic scheme; not checked"),
-        }
-    }
+    let (check_topics, health_topics) = health_check_topics(&mqtt_schema, &device, &services);
+    let Some(echo_topic) = check_topics.first().cloned() else {
+        anyhow::bail!("Watchdog: no component to check");
+    };
 
-    let mut subscriptions = TopicFilter::new_unchecked(&check_topic.name);
+    // The check sent to the first component also tells that the broker routes messages
+    let mut subscriptions = TopicFilter::new_unchecked(&echo_topic.name);
     for topic in health_topics.keys() {
         subscriptions.add_unchecked(topic);
     }
@@ -162,15 +156,17 @@ pub async fn watch_run_all(
     loop {
         let started = tokio::time::Instant::now();
         health.start_round(OffsetDateTime::now_utc());
-        if let Err(err) = published.publish(MqttMessage::new(&check_topic, "")).await {
-            warn!("Watchdog: failed to publish the health check: {err}");
+        for check_topic in &check_topics {
+            if let Err(err) = published.publish(MqttMessage::new(check_topic, "")).await {
+                warn!("Watchdog: failed to publish the health check: {err}");
+            }
         }
 
         let deadline = started + watchdog.check_interval;
         while !health.round_complete() {
             match tokio::time::timeout_at(deadline, futures::StreamExt::next(&mut received)).await {
                 Ok(Some(message)) => {
-                    if message.topic.name == check_topic.name {
+                    if message.topic.name == echo_topic.name {
                         health.on_check_echo();
                     } else if let Some(service) = health_topics.get(&message.topic.name) {
                         health.on_health(service, message.payload_bytes());
@@ -194,6 +190,38 @@ pub async fn watch_run_all(
 
         tokio::time::sleep_until(deadline).await;
     }
+}
+
+/// The topics on which each component is sent the health check, and those on which it answers.
+///
+/// Each component is sent the health check on its own service topic, as tedge-watchdog does.
+/// The device-wide check topic would make every service of the device answer, including those
+/// not run by `tedge run all`, and the mappers forward each answer to the cloud.
+fn health_check_topics(
+    mqtt_schema: &MqttSchema,
+    device: &EntityTopicId,
+    services: &[String],
+) -> (Vec<Topic>, BTreeMap<String, String>) {
+    let mut check_topics = Vec::new();
+    let mut health_topics = BTreeMap::new();
+    for service in services {
+        match device.default_service_for_device(service) {
+            Some(service_id) => {
+                let check_topic = mqtt_schema.topic_for(
+                    &service_id,
+                    &Channel::Command {
+                        operation: OperationType::Health,
+                        cmd_id: "check".to_string(),
+                    },
+                );
+                let health_topic = mqtt_schema.topic_for(&service_id, &Channel::Health);
+                check_topics.push(check_topic);
+                health_topics.insert(health_topic.name, service.clone());
+            }
+            None => warn!("Watchdog: {service} is not in the default topic scheme; not checked"),
+        }
+    }
+    (check_topics, health_topics)
 }
 
 /// The subset of a health status message used by the watchdog
@@ -367,6 +395,29 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    #[test]
+    fn each_component_is_checked_on_its_own_service_topic() {
+        let schema = MqttSchema::with_root("te".to_string());
+        let device: EntityTopicId = "device/main//".parse().unwrap();
+        let services = ["tedge-agent".to_string(), "tedge-mapper-c8y".to_string()];
+
+        let (checks, health) = health_check_topics(&schema, &device, &services);
+
+        let checks: Vec<_> = checks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            checks,
+            [
+                "te/device/main/service/tedge-agent/cmd/health/check",
+                "te/device/main/service/tedge-mapper-c8y/cmd/health/check",
+            ]
+        );
+        assert!(!checks.contains(&"te/device/main///cmd/health/check"));
+        assert_eq!(
+            health.get("te/device/main/service/tedge-mapper-c8y/status/health"),
+            Some(&"tedge-mapper-c8y".to_string())
+        );
     }
 
     #[test]
