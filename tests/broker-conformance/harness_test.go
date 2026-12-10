@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -107,9 +108,19 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindNATS:        all,
 		KindTedgeBroker: all,
 	}
+	// Tiers added since (each in its own file) may extend the lists, so
+	// check that these are there rather than that they are all.
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		got := DefaultTiers(kind)
+		for _, tier := range w {
+			if !slices.Contains(got, tier) {
+				t.Errorf("DefaultTiers(%s) = %v, missing %s", kind, got, tier)
+			}
+		}
+		for _, tier := range got {
+			if reg, _ := LookupTier(tier); !slices.Contains(reg.Kinds, kind) {
+				t.Errorf("DefaultTiers(%s) has %s, which is not for %s", kind, tier, kind)
+			}
 		}
 	}
 }
