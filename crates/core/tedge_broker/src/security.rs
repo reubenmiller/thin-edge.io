@@ -1,13 +1,25 @@
 //! TLS, authentication and permissions, shared by the NATS and MQTT listeners
 //!
-//! Follows nats-server: users with passwords, a token, users picked by
-//! client certificate (`verify_and_map`), `no_auth_user` for clients without
-//! credentials, and publish/subscribe allow and deny lists of subjects.
+//! Follows nats-server: users with passwords (plain or bcrypt), a token,
+//! NKEY users, users picked by client certificate (`verify_and_map`),
+//! `no_auth_user` for clients without credentials, users in accounts, and
+//! publish/subscribe allow and deny lists of subjects. MQTT can also take its
+//! users from a mosquitto password file.
 
+use crate::auth::account::Account;
+use crate::auth::account::Accounts;
+use crate::auth::config::ResponsePermission;
+use crate::auth::nkey::KeyKind;
+use crate::auth::nkey::Nonces;
+use crate::auth::nkey::PublicKey;
+use crate::auth::password::read_password_file;
+use crate::auth::password::same;
+use crate::auth::password::Password;
 use crate::config::AuthConfig;
 use crate::config::Permissions;
 use crate::config::Rules;
 use crate::config::TlsConfig;
+use crate::config::UserConfig;
 use crate::jetstream::api::subject_matches;
 use anyhow::Context;
 use camino::Utf8Path;
@@ -19,8 +31,10 @@ use rustls::RootCertStore;
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio_rustls::TlsAcceptor;
+use tracing::debug;
 
 /// TLS settings of a listener
 #[derive(Clone)]
@@ -160,12 +174,20 @@ pub(crate) struct Credentials<'a> {
     pub token: Option<&'a str>,
     /// From [certificate_identities], if the client sent a certificate
     pub certificate: &'a [String],
+    /// The public key of an NKEY user, its signature of `nonce`, and the
+    /// nonce the broker sent in INFO
+    pub nkey: Option<&'a str>,
+    pub signature: Option<&'a str>,
+    pub nonce: Option<&'a str>,
+    /// A user JWT, in operator mode, signed with `signature` as for NKEYs
+    pub jwt: Option<&'a str>,
 }
 
 pub(crate) struct User {
     pub name: String,
-    password: Option<String>,
+    password: Option<Password>,
     pub permissions: Permissions,
+    pub account: Arc<Account>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -175,43 +197,113 @@ pub(crate) struct AuthError;
 /// Who may connect, and as whom
 pub(crate) struct Authenticator {
     users: HashMap<String, Arc<User>>,
-    token: Option<String>,
+    nkeys: HashMap<PublicKey, Arc<User>>,
+    token: Option<Password>,
     no_auth_user: Option<Arc<User>>,
     map_certificates: bool,
+    accounts: Arc<Accounts>,
+    scope: Scope,
+    /// Only users of [Accounts::home] may connect (MQTT)
+    home_only: bool,
+    nonces: Nonces,
+    /// Users whose hashed password was verified, with a salted digest of
+    /// it, so that a client reconnecting does not pay for bcrypt again
+    verified: Mutex<HashMap<String, ring::digest::Digest>>,
+    salt: [u8; 16],
     pub timeout: Duration,
 }
+
+/// Which users an [Authenticator] knows
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// NATS clients: the users of `authorization` in the global account,
+    /// and the users of each account
+    Nats,
+    /// MQTT clients with the broker's users: as for NATS, but only users of
+    /// the account of JetStream and MQTT may connect
+    Mqtt,
+    /// MQTT clients with users of their own (`mqtt.authorization`), which
+    /// are in the account of JetStream and MQTT
+    MqttOwn,
+}
+
+/// Users verified with a hashed password that are remembered
+const VERIFIED_CACHE: usize = 1024;
 
 impl Authenticator {
     /// Lets every client in without restrictions
     #[cfg(test)]
     pub fn open() -> Authenticator {
-        Authenticator {
-            users: HashMap::new(),
-            token: None,
-            no_auth_user: None,
-            map_certificates: false,
-            timeout: Duration::from_secs(2),
-        }
+        Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats).unwrap()
     }
 
+    /// The users of `config` and, depending on `scope`, those of the
+    /// accounts. Without any users, clients need no credentials.
     pub fn new(
         config: Option<&AuthConfig>,
         no_auth_user: Option<&str>,
         map_certificates: bool,
+        accounts: &Arc<Accounts>,
+        scope: Scope,
     ) -> anyhow::Result<Authenticator> {
-        let users: HashMap<String, Arc<User>> = config
-            .map(|c| c.users.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|u| {
-                let user = User {
-                    name: u.name.clone(),
-                    password: u.password.clone(),
-                    permissions: u.permissions.clone(),
-                };
-                (u.name.clone(), Arc::new(user))
-            })
-            .collect();
+        let mut users: HashMap<String, Arc<User>> = HashMap::new();
+        let mut nkeys: HashMap<PublicKey, Arc<User>> = HashMap::new();
+        let mut add = |user: User, nkey: Option<&str>| -> anyhow::Result<()> {
+            match nkey {
+                Some(nkey) => {
+                    let key = PublicKey::decode(nkey, KeyKind::User)
+                        .with_context(|| format!("Invalid nkey {nkey}"))?;
+                    anyhow::ensure!(
+                        nkeys.insert(key, Arc::new(user)).is_none(),
+                        "nkey {nkey} is configured twice"
+                    );
+                }
+                None => {
+                    let name = user.name.clone();
+                    anyhow::ensure!(
+                        users.insert(name.clone(), Arc::new(user)).is_none(),
+                        "User {name} is configured twice"
+                    );
+                }
+            }
+            Ok(())
+        };
+        let from_config = |u: &UserConfig, account: &Arc<Account>| User {
+            name: u.name.clone(),
+            password: u.password.as_deref().map(Password::from_config),
+            permissions: u.permissions.clone(),
+            account: account.clone(),
+        };
+        let config_account = match scope {
+            Scope::Nats | Scope::Mqtt => accounts.global(),
+            Scope::MqttOwn => accounts.home(),
+        };
+        if let Some(config) = config {
+            for u in &config.users {
+                add(from_config(u, config_account), u.nkey.as_deref())?;
+            }
+            // As mosquitto: users of a password file may do anything
+            if let Some(path) = &config.password_file {
+                for (name, password) in read_password_file(path)? {
+                    let user = User {
+                        name,
+                        password: Some(password),
+                        permissions: Permissions::default(),
+                        account: accounts.home().clone(),
+                    };
+                    add(user, None)?;
+                }
+            }
+        }
+        let account_users = match scope {
+            Scope::Nats | Scope::Mqtt => accounts.users(),
+            Scope::MqttOwn => &[],
+        };
+        for (account, account_users) in account_users {
+            for u in account_users {
+                add(from_config(u, account), u.nkey.as_deref())?;
+            }
+        }
         let no_auth_user = match no_auth_user {
             Some(name) => Some(
                 users
@@ -221,24 +313,75 @@ impl Authenticator {
             ),
             None => None,
         };
+        let mut salt = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt)
+            .map_err(|_| anyhow::anyhow!("The system random number generator failed"))?;
         Ok(Authenticator {
             users,
-            token: config.and_then(|c| c.token.clone()),
+            nkeys,
+            token: config
+                .and_then(|c| c.token.as_deref())
+                .map(Password::from_config),
             no_auth_user,
             map_certificates,
+            accounts: accounts.clone(),
+            scope,
+            home_only: scope != Scope::Nats,
+            nonces: Nonces::new(),
+            verified: Mutex::new(HashMap::new()),
+            salt,
             timeout: config.map_or(Duration::from_secs(2), |c| c.timeout),
         })
     }
 
-    /// Whether clients must authenticate at all
-    pub fn required(&self) -> bool {
-        !self.users.is_empty() || self.token.is_some() || self.map_certificates
+    pub fn accounts(&self) -> &Arc<Accounts> {
+        &self.accounts
     }
 
-    /// The user the client connects as; `None` means no restrictions
+    /// Whether clients must authenticate at all
+    pub fn required(&self) -> bool {
+        !self.users.is_empty()
+            || !self.nkeys.is_empty()
+            || self.token.is_some()
+            || self.map_certificates
+            || self.operator_mode()
+    }
+
+    /// Users authenticate with JWTs
+    fn operator_mode(&self) -> bool {
+        self.accounts.operator().is_some() && self.scope != Scope::MqttOwn
+    }
+
+    /// Whether INFO must carry a nonce for clients to sign
+    pub fn nonce_required(&self) -> bool {
+        !self.nkeys.is_empty() || self.operator_mode()
+    }
+
+    /// The nonce for a connection's INFO
+    pub fn nonce(&self, client_id: u64) -> String {
+        self.nonces.nonce(client_id)
+    }
+
+    /// The user the client connects as; `None` means no restrictions, in
+    /// the global account
     pub fn authenticate(&self, creds: &Credentials) -> Result<Option<Arc<User>>, AuthError> {
+        let user = self.find_user(creds)?;
+        // Without any users, every client is let in, in the home account
+        if self.home_only && self.required() {
+            let account = user.as_ref().map_or(self.accounts.global(), |u| &u.account);
+            if !Arc::ptr_eq(account, self.accounts.home()) {
+                return Err(AuthError);
+            }
+        }
+        Ok(user)
+    }
+
+    fn find_user(&self, creds: &Credentials) -> Result<Option<Arc<User>>, AuthError> {
         if !self.required() {
             return Ok(None);
+        }
+        if self.operator_mode() {
+            return self.authenticate_jwt(creds).map(Some);
         }
         if self.map_certificates {
             return creds
@@ -249,8 +392,20 @@ impl Authenticator {
                 .map(Some)
                 .ok_or(AuthError);
         }
+        if let Some(nkey) = creds.nkey {
+            let key = PublicKey::decode(nkey, KeyKind::User).map_err(|_| AuthError)?;
+            let user = self.nkeys.get(&key).ok_or(AuthError)?;
+            let (Some(nonce), Some(signature)) = (creds.nonce, creds.signature) else {
+                return Err(AuthError);
+            };
+            return if key.verify_encoded(nonce.as_bytes(), signature) {
+                Ok(Some(user.clone()))
+            } else {
+                Err(AuthError)
+            };
+        }
         if let (Some(expected), Some(token)) = (&self.token, creds.token) {
-            return if same(expected, token) {
+            return if expected.verify(token) {
                 Ok(None)
             } else {
                 Err(AuthError)
@@ -259,7 +414,7 @@ impl Authenticator {
         if let Some(name) = creds.user {
             let user = self.users.get(name).ok_or(AuthError)?;
             return match (&user.password, creds.password) {
-                (Some(expected), Some(password)) if same(expected, password) => {
+                (Some(expected), Some(password)) if self.check(name, expected, password) => {
                     Ok(Some(user.clone()))
                 }
                 _ => Err(AuthError),
@@ -272,19 +427,65 @@ impl Authenticator {
         }
         Err(AuthError)
     }
-}
 
-/// Compares secrets in time independent of where they differ
-fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = a.len() ^ b.len();
-    for (i, x) in a.iter().enumerate() {
-        diff |= usize::from(x ^ b.get(i).copied().unwrap_or(0));
+    /// A user with a JWT signed by a trusted account
+    fn authenticate_jwt(&self, creds: &Credentials) -> Result<Arc<User>, AuthError> {
+        // MQTT clients send the JWT of a bearer token user as their password,
+        // as for nats-server.
+        let jwt = creds
+            .jwt
+            .or(creds.password.filter(|p| p.starts_with("eyJ")));
+        let (Some(operator), Some(jwt)) = (self.accounts.operator(), jwt) else {
+            return Err(AuthError);
+        };
+        match operator.authenticate(jwt, creds.nonce, creds.signature) {
+            Ok((name, account, permissions)) => {
+                let account = self.accounts.by_name(&account).ok_or(AuthError)?;
+                Ok(Arc::new(User {
+                    name,
+                    password: None,
+                    permissions,
+                    account: account.clone(),
+                }))
+            }
+            Err(e) => {
+                debug!("Rejecting a user JWT: {e:#}");
+                Err(AuthError)
+            }
+        }
     }
-    diff == 0
+
+    /// Verifies a password; hashed ones once per user and password
+    fn check(&self, name: &str, expected: &Password, password: &str) -> bool {
+        if !expected.is_hashed() {
+            return expected.verify(password);
+        }
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(&self.salt);
+        ctx.update(password.as_bytes());
+        let digest = ctx.finish();
+        if let Some(known) = self.verified.lock().unwrap().get(name) {
+            if same(known.as_ref(), digest.as_ref()) {
+                return true;
+            }
+        }
+        if !expected.verify(password) {
+            return false;
+        }
+        let mut verified = self.verified.lock().unwrap();
+        if verified.len() >= VERIFIED_CACHE {
+            verified.clear();
+        }
+        verified.insert(name.to_string(), digest);
+        true
+    }
 }
 
 impl User {
+    pub fn responses(&self) -> Option<ResponsePermission> {
+        self.permissions.responses
+    }
+
     pub fn may_publish(&self, subject: &[u8]) -> bool {
         allows(&self.permissions.publish, subject)
     }
@@ -382,18 +583,28 @@ mod tests {
                 UserConfig {
                     name: "alice".into(),
                     password: Some("pw".into()),
+                    nkey: None,
                     permissions: Permissions::default(),
                 },
                 UserConfig {
                     name: "guest".into(),
                     password: None,
+                    nkey: None,
                     permissions: Permissions::default(),
                 },
             ],
             token: token.map(str::to_string),
             timeout: Duration::from_secs(2),
+            password_file: None,
         };
-        Authenticator::new(Some(&config), no_auth_user, false).unwrap()
+        Authenticator::new(
+            Some(&config),
+            no_auth_user,
+            false,
+            &Accounts::single(),
+            Scope::Nats,
+        )
+        .unwrap()
     }
 
     fn name(result: Result<Option<Arc<User>>, AuthError>) -> Result<Option<String>, AuthError> {
@@ -459,12 +670,15 @@ mod tests {
             users: vec![UserConfig {
                 name: "CN=alice".into(),
                 password: None,
+                nkey: None,
                 permissions: Permissions::default(),
             }],
             token: None,
             timeout: Duration::from_secs(2),
+            password_file: None,
         };
-        let auth = Authenticator::new(Some(&config), None, true).unwrap();
+        let auth = Authenticator::new(Some(&config), None, true, &Accounts::single(), Scope::Nats)
+            .unwrap();
         let ids = ["alice@example.com".to_string(), "CN=alice".to_string()];
         let creds = Credentials {
             certificate: &ids,
@@ -478,8 +692,102 @@ mod tests {
     }
 
     #[test]
+    fn authenticates_nkey_users_by_a_signature_of_the_nonce() {
+        use crate::auth::jwt::tests::Key;
+        let key = Key::new(KeyKind::User);
+        let config: crate::config::BrokerConfig = format!(
+            "authorization {{ users: [{{nkey: {}}}, {{user: a, password: \"$2y$04$kbdr2Pz3gwt0a/fSHOtF1uyWT/qB3uwRJ4h4LhK7unVjmokENM.J6\"}}] }}",
+            key.public
+        )
+        .parse()
+        .unwrap();
+        let auth = Authenticator::new(
+            config.auth.as_ref(),
+            None,
+            false,
+            &Accounts::single(),
+            Scope::Nats,
+        )
+        .unwrap();
+        assert!(auth.nonce_required());
+        let nonce = auth.nonce(1);
+        let sig = key.sign(nonce.as_bytes());
+        let creds = |nonce, sig| Credentials {
+            nkey: Some(&key.public),
+            nonce,
+            signature: sig,
+            ..Credentials::default()
+        };
+        assert_eq!(
+            name(auth.authenticate(&creds(Some(&nonce), Some(&sig)))),
+            Ok(Some(key.public.clone()))
+        );
+        let other = auth.nonce(2);
+        assert_eq!(
+            name(auth.authenticate(&creds(Some(&other), Some(&sig)))),
+            Err(AuthError)
+        );
+        assert_eq!(
+            name(auth.authenticate(&creds(Some(&nonce), None))),
+            Err(AuthError)
+        );
+
+        // bcrypt: a hash from `htpasswd -bnBC 4 a pw`; the second check is
+        // answered from the cache of verified passwords
+        let password = |pw| Credentials {
+            user: Some("a"),
+            password: Some(pw),
+            ..Credentials::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                name(auth.authenticate(&password("pw"))),
+                Ok(Some("a".into()))
+            );
+            assert_eq!(name(auth.authenticate(&password("px"))), Err(AuthError));
+        }
+    }
+
+    #[test]
+    fn mqtt_takes_only_users_of_the_jetstream_account() {
+        let config: crate::config::BrokerConfig = r#"
+            accounts {
+              JS { users: [{user: js, password: js}], jetstream: enabled }
+              OTHER { users: [{user: other, password: other}] }
+            }
+            authorization { users: [{user: global, password: global}] }
+        "#
+        .parse()
+        .unwrap();
+        let accounts = Accounts::new(&config).unwrap();
+        let auth = |scope| {
+            Authenticator::new(config.auth.as_ref(), None, false, &accounts, scope).unwrap()
+        };
+        let login = |auth: &Authenticator, user| {
+            auth.authenticate(&Credentials {
+                user: Some(user),
+                password: Some(user),
+                ..Credentials::default()
+            })
+            .map(|u| u.map(|u| u.account.name.clone()))
+        };
+        let nats = auth(Scope::Nats);
+        assert_eq!(login(&nats, "js"), Ok(Some("JS".into())));
+        assert_eq!(login(&nats, "other"), Ok(Some("OTHER".into())));
+        assert_eq!(login(&nats, "global"), Ok(Some("$G".into())));
+        let mqtt = auth(Scope::Mqtt);
+        assert_eq!(login(&mqtt, "js"), Ok(Some("JS".into())));
+        assert_eq!(login(&mqtt, "other"), Err(AuthError));
+        assert_eq!(login(&mqtt, "global"), Err(AuthError));
+        // mqtt.authorization users are in the JetStream account
+        let own = auth(Scope::MqttOwn);
+        assert_eq!(login(&own, "global"), Ok(Some("JS".into())));
+        assert_eq!(login(&own, "js"), Err(AuthError));
+    }
+
+    #[test]
     fn open_when_no_authorization_is_configured() {
-        let auth = Authenticator::new(None, None, false).unwrap();
+        let auth = Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats).unwrap();
         assert!(!auth.required());
         assert_eq!(name(auth.authenticate(&Credentials::default())), Ok(None));
     }

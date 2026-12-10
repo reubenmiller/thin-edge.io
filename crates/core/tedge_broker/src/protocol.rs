@@ -52,6 +52,11 @@ pub(crate) struct ConnectOptions {
     pub user: Option<String>,
     pub pass: Option<Secret>,
     pub auth_token: Option<Secret>,
+    /// The public key of an NKEY user, and its signature of the nonce
+    pub nkey: Option<String>,
+    pub sig: Option<String>,
+    /// The user JWT, in operator mode
+    pub jwt: Option<String>,
 }
 
 fn default_echo() -> bool {

@@ -113,6 +113,7 @@ axum-extra = "0.12"
 axum-server = { version = "0.7.1", features = ["tls-rustls-no-provider"] }
 backoff = { version = "0.4", features = ["tokio"] }
 base64 = "0.22"
+bcrypt = { version = "0.19", default-features = false, features = ["alloc"] }
 bytes = "1.11"
 camino = "1.2"
 cap = "0.1"
@@ -200,6 +201,7 @@ rasn-cms = "0.26"
 rcgen = { version = "0.14", features = ["pem", "zeroize"] }
 regex = "1.4"
 reqwest = { version = "0.12", default-features = false }
+ring = "0.17"
 ron = "0.12"
 rpassword = "7.5"
 rsa = "0.10.0"

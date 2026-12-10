@@ -2,10 +2,13 @@
 //!
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
-//! `tls`, `authorization` and `mqtt` (`listen`, `host`, `port`, `tls`,
-//! `authorization`). Other keys are reported back so the caller can warn that
+//! `tls`, `authorization`, `accounts`, `system_account` and `mqtt` (`listen`,
+//! `host`, `port`, `tls`, `authorization`). Other keys are reported back so the caller can warn that
 //! they are ignored.
 
+use crate::auth::config::AccountConfig;
+use crate::auth::config::ResponsePermission;
+use crate::auth::jwt::OperatorConfig;
 use crate::conf;
 use crate::conf::SyntaxError;
 use crate::conf::Value;
@@ -35,6 +38,12 @@ pub(crate) struct BrokerConfig {
     pub no_auth_user: Option<String>,
     /// MQTT is off without an `mqtt` block
     pub mqtt: Option<MqttConfig>,
+    /// Accounts besides the global one (`$G`), each a subject namespace
+    pub accounts: Vec<AccountConfig>,
+    /// The account of the broker's own services, `$SYS` by default
+    pub system_account: Option<String>,
+    /// Operator mode: accounts and users from JWTs
+    pub operator: Option<OperatorConfig>,
     /// Keys and blocks in the file that are not supported
     pub ignored: Vec<String>,
 }
@@ -50,6 +59,9 @@ impl Default for BrokerConfig {
             auth: None,
             no_auth_user: None,
             mqtt: None,
+            accounts: Vec::new(),
+            system_account: None,
+            operator: None,
             ignored: Vec::new(),
         }
     }
@@ -90,15 +102,22 @@ pub(crate) struct TlsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthConfig {
     pub users: Vec<UserConfig>,
+    /// In plain text, or a bcrypt hash
     pub token: Option<String>,
     pub timeout: Duration,
+    /// A mosquitto password file with more users
+    pub password_file: Option<Utf8PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserConfig {
+    /// The user name, or the public key of an NKEY user
     pub name: String,
-    /// `None` for users that authenticate with a client certificate
+    /// In plain text, or a bcrypt hash; `None` for users that authenticate
+    /// with a client certificate or an NKEY
     pub password: Option<String>,
+    /// Set for users that authenticate by signing a nonce with this key
+    pub nkey: Option<String>,
     pub permissions: Permissions,
 }
 
@@ -107,6 +126,9 @@ pub(crate) struct UserConfig {
 pub(crate) struct Permissions {
     pub publish: Rules,
     pub subscribe: Rules,
+    /// `allow_responses`: may publish to the reply subjects of the requests
+    /// it receives
+    pub responses: Option<ResponsePermission>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -174,6 +196,7 @@ impl std::str::FromStr for BrokerConfig {
         let mut host: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut mqtt: Option<&[(String, Value)]> = None;
+        let mut operator = Vec::new();
         let entries = conf::parse(text)?;
 
         for (key, value) in &entries {
@@ -190,6 +213,13 @@ impl std::str::FromStr for BrokerConfig {
                 },
                 "tls" => config.tls = Some(read_tls(key, value, &mut config.ignored)?),
                 "authorization" => config.auth = Some(read_auth(key, value, &mut config.ignored)?),
+                "accounts" => {
+                    config.accounts =
+                        crate::auth::config::read_accounts(key, value, &mut config.ignored)?
+                }
+                "system_account" => config.system_account = Some(scalar(key, value)?.to_string()),
+                "operator" | "operators" | "trusted_operators" | "resolver"
+                | "resolver_preload" => operator.push((key.as_str(), value)),
                 "mqtt" => mqtt = Some(map(key, value)?),
                 "no_auth_user" => config.no_auth_user = Some(scalar(key, value)?.to_string()),
                 "listen" => {
@@ -205,6 +235,17 @@ impl std::str::FromStr for BrokerConfig {
             }
         }
 
+        config.operator = crate::auth::config::read_operator(&operator)?;
+        if config.operator.is_some() {
+            let users = config.auth.as_ref().is_some_and(|a| !a.users.is_empty());
+            if users || !config.accounts.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    key: "operator".into(),
+                    line: 0,
+                    value: "users and accounts come from JWTs in operator mode; remove the users of authorization and the accounts block".into(),
+                });
+            }
+        }
         let host = host.unwrap_or_else(|| config.listen.ip().to_string());
         let port = port.unwrap_or(config.listen.port());
         config.listen = socket_addr("listen", &host, port)?;
@@ -311,10 +352,12 @@ fn read_auth(
         users: Vec::new(),
         token: None,
         timeout: DEFAULT_AUTH_TIMEOUT,
+        password_file: None,
     };
     let mut single = UserConfig {
         name: String::new(),
         password: None,
+        nkey: None,
         permissions: Permissions::default(),
     };
     for (key, value) in map(block, value)? {
@@ -323,15 +366,9 @@ fn read_auth(
             "password" | "pass" => single.password = Some(scalar(key, value)?.to_string()),
             "token" => auth.token = Some(scalar(key, value)?.to_string()),
             "timeout" => auth.timeout = seconds(key, value)?,
+            "password_file" => auth.password_file = Some(scalar(key, value)?.into()),
             "permissions" => single.permissions = read_permissions(key, value, ignored)?,
-            "users" => {
-                let Value::List(users) = value else {
-                    return Err(invalid(key, value));
-                };
-                for user in users {
-                    auth.users.push(read_user(user, ignored)?);
-                }
-            }
+            "users" | "nkeys" => auth.users.extend(read_users(key, value, ignored)?),
             _ => ignored.push(format!("{block}.{key}")),
         }
     }
@@ -341,19 +378,43 @@ fn read_auth(
     Ok(auth)
 }
 
+/// A list of users, as in `authorization` and `accounts`
+pub(crate) fn read_users(
+    key: &str,
+    value: &Value,
+    ignored: &mut Vec<String>,
+) -> Result<Vec<UserConfig>, ConfigError> {
+    let Value::List(users) = value else {
+        return Err(invalid(key, value));
+    };
+    users.iter().map(|user| read_user(user, ignored)).collect()
+}
+
 fn read_user(value: &Value, ignored: &mut Vec<String>) -> Result<UserConfig, ConfigError> {
     let mut user = UserConfig {
         name: String::new(),
         password: None,
+        nkey: None,
         permissions: Permissions::default(),
     };
     for (key, value) in map("users", value)? {
         match key.as_str() {
             "user" | "username" => user.name = scalar(key, value)?.to_string(),
             "password" | "pass" => user.password = Some(scalar(key, value)?.to_string()),
+            "nkey" => user.nkey = Some(scalar(key, value)?.to_string()),
             "permissions" => user.permissions = read_permissions(key, value, ignored)?,
             _ => ignored.push(format!("authorization.users.{key}")),
         }
+    }
+    if let Some(nkey) = &user.nkey {
+        if !user.name.is_empty() || user.password.is_some() {
+            return Err(ConfigError::InvalidValue {
+                key: "nkey".into(),
+                line: 0,
+                value: format!("{nkey} (an NKEY user has no user name or password)"),
+            });
+        }
+        user.name = nkey.clone();
     }
     if user.name.is_empty() {
         return Err(ConfigError::Missing {
@@ -374,8 +435,16 @@ fn read_permissions(
         match key.as_str() {
             "publish" | "pub" => permissions.publish = read_rules(key, value)?,
             "subscribe" | "sub" => permissions.subscribe = read_rules(key, value)?,
+            "allow_responses" | "allow_response" => {
+                permissions.responses = crate::auth::config::read_responses(key, value)?
+            }
             _ => ignored.push(format!("permissions.{key}")),
         }
+    }
+    // As nats-server: with allow_responses, a user without publish
+    // permissions may publish responses only
+    if permissions.responses.is_some() && permissions.publish.allow.is_none() {
+        permissions.publish.allow = Some(Vec::new());
     }
     Ok(permissions)
 }
@@ -401,7 +470,7 @@ fn read_rules(key: &str, value: &Value) -> Result<Rules, ConfigError> {
     }
 }
 
-fn subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
     match value {
         Value::Scalar(s, _) => Ok(vec![s.clone()]),
         Value::List(items) => items
@@ -412,7 +481,7 @@ fn subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
     }
 }
 
-fn map<'a>(key: &str, value: &'a Value) -> Result<&'a [(String, Value)], ConfigError> {
+pub(crate) fn map<'a>(key: &str, value: &'a Value) -> Result<&'a [(String, Value)], ConfigError> {
     match value {
         Value::Map(entries) => Ok(entries),
         _ => Err(ConfigError::NotABlock {
@@ -421,19 +490,19 @@ fn map<'a>(key: &str, value: &'a Value) -> Result<&'a [(String, Value)], ConfigE
     }
 }
 
-fn scalar<'a>(key: &str, value: &'a Value) -> Result<&'a str, ConfigError> {
+pub(crate) fn scalar<'a>(key: &str, value: &'a Value) -> Result<&'a str, ConfigError> {
     match value {
         Value::Scalar(s, _) => Ok(s),
         _ => Err(invalid(key, value)),
     }
 }
 
-fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T, ConfigError> {
+pub(crate) fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T, ConfigError> {
     scalar(key, value)?.parse().map_err(|_| invalid(key, value))
 }
 
 /// A number of seconds (`2`, `0.5`) or a duration (`500ms`, `2s`)
-fn seconds(key: &str, value: &Value) -> Result<Duration, ConfigError> {
+pub(crate) fn seconds(key: &str, value: &Value) -> Result<Duration, ConfigError> {
     let text = scalar(key, value)?;
     if let Ok(n) = text.parse::<f64>() {
         if n >= 0.0 && n.is_finite() {
@@ -452,7 +521,7 @@ fn host_port(key: &str, value: &Value) -> Result<(String, u16), ConfigError> {
     Ok((h.to_string(), p.parse().map_err(|_| invalid(key, value))?))
 }
 
-fn invalid(key: &str, value: &Value) -> ConfigError {
+pub(crate) fn invalid(key: &str, value: &Value) -> ConfigError {
     ConfigError::InvalidValue {
         key: key.to_string(),
         line: value.line(),
@@ -633,6 +702,7 @@ mod tests {
                     UserConfig {
                         name: "device".into(),
                         password: Some("d".into()),
+                        nkey: None,
                         permissions: Permissions {
                             publish: Rules {
                                 allow: Some(vec!["te.>".into()]),
@@ -642,16 +712,19 @@ mod tests {
                                 allow: Some(vec!["te".into(), "te.>".into()]),
                                 deny: vec![],
                             },
+                            responses: None,
                         },
                     },
                     UserConfig {
                         name: "CN=mapper".into(),
                         password: None,
+                        nkey: None,
                         permissions: Permissions::default(),
                     },
                 ],
                 token: Some("t0ken".into()),
                 timeout: Duration::from_secs(3),
+                password_file: None,
             })
         );
         assert_eq!(config.no_auth_user.as_deref(), Some("device"));

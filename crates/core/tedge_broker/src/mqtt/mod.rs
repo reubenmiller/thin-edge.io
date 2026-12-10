@@ -631,6 +631,7 @@ impl Mqtt {
             password,
             token: password.filter(|_| connect.username.is_none()),
             certificate: &certificate,
+            ..Credentials::default()
         };
         let user = match auth.authenticate(&creds) {
             Ok(user) => user,
