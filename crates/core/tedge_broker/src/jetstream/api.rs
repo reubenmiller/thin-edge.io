@@ -509,6 +509,14 @@ pub(crate) struct PullRequest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub(crate) struct StreamInfoRequest {
+    /// Count the messages of each subject matching this
+    pub subjects_filter: Option<String>,
+    pub offset: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub(crate) struct PauseRequest {
     pub pause_until: Option<String>,
 }
@@ -519,6 +527,38 @@ pub(crate) struct MsgGetRequest {
     pub seq: u64,
     pub last_by_subj: Option<String>,
     pub next_by_subj: Option<String>,
+    /// Direct get only: up to this many messages, then `204 EOB`
+    pub batch: u64,
+    /// Direct get only: the newest message of each subject matching these
+    pub multi_last: Vec<String>,
+    /// Direct get only: `multi_last` up to this sequence
+    pub up_to_seq: u64,
+    /// Direct get only: start at the first message at or after this time
+    pub start_time: Option<String>,
+}
+
+impl MsgGetRequest {
+    /// Asks for nothing at all
+    pub fn is_empty(&self) -> bool {
+        self.seq == 0
+            && self.last_by_subj.is_none()
+            && self.next_by_subj.is_none()
+            && self.multi_last.is_empty()
+            && self.start_time.is_none()
+    }
+
+    /// Asks for one message, by sequence, last or next by subject
+    pub fn is_single(&self) -> bool {
+        let one_way = match (
+            &self.last_by_subj,
+            self.seq > 0 || self.next_by_subj.is_some(),
+        ) {
+            (Some(_), true) => false,
+            (Some(_), false) => true,
+            (None, ok) => ok,
+        };
+        one_way && self.batch == 0 && self.multi_last.is_empty() && self.start_time.is_none()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

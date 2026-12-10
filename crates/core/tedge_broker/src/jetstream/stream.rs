@@ -491,6 +491,25 @@ impl Stream {
         Ok(found)
     }
 
+    /// Newest message on a subject matching `filter`, which may hold wildcards
+    pub fn last_matching(&mut self, filter: &[u8]) -> Result<Option<StoredMessage>, ApiError> {
+        let wildcard = filter.split(|b| *b == b'.').any(|t| t == b"*" || t == b">");
+        if !wildcard {
+            return self.last_for_subject(filter);
+        }
+        let state = self.store.state();
+        let mut seq = state.last_seq;
+        while seq >= state.first_seq && seq > 0 {
+            if let Some(msg) = self.store.get(seq)? {
+                if subject_matches(filter, &msg.subject) {
+                    return Ok(Some(msg));
+                }
+            }
+            seq -= 1;
+        }
+        Ok(None)
+    }
+
     /// First stored message at or after `seq` on a subject matching `filter`
     pub fn next_for_subject(
         &mut self,
@@ -833,6 +852,21 @@ impl Stream {
         Ok(())
     }
 
+    /// Stored messages per subject matching `filter`, sorted by subject
+    pub fn subject_counts(&mut self, filter: &[u8]) -> Result<BTreeMap<String, u64>, ApiError> {
+        let mut counts = BTreeMap::new();
+        let mut seq = 0;
+        while let Some(msg) = self.store.next_from(seq + 1)? {
+            seq = msg.seq;
+            if subject_matches(filter, &msg.subject) {
+                *counts
+                    .entry(String::from_utf8_lossy(&msg.subject).into_owned())
+                    .or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
     pub fn info(&mut self) -> Result<Value, ApiError> {
         let state = self.store.state();
         let first_ts = self.store.next_from(state.first_seq)?.map(|m| m.timestamp);
@@ -848,6 +882,7 @@ impl Stream {
                 "last_seq": state.last_seq,
                 "last_ts": rfc3339(last_ts.unwrap_or(i64::MIN)),
                 "num_subjects": self.last_by_subject.len(),
+                "num_deleted": self.store.num_deleted(),
                 "consumer_count": self.consumers.len(),
             },
             "ts": rfc3339(now_nanos()),

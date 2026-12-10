@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -728,5 +729,158 @@ func TestJSAdv_PushConsumerWithFlowControl(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("received %d of %d messages", i, total)
 		}
+	}
+}
+
+// directGet sends a direct get request and collects the replies up to the
+// first status.
+func directGet(t *testing.T, nc *nats.Conn, subject, request string) []*nats.Msg {
+	t.Helper()
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if err := nc.PublishRequest(subject, inbox, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	var out []*nats.Msg
+	for {
+		m, err := sub.NextMsg(2 * time.Second)
+		if err != nil {
+			t.Fatalf("%s %s: after %d replies: %v", subject, request, len(out), err)
+		}
+		out = append(out, m)
+		// A single message has no Nats-Num-Pending; a batch ends with a status.
+		if m.Header.Get("Status") != "" || m.Header.Get("Nats-Num-Pending") == "" {
+			return out
+		}
+	}
+}
+
+func TestJSAdv_DirectGetBatches(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("DG")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name + ".>"}, AllowDirect: true})
+	for i, s := range []string{"a", "b", "a", "c"} {
+		if _, err := js.Publish(ctx, name+"."+s, []byte(fmt.Sprint(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api := "$JS.API.DIRECT.GET." + name
+	summary := func(msgs []*nats.Msg) []string {
+		var out []string
+		for _, m := range msgs {
+			if st := status(m); st != "" {
+				line := st
+				for _, h := range []string{"Nats-Num-Pending", "Nats-Last-Sequence", "Nats-UpTo-Sequence"} {
+					if v := m.Header.Get(h); v != "" {
+						line += " " + h + "=" + v
+					}
+				}
+				out = append(out, line)
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s %s pending=%s last=%s", m.Header.Get("Nats-Sequence"),
+				m.Header.Get("Nats-Subject"), m.Header.Get("Nats-Num-Pending"), m.Header.Get("Nats-Last-Sequence")))
+		}
+		return out
+	}
+	cases := []struct {
+		request string
+		want    []string
+	}{
+		{fmt.Sprintf(`{"next_by_subj":"%s.a","batch":5}`, name), []string{
+			fmt.Sprintf("1 %s.a pending=1 last=0", name),
+			fmt.Sprintf("3 %s.a pending=0 last=1", name),
+			"204 EOB Nats-Num-Pending=0 Nats-Last-Sequence=3",
+		}},
+		{`{"seq":2,"batch":2}`, []string{
+			fmt.Sprintf("2 %s.b pending=2 last=0", name),
+			fmt.Sprintf("3 %s.a pending=1 last=2", name),
+			"204 EOB Nats-Num-Pending=1 Nats-Last-Sequence=3",
+		}},
+		{fmt.Sprintf(`{"multi_last":["%[1]s.a","%[1]s.b"],"up_to_seq":2}`, name), []string{
+			fmt.Sprintf("1 %s.a pending=1 last=0", name),
+			fmt.Sprintf("2 %s.b pending=0 last=1", name),
+			"204 EOB Nats-Num-Pending=0 Nats-Last-Sequence=2 Nats-UpTo-Sequence=2",
+		}},
+		{fmt.Sprintf(`{"last_by_subj":"%s.*"}`, name), []string{fmt.Sprintf("4 %s.c pending= last=", name)}},
+		{`{"seq":99,"batch":2}`, []string{"404 Message Not Found"}},
+		{``, []string{"408 Empty Request"}},
+		{`{}`, []string{"408 Empty Request"}},
+		{`not json`, []string{"408 Malformed Request"}},
+	}
+	for _, tc := range cases {
+		got := summary(directGet(t, nc, api, tc.request))
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("direct get %s:\n got %q\nwant %q", tc.request, got, tc.want)
+		}
+	}
+
+	// Without allow_direct nobody answers.
+	other := uniq("NODG")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: other, Subjects: []string{other}})
+	if _, err := nc.Request("$JS.API.DIRECT.GET."+other, []byte(`{"seq":1}`), time.Second); !errors.Is(err, nats.ErrNoResponders) {
+		t.Errorf("direct get without allow_direct: %v", err)
+	}
+}
+
+func TestJSAdv_MsgGetAndDeleteErrors(t *testing.T) {
+	requireTier(t, "js-advanced")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("MG")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name + ".>"}})
+	publishN(t, js, name+".a", 3)
+	if _, err := s.GetLastMsgForSubject(ctx, name+".*"); err != nil {
+		t.Errorf("last message of a wildcard subject: %v", err)
+	}
+	request := func(api, body string) map[string]any {
+		t.Helper()
+		m, err := nc.Request(fmt.Sprintf("$JS.API.STREAM.MSG.%s.%s", api, name), []byte(body), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply map[string]any
+		if err := json.Unmarshal(m.Data, &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	errCode := func(reply map[string]any) float64 {
+		e, _ := reply["error"].(map[string]any)
+		code, _ := e["err_code"].(float64)
+		return code
+	}
+	for _, tc := range []struct {
+		api, body string
+		want      float64
+	}{
+		{"GET", `{}`, 10003},
+		{"GET", fmt.Sprintf(`{"seq":1,"last_by_subj":"%s.a"}`, name), 10003},
+		{"GET", `{"seq":99}`, 10037},
+		{"DELETE", `{}`, 10003},
+	} {
+		if got := errCode(request(tc.api, tc.body)); got != tc.want {
+			t.Errorf("%s %s: err_code %v, want %v", tc.api, tc.body, got, tc.want)
+		}
+	}
+	if err := s.DeleteMsg(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := errCode(request("DELETE", `{"seq":2}`)); got != 10043 {
+		t.Errorf("delete a deleted message: err_code %v", got)
+	}
+	info, err := s.Info(ctx)
+	if err != nil || info.State.NumDeleted != 1 {
+		t.Fatalf("num_deleted: %+v %v", info.State, err)
+	}
+	info, err = s.Info(ctx, jetstream.WithSubjectFilter(">"))
+	if err != nil || info.State.Subjects[name+".a"] != 2 {
+		t.Fatalf("subjects: %+v %v", info.State.Subjects, err)
 	}
 }
