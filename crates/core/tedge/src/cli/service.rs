@@ -713,7 +713,9 @@ disable = ["/bin/true", "{}"]
 
         let mut cmd = command("start", "nodered", "container");
         cmd.plugin_paths = vec![dir.path().to_path_buf()];
-        cmd.graceful_timeout = Duration::from_secs(1);
+        // Long enough for the plugin to have ignored SIGTERM when it is sent, even
+        // on a loaded machine (where starting a new script can take a second)
+        cmd.graceful_timeout = Duration::from_secs(3);
         cmd.forceful_timeout = Duration::from_millis(200);
 
         let err = tokio::time::timeout(Duration::from_secs(10), cmd.run(&config))
@@ -725,7 +727,7 @@ disable = ["/bin/true", "{}"]
         assert_eq!(
             err.to_string(),
             format!(
-                "The service plugin {plugin} did not complete within 1s and did not stop within 200ms after SIGTERM, so it was killed with SIGKILL"
+                "The service plugin {plugin} did not complete within 3s and did not stop within 200ms after SIGTERM, so it was killed with SIGKILL"
             )
         );
     }
