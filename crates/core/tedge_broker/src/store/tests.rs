@@ -452,6 +452,65 @@ fn limits_skip_gaps_between_segments() {
     assert_eq!(payloads(&mut store), Vec::<String>::new());
 }
 
+fn write_segment_at(t: &TestStore, first_seq: &str, payloads: &[&str], ts: i64) {
+    std::fs::create_dir_all(&t.path).unwrap();
+    let mut data = Vec::new();
+    for (i, p) in payloads.iter().enumerate() {
+        record::encode(
+            &mut data,
+            &Record::Message {
+                ts_delta: if i == 0 { ts } else { 0 },
+                subject: b"s",
+                headers: None,
+                payload: p.as_bytes(),
+            },
+        );
+    }
+    std::fs::write(t.path.join(format!("{first_seq}{SEGMENT_SUFFIX}")), data).unwrap();
+}
+
+#[test]
+fn age_limits_keep_unexpired_messages_after_a_gap() {
+    let t = TestStore::new();
+    let now = now_nanos();
+    write_segment_at(&t, "00000000000000000001", &["a"], now);
+    write_segment_at(&t, "00000000000000000005", &["b", "c"], now);
+    // The purge ends in the gap, with fresh messages after it.
+    std::fs::write(t.path.join(HEAD_FILE), "{\"first_seq\":3}").unwrap();
+    let config = StoreConfig {
+        max_age: Some(std::time::Duration::from_secs(3600)),
+        ..StoreConfig::default()
+    };
+    let mut store = t.open(config);
+    assert_eq!(store.state().msgs, 2);
+    assert_eq!(payloads(&mut store), vec!["b", "c"]);
+    store.expire(now).unwrap();
+    assert_eq!(store.state().msgs, 2);
+    assert_eq!(store.state().first_seq, 5);
+    assert_eq!(payloads(&mut store), vec!["b", "c"]);
+    // Once old enough they go
+    store.expire(now + 3_601_000_000_000).unwrap();
+    assert_eq!(store.state().msgs, 0);
+}
+
+#[test]
+fn age_limits_keep_unexpired_messages_after_a_deleted_gap() {
+    let t = TestStore::new();
+    let now = now_nanos();
+    write_segment_at(&t, "00000000000000000001", &["a", "x"], now);
+    write_segment_at(&t, "00000000000000000005", &["b"], now);
+    let config = StoreConfig {
+        max_age: Some(std::time::Duration::from_secs(3600)),
+        ..StoreConfig::default()
+    };
+    let mut store = t.open(config);
+    store.delete(2).unwrap();
+    store.delete(1).unwrap();
+    store.expire(now).unwrap();
+    assert_eq!(store.state().msgs, 1);
+    assert_eq!(payloads(&mut store), vec!["b"]);
+}
+
 #[test]
 fn appends_fail_once_sequence_numbers_run_out() {
     let t = TestStore::new();

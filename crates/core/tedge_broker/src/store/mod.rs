@@ -765,8 +765,12 @@ impl StreamStore {
         while self.msgs > 0 && self.first_seq <= self.last_seq {
             let seq = self.first_live_seq();
             let Some(i) = self.segment_of(seq) else {
-                // Between segments, in a damaged store: skipped by remove_first
-                self.remove_first()?;
+                // Between segments, in a damaged store: nothing is stored
+                // there, so move past the gap without removing a message.
+                while self.deleted.remove(&self.first_seq) {
+                    self.first_seq += 1;
+                }
+                self.first_seq = self.next_segment_start(seq).min(self.last_seq + 1);
                 continue;
             };
             if self.entry(i, seq)?.ts >= cutoff {
