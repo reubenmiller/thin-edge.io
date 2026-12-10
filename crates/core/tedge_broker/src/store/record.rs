@@ -92,7 +92,10 @@ pub(crate) fn decode(buf: &[u8]) -> Decoded<'_> {
     if len < 5 {
         return Decoded::Corrupt;
     }
-    let total = prefix + len;
+    // A damaged length can claim more than any buffer holds
+    let Some(total) = prefix.checked_add(len) else {
+        return Decoded::Corrupt;
+    };
     let Some(record) = buf.get(prefix..total) else {
         return Decoded::Incomplete;
     };
@@ -219,6 +222,14 @@ mod tests {
         for cut in 0..buf.len() {
             assert_eq!(decode(&buf[..cut]), Decoded::Incomplete, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn a_length_beyond_any_buffer_is_corrupt() {
+        let mut buf = Vec::new();
+        put_varint(&mut buf, u64::MAX);
+        buf.extend_from_slice(b"rest");
+        assert!(matches!(decode(&buf), Decoded::Corrupt));
     }
 
     #[test]
