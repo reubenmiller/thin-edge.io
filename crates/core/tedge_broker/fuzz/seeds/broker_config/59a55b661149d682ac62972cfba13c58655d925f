@@ -1,0 +1,8 @@
+tls {
+  cert_file: : true
+  timeout: 0.58}
+authorization {
+  timeout:tD {
+  port: 1883
+  tls { c: a, key_file: betc/tedge/servefile: password: secret, permissions: {pub: "x", sub: ['y']} }
+}

@@ -1,0 +1,12 @@
+tls {
+  cert_file: "/"
+  key_file: "/etc/tedge/server.key"
+  ca_: b }
+  authorization { user: alice, password: seation {
+  port: 0941 ca_: b }
+  authorization { user: alice, password: seation {
+  port: 0941
+  user: alice, password: seation {
+  port: 0941 ca_: b }
+  authorization { user: aliecret, permissions: {pons: {pub: "x", sub: ['y']} }
+}

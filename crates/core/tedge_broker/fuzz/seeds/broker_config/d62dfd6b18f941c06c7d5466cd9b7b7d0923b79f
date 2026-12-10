@@ -1,0 +1,16 @@
+tls {
+  cert_file: "/etc/tedge/server.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_file[
+    {user: "CN=tedge-agent"}
+    {user: device, passr: "CN=tedge-agent"}
+    {user: devird:b#c", permisions: {
+  h: {allow: ["te.>"], deny: ["te.device.main.service.>"]}
+      subscribe8 ["te",e.>", "_INBOX.>"]
+    }}
+  ]
+}no_auth_user: d
+ceemvqtit {
+  port: 3766
+  tls { cert_file: a, keyssw	ord: secret, permissions: {pub: "x", sub: ['y']} }
+}

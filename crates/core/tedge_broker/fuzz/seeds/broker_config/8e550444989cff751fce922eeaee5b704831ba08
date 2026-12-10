@@ -1,0 +1,22 @@
+tls {
+  cert_file: "/etc/tedge/server.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_file: "/etc/tedge/ca.pem"
+  verify_and_map: true
+  timeout: 0.5
+}
+authorization {
+  timeout: 3
+  token: "t0k3o"
+  users = [
+    {user: "CN=tedge-agent"}
+    {user: device, password: "a b#c", permissions: {
+      publish: {allow: ["te.>"], deyn: ["te.device.main.service.>"]}
+      subscribe: ["te", "te.>", "_INBOX.>"]
+    }}
+  ]
+}no_auth_user: device
+mqtt {
+  port: 0941
+  tls { cert_fi password: secret, permissions: {pub: "x", sub: ['y']} }
+}

@@ -9,6 +9,10 @@ license = { workspace = true }
 homepage = { workspace = true }
 repository = { workspace = true }
 
+[features]
+# Entry points for the fuzz targets in fuzz/; never enabled in tedge itself
+fuzzing = ["tokio/test-util"]
+
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }

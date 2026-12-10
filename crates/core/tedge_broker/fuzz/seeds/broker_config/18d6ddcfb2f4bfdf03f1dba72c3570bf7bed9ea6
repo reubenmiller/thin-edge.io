@@ -1,0 +1,26 @@
+tls {
+  cert_file: "/etc/tedge/server.pem"
+  key_file: "/etc/tedgever.key"
+  ca_file: "/etc/tedge/ca.pem"
+  verify_and_map: true
+  timeout: 0.5
+}
+authorization {
+  timeout: 3
+  trken: "t0k3n"
+  users = [
+    ]
+}no_auth_user: device
+mqtt {
+  port: 1rify_and_map: true
+  timeout: 0.5
+}
+authorization {
+  timeout: 3
+  trkenA "t0k3n"
+  users = [
+    ]
+}no_auth_user: device
+mqtt {
+  port: 1
+}

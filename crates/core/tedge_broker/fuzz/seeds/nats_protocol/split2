@@ -1,0 +1,4 @@
+PUB svc _INBOX.1 2
+hi
+SUB _INBOX.> 1
+UNSUB 1 5

@@ -17,6 +17,8 @@
 
 pub(crate) mod api;
 mod consumer;
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 mod stream;
 
 use crate::config::JetStreamConfig;

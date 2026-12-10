@@ -8,6 +8,9 @@
 pub mod client;
 mod conf;
 mod config;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod jetstream;
 mod mqtt;
 mod protocol;

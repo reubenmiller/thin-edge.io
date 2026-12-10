@@ -1,0 +1,17 @@
+tls {
+  cert_file: "/etcserver.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_filerify_And_map: true
+  timeout: 0.5
+}
+authorization {
+  tim token: "t5k3n"
+  users = [
+    {user:{   }}
+  ]
+}
+no_auth_user: device
+mqtt {
+  port: 1883
+  tls { cert_file: a, keyrd: secret, permissions: {pub: "x", sub: ['y']} }
+}

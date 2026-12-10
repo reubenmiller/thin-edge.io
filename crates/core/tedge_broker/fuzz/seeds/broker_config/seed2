@@ -1,0 +1,5 @@
+# comment
+port = 4222; host 0.0.0.0
+jetstream: enabled
+url: nats://host:4222 // trailing
+jetstream { sync: 500ms }

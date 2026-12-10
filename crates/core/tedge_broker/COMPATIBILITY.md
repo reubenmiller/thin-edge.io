@@ -37,6 +37,7 @@ until it lands, treat it as not supported.
 | Headers (`HPUB`, `HMSG`) | supported | tier `core` |
 | `max_payload` | supported | default 1 MiB, as nats-server |
 | Slow consumer handling | supported | a client whose outbound queue fills is disconnected with `-ERR 'Slow Consumer'` |
+| Malformed or hostile input | supported | the client gets nats-server's `-ERR` and loses only its own connection; tier `robust`, and the fuzz targets below |
 | Lame duck mode, `connect_urls` | not supported | single server; clients reconnect after a restart |
 | Monitoring endpoints (`/varz`, `/connz`, ...) | not supported | |
 | `$SYS` system account events | not supported | |
@@ -106,6 +107,7 @@ until it lands, treat it as not supported.
 | MQTT over websockets | in progress | |
 | Bridges to other MQTT brokers | not supported | use the thin-edge.io built-in bridge (`mqtt.bridge.built_in`) |
 | `$SYS` topics | not supported | |
+| Malformed or unfinished packets | supported | the client is disconnected without a reply, as mosquitto does; tier `mqtt-robust` |
 
 ## Server topologies
 
@@ -144,6 +146,11 @@ relaxes those checks for the reference only (`knownDeviation` in the suite):
   versions, so a behaviour change upstream shows up as a red run.
 - **Client updates.** Dependabot proposes new nats.go and Paho versions for the
   suite as pull requests, which the workflow tests.
+- **Fuzzing.** Every parser of untrusted input (the NATS and MQTT protocols,
+  the configuration file, TLS files and certificates, the JetStream API, the
+  MQTT topic mapping, and the store and MQTT state files) has a cargo-fuzz
+  target in `crates/core/tedge_broker/fuzz`. The `broker-fuzz` workflow
+  runs each one nightly and keeps the crashing input as an artifact.
 - **System tests.** The Robot Framework system tests can run the core suites
   against a device running `tedge run all` with `broker.enable` (manual runs of
   `build-workflow` with `system_test_setup: tedge-broker`), see

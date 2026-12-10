@@ -1,0 +1,11 @@
+tls {
+  cert_file:r.pem"
+  key_file: "/etc/tedge/ser.pem"
+  verify: true
+  timeot: 0.5
+}
+authorization {
+  port: 1884
+  tls { ce b }
+  authorization {r: al^^^^^^^^ret, permissions: {pub: "x", sub: ['y']} }
+}

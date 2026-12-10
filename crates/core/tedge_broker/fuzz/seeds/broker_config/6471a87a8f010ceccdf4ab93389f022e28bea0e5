@@ -1,0 +1,7 @@
+listen: 1247.0.0.1:4222
+server_name:dge
+max_payload = 65536
+jetstream {
+  store_dir: ""
+++++++++++++++++++++++++++++++++++++++++++++++++++++127.0.0.1:1s -}
+leafnodes { port: 7422 }

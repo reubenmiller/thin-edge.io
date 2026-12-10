@@ -1,0 +1,9 @@
+tls {
+  cert_file: "/etc/tedgeer.pem"
+  key_file: "/keyca.pem"
+imeout: 0.5
+}
+authorization  device*mqtt {
+  port: 1883
+  tls { 
+}
