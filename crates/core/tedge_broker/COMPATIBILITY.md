@@ -11,10 +11,10 @@ What clients can expect from `tedge-broker` compared with
 | NATS client protocol | as nats-server; `INFO` reports `version` **2.11.0** (`COMPATIBLE_NATS_VERSION` in `src/server.rs`), `proto` 1, `headers` true |
 | JetStream API | API level **1** (`$JS.API.INFO` reports `api.level: 1`, the level of nats-server 2.11), file storage only, single server |
 | Reference nats-server | behaviour is tested against nats-server **2.15.3**, and weekly against the latest release |
-| MQTT | **3.1.1** (protocol level 4) and **3.1** (level 3); MQTT 5 is in progress |
-| Reference MQTT broker | mosquitto from Ubuntu 24.04 (2.0.x) for MQTT 3.1.1 behaviour; nats-server for the MQTT/NATS mapping |
+| MQTT | **5.0** (protocol level 5), **3.1.1** (level 4) and **3.1** (level 3), on the same listeners and sessions |
+| Reference MQTT broker | mosquitto from Ubuntu 24.04 (2.0.x) for MQTT 3.1.1 and MQTT 5 behaviour (nats-server has no MQTT 5); nats-server for the MQTT/NATS mapping |
 | Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); keys that are not read are logged and ignored |
-| Clients | tested with the official clients: nats.go (and so the `nats` CLI) and Eclipse Paho Go; other official NATS clients choose the same API variants from the reported server version |
+| Clients | tested with the official clients: nats.go (and so the `nats` CLI), Eclipse Paho Go (MQTT 3.1.1) and Eclipse paho.golang (MQTT 5); other official NATS clients choose the same API variants from the reported server version |
 
 The server version tells client libraries which API variants they can use, so
 tedge-broker reports the oldest nats-server version whose client-visible
@@ -100,15 +100,29 @@ until it lands, treat it as not supported.
 | Retained messages | supported | survive a crash once acknowledged; tier `mqtt-restart` |
 | Last will | supported | |
 | Persistent sessions (`clean session` 0), session takeover | supported | queued QoS 1/2 messages survive a crash; tier `mqtt-restart` |
-| Keep alive | supported | |
+| Keep alive | supported | `max_keepalive` in the `mqtt` block, as mosquitto's: MQTT 5 clients get it as Server Keep Alive, MQTT 3.1.1 clients asking for more are refused; tier `mqtt5` |
 | Flow control towards slow subscribers | supported | the publisher is slowed instead of losing QoS 1 messages; tier `mqtt-flow` (mosquitto drops beyond `max_queued_messages`) |
 | MQTT and NATS sharing one namespace (`a/b` = `a.b`) | supported | mapping as nats-server; tier `interop` |
 | Streams storing MQTT publishes, PUBACK after storage | supported | tier `interop`, `mqtt-restart` |
-| Maximum packet size | supported | 256 MiB, as mosquitto |
+| Maximum packet size | supported | 256 MiB, as mosquitto; with a smaller `max_payload` the limit is `max_payload` + 64 KiB, sent to MQTT 5 clients in CONNACK. Messages larger than an MQTT 5 client's own Maximum Packet Size are not sent to it; tier `mqtt5` |
 | Topic levels `*` or `>` | not supported | refused, as in nats-server, since they are NATS wildcards |
-| MQTT 5 | in progress | |
 | MQTT over websockets | supported | on the NATS `websocket` listener (`/mqtt`, as nats-server), or on its own listener for any path with subprotocol `mqtt` or `mqttv3.1`, as mosquitto (`mqtt { websocket { } }`, or `broker.mqtt.websocket.*` in tedge.toml); ws and wss. Clients log in with the MQTT listener's users and passwords; a client certificate is never mapped to a user, even with `mqtt.tls` `verify_and_map`, where nats-server maps it whichever CA signed it. Tier `websocket` |
 | mosquitto password files (`password_file`) | supported | in an `authorization` block, e.g. `mqtt { authorization { password_file: ... } }`; `$7$` (PBKDF2-SHA512) and `$6$` hashes from `mosquitto_passwd`, and bcrypt; `argon2id` is refused at start; tier `mqtt-passwd` |
+| MQTT 5 | supported | tier `mqtt5`, against mosquitto; the rows below |
+| MQTT 5 properties: user properties, content type, payload format indicator, response topic, correlation data | supported | passed on unchanged, also through retained messages and session queues, across a restart and a crash |
+| MQTT 5 reason codes on every ack, server DISCONNECT with a reason | supported | PUBACK 0x10 without subscribers, 0x87 not authorized, 0x97 when a stream that discards new messages is full, 0x80 for other stream errors; DISCONNECT 0x8E (taken over), 0x8D (keep alive), 0x8B (shutting down), 0x81/0x82 (malformed, protocol error), 0x94 (topic alias), 0x95 (packet too large) |
+| MQTT 5 session expiry interval, Clean Start, DISCONNECT changing the interval | supported | expiring sessions end that long after a restart too |
+| MQTT 5 message expiry interval | supported | expired messages are dropped from queues and retained messages; subscribers get what is left of the interval |
+| MQTT 5 topic aliases | supported | from the client: up to 10 (`Topic Alias Maximum`, as mosquitto); to the client: up to its maximum, at most 10, for topics longer than 4 bytes |
+| MQTT 5 Receive Maximum, Maximum Packet Size | supported | the broker sends a client at most its Receive Maximum (and at most 20) QoS 1/2 messages at a time; it sets no Receive Maximum of its own (65,535) |
+| MQTT 5 subscription options: No Local, Retain As Published, Retain Handling | supported | |
+| MQTT 5 subscription identifiers | supported | a message matching several subscriptions of a client is sent once per subscription, each with its identifier |
+| Shared subscriptions (`$share/<group>/<filter>`) | supported | for MQTT 5 and, as mosquitto allows, MQTT 3.1.1 clients; each message goes to one member, chosen at random; no retained messages. It is a NATS queue group named `$share/<group>/<filter>`, which NATS clients can join |
+| MQTT 5 will delay interval, will properties | supported | a delayed will is sent when the delay or the session ends, unless the client comes back; a delayed will pending when the broker stops is not sent |
+| MQTT 5 assigned client identifier | supported | for an empty client id, also without Clean Start |
+| MQTT 5 enhanced authentication (AUTH) | not supported | CONNACK 0x8C (bad authentication method), as mosquitto without an authentication plugin |
+| MQTT 5 request/response information, server reference | not supported | optional in MQTT 5; not sent |
+| MQTT 5 properties for NATS clients | supported | user properties are NATS headers (and back), the response topic is the reply subject, so MQTT 5 and NATS clients can answer each other's requests; other properties use `Nmqtt-` headers (see `src/mqtt/meta.rs`). A user property such as `Nats-Msg-Id` reaches JetStream as that header |
 | Bridges to other MQTT brokers | not supported | use the thin-edge.io built-in bridge (`mqtt.bridge.built_in`) |
 | `$SYS` topics | not supported | |
 | Malformed or unfinished packets | supported | the client is disconnected without a reply, as mosquitto does; tier `mqtt-robust` |
@@ -133,6 +147,17 @@ relaxes those checks for the reference only (`knownDeviation` in the suite):
   can bring it back.
 - A slow MQTT subscriber slows the publisher down rather than losing QoS 1
   messages; mosquitto drops them beyond `max_queued_messages`.
+- MQTT 5 sessions, with their subscription options and identifiers, and the
+  properties of queued and retained messages survive a crash; mosquitto saves
+  them only on autosave or shutdown, and only for sessions that did not
+  connect with Clean Start.
+
+Where MQTT 5 lets a broker choose, tedge-broker follows the specification and
+the suite accepts either: DISCONNECT 0x94 for a topic alias of 0 (mosquitto
+0x82), PUBCOMP 0x92 for an unknown packet id (mosquitto 0x00), and a will
+keeps its content type (mosquitto 2.1 drops it). Like mosquitto, it does not
+check that a payload marked as UTF-8 is UTF-8, and does not disconnect a
+client that sends more QoS 2 messages at once than its Receive Maximum.
 
 ## How compatibility is kept
 

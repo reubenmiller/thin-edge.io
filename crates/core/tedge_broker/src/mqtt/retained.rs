@@ -1,13 +1,17 @@
 //! Retained MQTT messages: in memory, and with persistence in a [Journal]
 //!
-//! Setting a retained message appends a record (NATS subject → QoS and
-//! payload) and deletes the record it replaces; clearing one deletes its
+//! Setting a retained message appends a record (NATS subject → QoS,
+//! MQTT 5 properties and payload) and deletes the record it replaces; clearing one deletes its
 //! record. The publisher's PUBACK waits until these writes are committed.
 //!
 //! The journal keeps the log compact (see [super::journal]).
 
+use super::journal::get_optional;
+use super::journal::put_optional;
+use super::journal::Extra;
 use super::journal::Journal;
 use crate::store::StoreError;
+use bytes::Buf;
 use bytes::Bytes;
 use camino::Utf8Path;
 use std::collections::BTreeMap;
@@ -18,6 +22,8 @@ use tracing::error;
 pub(crate) struct Retained {
     pub payload: Bytes,
     pub qos: u8,
+    /// MQTT 5 properties (headers) and response topic (reply subject)
+    pub extra: Option<Box<Extra>>,
     /// Sequence its record is known by in the log, or 0
     seq: u64,
 }
@@ -38,14 +44,9 @@ impl RetainedStore {
             ..RetainedStore::default()
         };
         for record in records {
-            let Some((&qos, payload)) = record.payload.split_first() else {
+            let Some(retained) = decode(record.seq, record.payload) else {
                 store.remove_record(record.seq);
                 continue;
-            };
-            let retained = Retained {
-                payload: record.payload.slice(record.payload.len() - payload.len()..),
-                qos,
-                seq: record.seq,
             };
             // A crash between writing a record and deleting the one it
             // replaces leaves both: the newer one wins.
@@ -62,12 +63,19 @@ impl RetainedStore {
     }
 
     /// Sets the retained message for a subject; an empty payload clears it
-    pub fn set(&mut self, subject: Bytes, payload: Bytes, qos: u8) {
+    pub fn set(&mut self, subject: Bytes, payload: Bytes, qos: u8, extra: Option<Box<Extra>>) {
         let old = self.messages.remove(&subject);
         if !payload.is_empty() {
-            let seq = self.append(&subject, qos, &payload);
-            self.messages
-                .insert(subject, Retained { payload, qos, seq });
+            let seq = self.append(&subject, qos, &payload, extra.as_deref());
+            self.messages.insert(
+                subject,
+                Retained {
+                    payload,
+                    qos,
+                    extra,
+                    seq,
+                },
+            );
         }
         // Deleted after the new record is written, so a crash in between
         // keeps one of the two.
@@ -80,6 +88,13 @@ impl RetainedStore {
         self.messages.iter()
     }
 
+    /// Removes the retained message of a subject, as an empty payload would
+    pub fn remove(&mut self, subject: &[u8]) {
+        if let Some(old) = self.messages.remove(subject) {
+            self.remove_record(old.seq);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.messages.len()
     }
@@ -88,12 +103,19 @@ impl RetainedStore {
         self.messages.is_empty()
     }
 
-    fn append(&self, subject: &[u8], qos: u8, payload: &[u8]) -> u64 {
+    fn append(&self, subject: &[u8], qos: u8, payload: &[u8], extra: Option<&Extra>) -> u64 {
         let Some(log) = &self.log else {
             return 0;
         };
         let mut record = Vec::with_capacity(1 + payload.len());
-        record.push(qos);
+        match extra {
+            Some(extra) => {
+                record.push(qos | EXTENDED);
+                put_optional(&mut record, extra.headers.as_deref());
+                put_optional(&mut record, extra.reply.as_deref());
+            }
+            None => record.push(qos),
+        }
         record.extend_from_slice(payload);
         match log.append_record(subject, &record) {
             Ok(seq) => seq,
@@ -111,6 +133,30 @@ impl RetainedStore {
             }
         }
     }
+}
+
+/// Set in the QoS byte of a record that holds headers and a reply subject
+const EXTENDED: u8 = 0x80;
+
+fn decode(seq: u64, mut record: Bytes) -> Option<Retained> {
+    if !record.has_remaining() {
+        return None;
+    }
+    let qos = record.get_u8();
+    let extra = match qos & EXTENDED {
+        0 => None,
+        _ => Some(Box::new(Extra {
+            headers: get_optional(&mut record)?,
+            reply: get_optional(&mut record)?,
+            sub_id: 0,
+        })),
+    };
+    Some(Retained {
+        payload: record,
+        qos: qos & !EXTENDED,
+        extra,
+        seq,
+    })
 }
 
 #[cfg(test)]
@@ -137,11 +183,16 @@ mod tests {
         let path = Utf8Path::from_path(dir.path()).unwrap();
         {
             let mut store = RetainedStore::open(path, false).unwrap();
-            store.set("a".into(), "1".into(), 1);
-            store.set("b".into(), "2".into(), 0);
-            store.set("c".into(), "3".into(), 1);
-            store.set("a".into(), "4".into(), 0);
-            store.set("b".into(), Bytes::new(), 0);
+            store.set("a".into(), "1".into(), 1, None);
+            store.set("b".into(), "2".into(), 0, None);
+            let extra = Extra {
+                headers: Some("NATS/1.0\r\nk: v\r\n\r\n".into()),
+                reply: Some("r".into()),
+                sub_id: 0,
+            };
+            store.set("c".into(), "3".into(), 1, Some(Box::new(extra)));
+            store.set("a".into(), "4".into(), 0, None);
+            store.set("b".into(), Bytes::new(), 0, None);
             store.log().unwrap().clone().commit().await;
             // Dropped without a shutdown, as in a crash
         }
@@ -150,6 +201,12 @@ mod tests {
             contents(&store),
             vec![("a".into(), "4".into(), 0), ("c".into(), "3".into(), 1)]
         );
+        let extra = store.messages[&Bytes::from("c")].extra.as_deref().unwrap();
+        assert_eq!(extra.reply.as_deref(), Some(&b"r"[..]));
+        assert_eq!(
+            extra.headers.as_deref(),
+            Some(&b"NATS/1.0\r\nk: v\r\n\r\n"[..])
+        );
     }
 
     #[tokio::test]
@@ -157,11 +214,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
         let mut store = RetainedStore::open(path, false).unwrap();
-        store.set("config".into(), "kept".into(), 1);
+        store.set("config".into(), "kept".into(), 1, None);
         // About 40 MiB of updates to another subject
         let payload = Bytes::from(vec![b'x'; 4096]);
         for _ in 0..10_000 {
-            store.set("status".into(), payload.clone(), 0);
+            store.set("status".into(), payload.clone(), 0, None);
         }
         store.log().unwrap().clone().commit().await;
         let size: u64 = std::fs::read_dir(dir.path())

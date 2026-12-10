@@ -18,23 +18,25 @@ use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 
-/// Decodes packets from `data`, delivered in reads of a size taken from its first byte
+/// Decodes packets from `data`, delivered in reads of a size taken from its
+/// first byte, whose top bit selects MQTT 5 rather than MQTT 3.1.1
 pub fn packets(data: &[u8]) {
     let Some((&first, data)) = data.split_first() else {
         return;
     };
     let max_size =
         [64, 4096, 1 << 20, crate::config::MQTT_MAX_PAYLOAD + 65_552][usize::from(first & 3)];
-    let read_size = usize::from(first >> 2) + 1;
+    let read_size = usize::from((first >> 2) & 0x1f) + 1;
+    let level = if first & 0x80 == 0 { 4 } else { 5 };
     let mut buf = BytesMut::new();
     for read in data.chunks(read_size) {
         buf.extend_from_slice(read);
         loop {
             let before = buf.len();
-            match codec::decode(&mut buf, max_size) {
+            match codec::decode(&mut buf, max_size, level) {
                 Ok(Some(packet)) => {
                     assert!(buf.len() < before, "a packet was decoded from nothing");
-                    check_packet(packet);
+                    check_packet(packet, level);
                 }
                 Ok(None) => {
                     assert_eq!(buf.len(), before, "an incomplete packet was consumed");
@@ -47,10 +49,17 @@ pub fn packets(data: &[u8]) {
     }
 }
 
-fn check_packet(packet: Packet) {
+fn check_packet(packet: Packet, level: u8) {
     match packet {
         Packet::Publish(publish) => {
-            // What the broker sends on is what it got.
+            // What the broker sends on is what it got. MQTT 5 has a
+            // property length, also when there are no properties.
+            let no_props = codec::Properties::default();
+            let props = match (&publish.props, level) {
+                (Some(props), _) => Some(&**props),
+                (None, 5) => Some(&no_props),
+                (None, _) => None,
+            };
             let mut out = BytesMut::new();
             codec::encode_publish(
                 &mut out,
@@ -60,15 +69,19 @@ fn check_packet(packet: Packet) {
                 publish.retain,
                 publish.dup,
                 publish.pid,
+                props,
             );
-            let again = codec::decode(&mut out, usize::MAX);
+            let again = codec::decode(&mut out, usize::MAX, level);
             assert_eq!(again, Ok(Some(Packet::Publish(publish.clone()))));
             assert!(out.is_empty());
-            topic_name(&publish.topic);
+            // Empty when the client sent a topic alias instead
+            if !publish.topic.is_empty() {
+                topic_name(&publish.topic);
+            }
         }
-        Packet::Subscribe { filters, .. } => {
-            for (filter, _) in filters {
-                topic_filter(&filter);
+        Packet::Subscribe(subscribe) => {
+            for filter in subscribe.filters {
+                topic_filter(&filter.filter);
             }
         }
         Packet::Unsubscribe { filters, .. } => {

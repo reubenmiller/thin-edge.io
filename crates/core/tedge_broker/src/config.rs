@@ -4,7 +4,7 @@
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
-//! (`listen`, `host`, `port`, `tls`, `authorization`, and a `websocket` block
+//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, and a `websocket` block
 //! as the top-level one). Other keys are reported back so the caller can warn
 //! that they are ignored.
 
@@ -157,6 +157,10 @@ pub(crate) struct MqttConfig {
     /// MQTT clients over websockets on any path, as a mosquitto listener with
     /// `protocol websockets`
     pub websocket: Option<WebsocketConfig>,
+    /// The longest keep alive a client may use, as mosquitto's
+    /// `max_keepalive`: MQTT 5 clients are told to use it instead,
+    /// MQTT 3.1.1 clients asking for more (or for none) are refused
+    pub max_keepalive: Option<u16>,
 }
 
 /// A websocket listener
@@ -335,6 +339,7 @@ fn read_mqtt(
     let mut tls = None;
     let mut auth = None;
     let mut websocket = None;
+    let mut max_keepalive = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -347,6 +352,10 @@ fn read_mqtt(
             "tls" => tls = Some(read_tls("mqtt.tls", value, ignored)?),
             "authorization" => auth = Some(read_auth("mqtt.authorization", value, ignored)?),
             "websocket" | "ws" => websocket = Some(map(key, value)?),
+            "max_keepalive" => match parse(key, value)? {
+                0 => return Err(invalid(key, value)),
+                max => max_keepalive = Some(max),
+            },
             _ => ignored.push(format!("mqtt.{key}")),
         }
     }
@@ -361,6 +370,7 @@ fn read_mqtt(
         auth,
         external: None,
         websocket,
+        max_keepalive,
     })
 }
 

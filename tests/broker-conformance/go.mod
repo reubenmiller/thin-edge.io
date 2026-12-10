@@ -3,6 +3,7 @@ module github.com/thin-edge/thin-edge.io/tests/broker-conformance
 go 1.27.0
 
 require (
+	github.com/eclipse/paho.golang v0.23.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/nats-io/jwt/v2 v2.9.0
 	github.com/nats-io/nats.go v1.56.0

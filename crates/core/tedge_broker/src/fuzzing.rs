@@ -4,6 +4,7 @@
 //! present it, and checks what the broker makes of it. Any panic, hang or
 //! runaway allocation they run into is a bug in the broker.
 
+use crate::auth::account::Accounts;
 use crate::config::BrokerConfig;
 use crate::config::TlsConfig;
 use crate::protocol::encode_msg;
@@ -13,9 +14,11 @@ use crate::protocol::ClientOp;
 use crate::protocol::Parser;
 use crate::security::Authenticator;
 use crate::security::Credentials;
+use crate::security::Scope;
 use crate::server::Broker;
 use bytes::BytesMut;
 use camino::Utf8Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -93,14 +96,20 @@ pub fn config(text: &str) {
         return;
     };
     let map_certificates = config.tls.as_ref().is_some_and(|t| t.verify_and_map);
+    let accounts = Accounts::new(&config).unwrap_or_else(|_| Accounts::single());
     check_auth(
         config.auth.as_ref(),
         config.no_auth_user.as_deref(),
         map_certificates,
+        &accounts,
+        Scope::Nats,
     );
     if let Some(mqtt) = &config.mqtt {
-        let auth = mqtt.auth.as_ref().or(config.auth.as_ref());
-        check_auth(auth, config.no_auth_user.as_deref(), false);
+        let (auth, scope) = match &mqtt.auth {
+            Some(auth) => (Some(auth), Scope::MqttOwn),
+            None => (config.auth.as_ref(), Scope::Mqtt),
+        };
+        check_auth(auth, config.no_auth_user.as_deref(), false, &accounts, scope);
     }
 }
 
@@ -108,10 +117,18 @@ fn check_auth(
     config: Option<&crate::config::AuthConfig>,
     no_auth_user: Option<&str>,
     map_certificates: bool,
+    accounts: &Arc<Accounts>,
+    scope: Scope,
 ) {
-    let Ok(auth) = Authenticator::new(config, no_auth_user, map_certificates) else {
+    let Ok(auth) = Authenticator::new(config, no_auth_user, map_certificates, accounts, scope)
+    else {
         return;
     };
+    // Not paused: hashed passwords are checked on the blocking pool, under a timeout
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime can be built");
     let users = config.map(|c| c.users.as_slice()).unwrap_or_default();
     let names: Vec<String> = users.iter().map(|u| u.name.clone()).collect();
     let token = config.and_then(|c| c.token.as_deref());
@@ -137,7 +154,7 @@ fn check_auth(
         ..Credentials::default()
     });
     for creds in &attempts {
-        if let Ok(Some(user)) = auth.authenticate(creds) {
+        if let Ok(Some(user)) = runtime.block_on(auth.authenticate(creds)) {
             let rules = [&user.permissions.publish, &user.permissions.subscribe];
             let subjects = rules
                 .iter()
@@ -210,15 +227,25 @@ pub fn session(config: &str, dir: Option<&Utf8Path>, steps: &[(u8, Protocol, Vec
     config.jetstream = None;
     config.max_payload = config.max_payload.min(1 << 20);
     let mqtt_config = config.mqtt.take();
-    let nats_auth = Authenticator::new(config.auth.as_ref(), config.no_auth_user.as_deref(), false)
-        .unwrap_or_else(|_| open_auth());
-    let mqtt_auth = Authenticator::new(
-        mqtt_config
-            .as_ref()
-            .and_then(|m| m.auth.as_ref())
-            .or(config.auth.as_ref()),
+    let accounts = Accounts::new(&config).unwrap_or_else(|_| Accounts::single());
+    let nats_auth = Authenticator::new(
+        config.auth.as_ref(),
         config.no_auth_user.as_deref(),
         false,
+        &accounts,
+        Scope::Nats,
+    )
+    .unwrap_or_else(|_| open_auth());
+    let (mqtt_auth, scope) = match mqtt_config.as_ref().and_then(|m| m.auth.as_ref()) {
+        Some(auth) => (Some(auth), Scope::MqttOwn),
+        None => (config.auth.as_ref(), Scope::Mqtt),
+    };
+    let mqtt_auth = Authenticator::new(
+        mqtt_auth,
+        config.no_auth_user.as_deref(),
+        false,
+        nats_auth.accounts(),
+        scope,
     )
     .unwrap_or_else(|_| open_auth());
     let runtime = runtime();
@@ -251,6 +278,7 @@ pub fn session(config: &str, dir: Option<&Utf8Path>, steps: &[(u8, Protocol, Vec
                             id,
                             true,
                             vec!["CN=fuzz".to_string()],
+                            broker.auth().clone(),
                         ))
                     }
                     Protocol::Mqtt => {
@@ -288,7 +316,8 @@ pub fn session(config: &str, dir: Option<&Utf8Path>, steps: &[(u8, Protocol, Vec
 }
 
 fn open_auth() -> Authenticator {
-    Authenticator::new(None, None, false).expect("no users to check")
+    Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats)
+        .expect("no users to check")
 }
 
 fn runtime() -> tokio::runtime::Runtime {

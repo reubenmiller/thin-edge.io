@@ -85,6 +85,7 @@ Tests are grouped into tiers by feature; each test starts with
 | `mqtt-flow` | `TestMQTTFlow_` | all | a slow subscriber slows the publisher instead of losing messages |
 | `robust` | `TestRobust_` | nats, tedge-broker | a NATS client sending garbage, oversized or unfinished operations loses only its own connection |
 | `mqtt-robust` | `TestMQTTRobust_` | all | an MQTT client sending malformed or unfinished packets loses only its own connection |
+| `mqtt5` | `TestMQTT5_` | mosquitto, tedge-broker | MQTT 5: properties, reason codes, session and message expiry, topic aliases, flow control, subscription options and identifiers, shared subscriptions, will delay, MQTT 5 properties as NATS headers (tedge-broker only, it needs NATS) |
 
 `go test -run Harness_ListTiers -v .` prints the registry.
 
@@ -131,6 +132,7 @@ reason, which the test log shows. Currently:
 | `TestMQTTRestart_OfflineQueueSurvivesCrash`, `TestMQTTRestart_RetainedSurvivesCrash` | mosquitto | it writes its persistence file only on autosave or shutdown, so a crash loses what was acknowledged since |
 | `TestMQTTRestart_RetainedSurvivesCrash` (the cleared topic) | nats-server | a retained message cleared just before a crash can come back |
 | `TestMQTTFlow_SlowSubscriberLosesNothing` | mosquitto | it drops QoS 1 messages beyond `max_queued_messages` (1000) for a slow subscriber |
+| `TestMQTT5_SessionAndPropertiesSurviveACrash` | mosquitto | as for the `mqtt-restart` tier: a crash loses what was acknowledged since the last autosave |
 
 `BROKER_STRICT=1` enforces these checks against the references too.
 

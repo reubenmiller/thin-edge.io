@@ -394,6 +394,7 @@ impl Config {
                 auth: None,
                 external: None,
                 websocket: None,
+                max_keepalive: None,
             }),
             ..BrokerConfig::default()
         })
