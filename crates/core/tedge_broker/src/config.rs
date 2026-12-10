@@ -436,8 +436,9 @@ fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T, ConfigErro
 fn seconds(key: &str, value: &Value) -> Result<Duration, ConfigError> {
     let text = scalar(key, value)?;
     if let Ok(n) = text.parse::<f64>() {
-        if n >= 0.0 && n.is_finite() {
-            return Ok(Duration::from_secs_f64(n));
+        // Refuses what is negative, not a number, or too large for a duration
+        if let Ok(d) = Duration::try_from_secs_f64(n) {
+            return Ok(d);
         }
     }
     parse_sync_interval(text)
@@ -474,7 +475,8 @@ fn socket_addr(key: &str, host: &str, port: u16) -> Result<SocketAddr, ConfigErr
         })
 }
 
-/// `always`, or a duration such as `500ms`, `2s` or `2m`
+/// `always`, or a duration such as `500ms`, `2s` or `2m`; not zero, as the
+/// interval drives timers
 fn parse_sync_interval(value: &str) -> Option<Option<Duration>> {
     if value == "always" {
         return Some(None);
@@ -485,11 +487,11 @@ fn parse_sync_interval(value: &str) -> Option<Option<Duration>> {
     let d = match unit {
         "ms" => Duration::from_millis(n),
         "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        "h" => Duration::from_secs(n * 3600),
+        "m" => Duration::from_secs(n.checked_mul(60)?),
+        "h" => Duration::from_secs(n.checked_mul(3600)?),
         _ => return None,
     };
-    Some(Some(d))
+    (!d.is_zero()).then_some(Some(d))
 }
 
 #[cfg(test)]
@@ -555,6 +557,24 @@ mod tests {
             config.jetstream.map(|js| js.sync_interval),
             Some(Some(Duration::from_secs(1)))
         );
+    }
+
+    #[test]
+    fn refuses_durations_that_are_zero_or_out_of_range() {
+        // A zero sync interval made the MQTT autosave timer panic on start.
+        for bad in ["0s", "0ms", "99999999999999999999h", "307445734561825861h"] {
+            assert_eq!(parse_sync_interval(bad), None, "{bad}");
+        }
+        for bad in ["1e30", "-1", "NaN", "inf"] {
+            let text = format!("tls {{ cert_file: a, key_file: b, timeout: {bad} }}");
+            assert!(
+                matches!(
+                    text.parse::<BrokerConfig>(),
+                    Err(ConfigError::InvalidValue { .. })
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

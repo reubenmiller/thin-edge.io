@@ -38,15 +38,22 @@ pub(crate) fn parse(text: &str) -> Result<Vec<(String, Value)>, SyntaxError> {
         chars: text.chars().collect(),
         pos: 0,
         line: 1,
+        depth: 0,
     };
     let entries = parser.entries(None)?;
     Ok(entries)
 }
 
+/// Deepest nesting of blocks and lists; real configurations use a handful,
+/// and the parser recurses once per level
+const MAX_DEPTH: usize = 64;
+
 struct Parser {
     chars: Vec<char>,
     pos: usize,
     line: usize,
+    /// Blocks and lists open at `pos`
+    depth: usize,
 }
 
 impl Parser {
@@ -151,18 +158,24 @@ impl Parser {
     fn value(&mut self) -> Result<Value, SyntaxError> {
         let line = self.line;
         match self.peek() {
+            Some('{' | '[') if self.depth >= MAX_DEPTH => Err(self.error("nested too deeply")),
             Some('{') => {
                 self.bump();
-                Ok(Value::Map(self.entries(Some('}'))?))
+                self.depth += 1;
+                let entries = self.entries(Some('}'))?;
+                self.depth -= 1;
+                Ok(Value::Map(entries))
             }
             Some('[') => {
                 self.bump();
+                self.depth += 1;
                 let mut items = Vec::new();
                 loop {
                     self.skip(true);
                     match self.peek() {
                         Some(']') => {
                             self.bump();
+                            self.depth -= 1;
                             return Ok(Value::List(items));
                         }
                         None => return Err(SyntaxError::UnbalancedBraces),
@@ -266,6 +279,20 @@ mod tests {
                 ("url".into(), s("nats://host:4222", 10)),
             ]
         );
+    }
+
+    #[test]
+    fn refuses_blocks_nested_too_deeply_instead_of_overflowing_the_stack() {
+        let deep = format!("a {}", "[".repeat(100_000));
+        assert_eq!(
+            parse(&deep),
+            Err(SyntaxError::Syntax {
+                line: 1,
+                message: "nested too deeply"
+            })
+        );
+        let ok = format!("a: {}1{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&ok).is_ok());
     }
 
     #[test]
