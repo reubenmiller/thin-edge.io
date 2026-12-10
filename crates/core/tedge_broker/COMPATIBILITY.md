@@ -40,7 +40,7 @@ until it lands, treat it as not supported.
 | Lame duck mode, `connect_urls` | not supported | single server; clients reconnect after a restart |
 | Monitoring endpoints (`/varz`, `/connz`, ...) | not supported | |
 | `$SYS` system account events | not supported | |
-| Websockets | in progress | |
+| Websockets (`websocket` block) | partial | ws and wss, `verify`, `same_origin`, `allowed_origins`, `handshake_timeout`, MQTT on paths ending in `/mqtt`; the broker's users apply. Compression is refused (clients fall back to uncompressed frames); its own `authorization`, `no_auth_user` and `verify_and_map` are refused at start; cookie logins (`jwt_cookie` and others) are ignored. Tier `websocket` |
 
 ## Security
 
@@ -103,7 +103,7 @@ until it lands, treat it as not supported.
 | Maximum packet size | supported | 256 MiB, as mosquitto |
 | Topic levels `*` or `>` | not supported | refused, as in nats-server, since they are NATS wildcards |
 | MQTT 5 | in progress | |
-| MQTT over websockets | in progress | |
+| MQTT over websockets | supported | on the NATS `websocket` listener (`/mqtt`, as nats-server), or on its own listener for any path with subprotocol `mqtt` or `mqttv3.1`, as mosquitto (`mqtt { websocket { } }`, or `broker.mqtt.websocket.*` in tedge.toml); ws and wss. Tier `websocket` |
 | Bridges to other MQTT brokers | not supported | use the thin-edge.io built-in bridge (`mqtt.bridge.built_in`) |
 | `$SYS` topics | not supported | |
 
