@@ -345,7 +345,7 @@ impl RunAllAction {
             // A restart of the whole process would also stop the agent running the service_control workflow,
             // which would run the action again when it resumes
             "restart" if is_mapper => RunAllAction::RestartMappers,
-            "restart" | "start" | "is_active" => RunAllAction::OnRunAllService,
+            "restart" | "start" | "is_active" | "is_enabled" => RunAllAction::OnRunAllService,
             _ => RunAllAction::NotSupported,
         })
     }
@@ -1032,7 +1032,15 @@ is_active = ["/bin/true", "{}"]
 
         assert_eq!(
             actions,
-            ["disable", "enable", "is_active", "restart", "start", "stop"]
+            [
+                "disable",
+                "enable",
+                "is_active",
+                "is_enabled",
+                "restart",
+                "start",
+                "stop"
+            ]
         );
     }
 
@@ -1091,6 +1099,7 @@ is_active = ["/bin/true", "{}"]
     #[test_case("restart", "tedge-agent.service", Some(RunAllAction::OnRunAllService))]
     #[test_case("start", "tedge-mapper-collectd", Some(RunAllAction::OnRunAllService))]
     #[test_case("is_active", "tedge-mapper-aws", Some(RunAllAction::OnRunAllService))]
+    #[test_case("is_enabled", "tedge-agent", Some(RunAllAction::OnRunAllService))]
     #[test_case("stop", "tedge-mapper-c8y", Some(RunAllAction::NotSupported))]
     #[test_case("disable", "tedge-agent", Some(RunAllAction::NotSupported))]
     #[test_case("reload", "tedge-agent", Some(RunAllAction::NotSupported))]

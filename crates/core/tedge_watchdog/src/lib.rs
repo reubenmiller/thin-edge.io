@@ -9,6 +9,14 @@ use systemd_watchdog as watchdog;
 #[cfg(target_os = "linux")]
 mod error;
 
+// `tedge run all` notifies the systemd watchdog itself
+#[cfg(unix)]
+mod run_all;
+#[cfg(unix)]
+pub use run_all::watch_run_all;
+#[cfg(unix)]
+pub use run_all::SystemdWatchdog;
+
 // on non-linux, we do nothing for now
 #[cfg(not(target_os = "linux"))]
 mod dummy_watchdog;

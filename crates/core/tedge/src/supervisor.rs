@@ -35,12 +35,16 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     let tedge_config = TEdgeConfig::load(&config_dir).await?;
 
     let mappers = if opt.mappers.is_empty() {
-        tedge_mapper::configured_mappers(&tedge_config).await
+        with_collectd(
+            tedge_mapper::configured_mappers(&tedge_config).await,
+            tedge_config.run.all.collectd,
+        )
     } else {
         parse_mapper_args(&opt.mappers)?
     };
 
     let log_services = log_service_names(&mappers);
+    let watched_services = watched_service_names(&mappers);
     let log_services: Vec<_> = log_services.iter().map(String::as_str).collect();
     let log_reload = log_init_reloadable_for_services(
         &log_services,
@@ -109,15 +113,43 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         None
     };
 
+    // With WatchdogSec in the service unit, systemd restarts the process when a component is stuck
+    let watchdog = tedge_watchdog::SystemdWatchdog::from_env().map(|watchdog| {
+        let config_dir = config_dir.clone();
+        tokio::spawn(async move {
+            let result = match TEdgeConfig::load(&config_dir).await {
+                Ok(config) => {
+                    tedge_watchdog::watch_run_all(&config, watched_services, watchdog).await
+                }
+                Err(err) => Err(err.into()),
+            };
+            if let Err(err) = result {
+                tracing::error!("The systemd watchdog of tedge run all stopped: {err:#}");
+            }
+        })
+    });
+
     let result = Supervisor::new(units)
         .with_log_reload(log_reload)
         .run()
         .await;
+    if let Some(watchdog) = watchdog {
+        watchdog.abort();
+    }
     if let Some(broker) = broker {
         // Saves the MQTT sessions and retained messages
         broker.stop().await.context("stopping tedge-broker")?;
     }
     result
+}
+
+/// Adds the collectd mapper to the configured mappers when `run.all.collectd` is set:
+/// unlike the cloud mappers, it has no configuration of its own to detect it from.
+fn with_collectd(mut mappers: Vec<MapperName>, collectd: bool) -> Vec<MapperName> {
+    if collectd && !mappers.iter().any(|m| matches!(m, MapperName::Collectd)) {
+        mappers.push(MapperName::Collectd);
+    }
+    mappers
 }
 
 /// Parses the mapper name args given on the command line, rejecting any mapper that is
@@ -136,6 +168,13 @@ fn parse_mapper_args(args: &[String]) -> anyhow::Result<Vec<MapperName>> {
         mappers.push(mapper);
     }
     Ok(mappers)
+}
+
+/// The service names of the hosted units, as used in their health topics
+fn watched_service_names(mappers: &[MapperName]) -> Vec<String> {
+    std::iter::once(tedge_agent::AGENT_NAME.to_string())
+        .chain(mappers.iter().map(MapperName::to_string))
+        .collect()
 }
 
 /// One name per hosted unit — the `tedge` fallback and the generic `tedge-mapper`
@@ -186,6 +225,47 @@ mod tests {
         assert_eq!(
             log_service_names(&[]),
             vec![tedge_agent::AGENT_NAME.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_watchdog_checks_the_agent_and_every_mapper() {
+        let mappers = [
+            MapperName::C8y { profile: None },
+            MapperName::C8y {
+                profile: Some("secondary".parse().unwrap()),
+            },
+            MapperName::Collectd,
+        ];
+        assert_eq!(
+            watched_service_names(&mappers),
+            [
+                "tedge-agent",
+                "tedge-mapper-c8y",
+                "tedge-mapper-c8y@secondary",
+                "tedge-mapper-collectd"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_collectd_mapper_runs_only_when_configured() {
+        let names = |mappers: Vec<MapperName>, collectd| {
+            with_collectd(mappers, collectd)
+                .iter()
+                .map(MapperName::to_string)
+                .collect::<Vec<_>>()
+        };
+        let c8y = || MapperName::C8y { profile: None };
+        assert_eq!(names(vec![c8y()], false), ["tedge-mapper-c8y"]);
+        assert_eq!(
+            names(vec![c8y()], true),
+            ["tedge-mapper-c8y", "tedge-mapper-collectd"]
+        );
+        assert_eq!(names(vec![], true), ["tedge-mapper-collectd"]);
+        assert_eq!(
+            names(vec![MapperName::Collectd], true),
+            ["tedge-mapper-collectd"]
         );
     }
 

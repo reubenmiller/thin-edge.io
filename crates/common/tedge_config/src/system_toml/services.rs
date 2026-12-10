@@ -12,6 +12,11 @@ pub struct InitConfig {
     pub enable: Vec<String>,
     pub disable: Vec<String>,
     pub is_active: Vec<String>,
+    /// Checks whether a service is started at boot (exit status 0) or not.
+    ///
+    /// Optional, as `system.toml` files written before it existed do not define it:
+    /// callers then fall back to `is_active`.
+    pub is_enabled: Option<Vec<String>>,
     pub custom_actions: BTreeMap<String, Vec<String>>,
 }
 
@@ -31,6 +36,10 @@ impl InitConfig {
             "enable" => ActionTemplate::Template(&self.enable),
             "disable" => ActionTemplate::Template(&self.disable),
             "is_active" => ActionTemplate::Template(&self.is_active),
+            "is_enabled" => match &self.is_enabled {
+                Some(template) => ActionTemplate::Template(template),
+                None => ActionTemplate::Undefined,
+            },
             "name" | "is_available" => ActionTemplate::NotAnAction,
             other => match self.custom_actions.get(other) {
                 Some(template) => ActionTemplate::Template(template),
@@ -41,6 +50,9 @@ impl InitConfig {
 
     pub fn action_names(&self) -> Vec<&str> {
         let mut names = vec!["disable", "enable", "is_active", "restart", "start", "stop"];
+        if self.is_enabled.is_some() {
+            names.push("is_enabled");
+        }
         names.extend(self.custom_actions.keys().map(String::as_str));
         names.sort_unstable();
         names
@@ -57,6 +69,7 @@ struct InitConfigToml {
     enable: Vec<String>,
     disable: Vec<String>,
     is_active: Vec<String>,
+    is_enabled: Option<Vec<String>>,
     #[serde(flatten)]
     custom_actions: BTreeMap<String, Vec<String>>,
 }
@@ -72,6 +85,7 @@ impl From<InitConfigToml> for InitConfig {
             enable: value.enable,
             disable: value.disable,
             is_active: value.is_active,
+            is_enabled: value.is_enabled,
             custom_actions: value.custom_actions,
         }
     }
@@ -88,6 +102,11 @@ impl Default for InitConfig {
             enable: vec!["/bin/systemctl".into(), "enable".into(), "{}".into()],
             disable: vec!["/bin/systemctl".into(), "disable".into(), "{}".into()],
             is_active: vec!["/bin/systemctl".into(), "is-active".into(), "{}".into()],
+            is_enabled: Some(vec![
+                "/bin/systemctl".into(),
+                "is-enabled".into(),
+                "{}".into(),
+            ]),
             custom_actions: BTreeMap::new(),
         }
     }
@@ -155,6 +174,50 @@ mod tests {
                 "{action} should be an action"
             );
         }
+    }
+
+    #[test]
+    fn is_enabled_is_an_optional_predefined_action() {
+        let config = parse(PREDEFINED_KEYS);
+        assert_eq!(config.is_enabled, None);
+        assert_eq!(config.action("is_enabled"), ActionTemplate::Undefined);
+
+        let config = parse(&format!(
+            r#"{PREDEFINED_KEYS} is_enabled = ["/bin/systemctl", "is-enabled", "{{}}"]"#
+        ));
+        assert!(config.custom_actions.is_empty());
+        assert_eq!(
+            config.action("is_enabled"),
+            ActionTemplate::Template(
+                ["/bin/systemctl", "is-enabled", "{}"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+        assert_eq!(
+            config.action_names(),
+            [
+                "disable",
+                "enable",
+                "is_active",
+                "is_enabled",
+                "restart",
+                "start",
+                "stop"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_built_in_systemd_definition_checks_whether_a_service_is_enabled() {
+        assert_eq!(
+            InitConfig::default().action("is_enabled"),
+            ActionTemplate::Template(
+                ["/bin/systemctl", "is-enabled", "{}"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
     }
 
     #[test_case("name")]

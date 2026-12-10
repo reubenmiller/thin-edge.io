@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://nfpm.goreleaser.com/static/schema.json
+---
+name: tedge-broker
+description: |
+  thin-edge.io virtual package to use tedge-broker as the local MQTT broker
+  tedge-broker is built into the tedge package. Installing this package lets the
+  tedge-full and tedge-minimal packages be installed, or kept, without mosquitto.
+  It does not switch the broker: see the tedge-broker documentation for that.
+arch: all
+platform: "linux"
+version: "${GIT_SEMVER}"
+release: "${RELEASE}"
+section: misc
+priority: "optional"
+maintainer: "thin-edge.io team <info@thin-edge.io>"
+vendor: "thin-edge.io"
+homepage: "https://thin-edge.io"
+license: "Apache-2.0"
+
+# The deb and rpm variants of tedge-full and tedge-minimal accept tedge-broker in place of
+# mosquitto. apk has no alternative dependencies, so this package is not built for apk.
+overrides:
+  rpm:
+    depends:
+        - tedge = ${RPM_VERSION}-1
+  deb:
+    depends:
+        - tedge (= ${DEB_VERSION})
+
+deb:
+  fields:
+    Multi-Arch: allowed
+    Vcs-Browser: ${CI_PROJECT_URL}
+    Vcs-Git: ${CI_PROJECT_URL}
+  compression: xz

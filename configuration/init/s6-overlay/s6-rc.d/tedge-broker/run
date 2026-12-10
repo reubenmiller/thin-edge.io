@@ -1,0 +1,22 @@
+#!/command/with-contenv sh
+# Disabled unless SERVICE_TEDGE_BROKER=1: it replaces mosquitto
+if [ "${SERVICE_TEDGE_BROKER:-0}" -eq 0 ]; then
+    # Disable service and don't start again
+    # https://github.com/just-containers/s6-overlay/issues/394
+    s6-svc -O .
+    exit 0
+fi
+# Only one MQTT broker can listen on the MQTT port. The services start in parallel,
+# so the settings are checked rather than the running processes.
+if [ "${SERVICE_MOSQUITTO:-1}" -ne 0 ]; then
+    echo "Not starting tedge-broker: mosquitto is enabled too. Set SERVICE_MOSQUITTO=0." >&2
+    s6-svc -O .
+    exit 1
+fi
+tedge init ||:
+
+exec 2>&1
+# The embedded broker serves a connection per client
+# shellcheck disable=SC3045 # supported by dash, busybox ash and bash
+ulimit -n 65536 2>/dev/null || true
+exec /usr/bin/tedge-broker

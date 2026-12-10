@@ -1,0 +1,35 @@
+#!/command/with-contenv sh
+# Disabled unless SERVICE_TEDGE=1: it replaces the tedge-agent and tedge-mapper-* services
+if [ "${SERVICE_TEDGE:-0}" -eq 0 ]; then
+    # Disable service and don't start again
+    # https://github.com/just-containers/s6-overlay/issues/394
+    s6-svc -O .
+    exit 0
+fi
+# tedge run all replaces the separate tedge-agent and tedge-mapper-* services. The
+# services start in parallel, so the settings are checked rather than the running processes.
+conflicts=""
+for service in TEDGE_AGENT TEDGE_MAPPER_C8Y TEDGE_MAPPER_AWS TEDGE_MAPPER_AZ TEDGE_MAPPER_COLLECTD TEDGE_MAPPER_LOCAL; do
+    if [ "$(eval echo "\${SERVICE_$service:-1}")" -ne 0 ]; then
+        conflicts="$conflicts SERVICE_$service=0"
+    fi
+done
+if [ -n "$conflicts" ]; then
+    echo "Not starting tedge (tedge run all): the separate services it replaces are enabled too. Set$conflicts." >&2
+    s6-svc -O .
+    exit 1
+fi
+# With broker.enable, tedge run all is the MQTT broker
+if [ "$(tedge config get broker.enable 2>/dev/null)" = true ] \
+    && { [ "${SERVICE_MOSQUITTO:-1}" -ne 0 ] || [ "${SERVICE_TEDGE_BROKER:-0}" -ne 0 ]; }; then
+    echo "Not starting tedge (tedge run all) with broker.enable: another MQTT broker is enabled too. Set SERVICE_MOSQUITTO=0 and SERVICE_TEDGE_BROKER=0." >&2
+    s6-svc -O .
+    exit 1
+fi
+tedge init ||:
+
+exec 2>&1
+# The embedded broker serves a connection per client
+# shellcheck disable=SC3045 # supported by dash, busybox ash and bash
+ulimit -n 65536 2>/dev/null || true
+exec /usr/bin/tedge run all

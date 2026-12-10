@@ -21,6 +21,8 @@ bytes = { workspace = true }
 camino = { workspace = true }
 clap = { workspace = true }
 crc32fast = { workspace = true }
+# getifaddrs, for mqtt.external.bind.interface
+nix = { workspace = true, features = ["net"] }
 fastrand = { workspace = true }
 futures-util = { workspace = true }
 httparse = { workspace = true }

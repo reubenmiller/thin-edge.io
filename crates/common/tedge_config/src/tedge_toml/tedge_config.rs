@@ -1369,6 +1369,14 @@ define_tedge_config! {
         /// Interval at which the memory usage is logged (in seconds if no unit is provided). Logging is disabled if set to 0
         #[tedge_config(example = "60s", default(from_str = "0"))]
         log_memory_interval: SecondsOrHumanTime,
+
+        all: {
+            /// Run the collectd mapper in `tedge run all`, as the tedge-mapper-collectd service does.
+            /// It is not run by default, as it is only useful when collectd publishes its metrics to the local MQTT broker.
+            /// Mappers given on the command line of `tedge run all` take precedence
+            #[tedge_config(example = "true", default(value = false))]
+            collectd: bool,
+        },
     },
 
     logs: {

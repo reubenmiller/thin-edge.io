@@ -1,7 +1,8 @@
 [Unit]
 Description=thin-edge.io components running in one process (tedge run all): the agent, the configured mappers and, with broker.enable, tedge-broker
 After=syslog.target network.target mosquitto.service tedge-broker.service
-# The same components as separate services; only one of the two can run
+# The same components as separate services; only one of the two can run.
+# The profiled tedge-mapper-*@.service units declare the conflict themselves.
 Conflicts=tedge-agent.service tedge-mapper-c8y.service tedge-mapper-aws.service tedge-mapper-az.service tedge-mapper-collectd.service tedge-mapper-local.service
 
 [Service]
@@ -12,6 +13,14 @@ ExecStart=/usr/bin/tedge run all
 Restart=on-failure
 RestartPreventExitStatus=255
 RestartSec=5
+# The systemd watchdog is off by default, as for the separate services: each health check
+# makes the components publish their health status, which the mappers forward to the cloud.
+# To turn it on, add a drop-in (systemctl edit tedge) with:
+#   [Service]
+#   WatchdogSec=60
+# tedge run all then checks its own components every WatchdogSec/4 and notifies systemd
+# once the MQTT broker and every component that is up have answered; a stuck component,
+# or a broker that does not answer, makes systemd restart the service.
 # The embedded broker (broker.enable) serves a connection per client
 LimitNOFILE=65536
 

@@ -91,6 +91,17 @@ pub trait SystemServiceManager: Debug + Send + Sync {
         service: SystemService<'_>,
     ) -> Result<bool, SystemServiceError>;
 
+    /// Queries whether the specified system service is enabled, i.e. started at boot.
+    ///
+    /// Runs the `is_enabled` action, which fails with [SystemServiceError::UnsupportedAction]
+    /// when `system.toml` does not define it.
+    async fn is_service_enabled(
+        &self,
+        service: SystemService<'_>,
+    ) -> Result<bool, SystemServiceError> {
+        Ok(self.run_action("is_enabled", service).await?.success())
+    }
+
     /// Returns true when the given executable is found on the `PATH`
     async fn has_executable(&self, executable: &str) -> bool {
         let executable = executable.to_owned();

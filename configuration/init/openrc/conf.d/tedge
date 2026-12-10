@@ -1,0 +1,13 @@
+# Configuration file for /etc/init.d/tedge
+
+# Additional arguments to pass to /usr/bin/tedge.
+#command_args=
+
+# Overwrite user
+#command_user=
+
+# Comment out if you don't want to use the supervisor
+supervisor="supervise-daemon"
+respawn_delay=5
+# The embedded broker serves a connection per client
+rc_ulimit="-n 65536"
