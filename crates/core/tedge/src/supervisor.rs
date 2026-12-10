@@ -35,7 +35,10 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     let tedge_config = TEdgeConfig::load(&config_dir).await?;
 
     let mappers = if opt.mappers.is_empty() {
-        tedge_mapper::configured_mappers(&tedge_config).await
+        with_collectd(
+            tedge_mapper::configured_mappers(&tedge_config).await,
+            tedge_config.run.all.collectd,
+        )
     } else {
         parse_mapper_args(&opt.mappers)?
     };
@@ -120,6 +123,15 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     result
 }
 
+/// Adds the collectd mapper to the configured mappers when `run.all.collectd` is set:
+/// unlike the cloud mappers, it has no configuration of its own to detect it from.
+fn with_collectd(mut mappers: Vec<MapperName>, collectd: bool) -> Vec<MapperName> {
+    if collectd && !mappers.iter().any(|m| matches!(m, MapperName::Collectd)) {
+        mappers.push(MapperName::Collectd);
+    }
+    mappers
+}
+
 /// Parses the mapper name args given on the command line, rejecting any mapper that is
 /// specified more than once (each mapper holds a per-service lock and MQTT identity,
 /// so a duplicate cannot run in the same process)
@@ -186,6 +198,27 @@ mod tests {
         assert_eq!(
             log_service_names(&[]),
             vec![tedge_agent::AGENT_NAME.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_collectd_mapper_runs_only_when_configured() {
+        let names = |mappers: Vec<MapperName>, collectd| {
+            with_collectd(mappers, collectd)
+                .iter()
+                .map(MapperName::to_string)
+                .collect::<Vec<_>>()
+        };
+        let c8y = || MapperName::C8y { profile: None };
+        assert_eq!(names(vec![c8y()], false), ["tedge-mapper-c8y"]);
+        assert_eq!(
+            names(vec![c8y()], true),
+            ["tedge-mapper-c8y", "tedge-mapper-collectd"]
+        );
+        assert_eq!(names(vec![], true), ["tedge-mapper-collectd"]);
+        assert_eq!(
+            names(vec![MapperName::Collectd], true),
+            ["tedge-mapper-collectd"]
         );
     }
 
