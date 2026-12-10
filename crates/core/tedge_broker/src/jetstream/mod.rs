@@ -383,9 +383,14 @@ impl Engine {
                 )
                 .into()
             }
-            Err(e) => serde_json::to_vec(&e.to_json("pub_ack_response"))
-                .unwrap_or_default()
-                .into(),
+            // nats-server answers a refused publish with the error, the
+            // stream and sequence 0.
+            Err(e) => format!(
+                "{{\"error\":{},\"stream\":{},\"seq\":0}}",
+                e.error_json(),
+                stream.json_name
+            )
+            .into(),
         };
         self.deferred.push((reply, body));
     }
@@ -565,6 +570,7 @@ impl Engine {
         }
         config.normalize();
         config.check_storage()?;
+        config.validate(None)?;
         if let Some(existing) = self.streams.get_mut(name) {
             let same =
                 serde_json::to_value(&existing.config).ok() == serde_json::to_value(&config).ok();
@@ -586,8 +592,16 @@ impl Engine {
 
     fn update_stream(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let mut config: StreamConfig = parse(payload)?;
+        if config.name != name {
+            return Err(ApiError::new(
+                400,
+                10056,
+                "stream name in subject does not match request",
+            ));
+        }
         config.normalize();
         config.check_storage()?;
+        config.validate(Some(&self.stream(name)?.config))?;
         self.check_overlap(name, &config.subjects)?;
         let subjects = config.subjects.clone();
         self.stream(name)?.update(config)?;
@@ -634,7 +648,7 @@ impl Engine {
 
     fn purge_stream(&mut self, name: &str, payload: &[u8]) -> Result<Value, ApiError> {
         let request: PurgeRequest = parse_or_default(payload)?;
-        let purged = self.stream(name)?.purge(request.filter.as_deref())?;
+        let purged = self.stream(name)?.purge(&request)?;
         Ok(json!({"success": true, "purged": purged}))
     }
 
@@ -664,9 +678,21 @@ impl Engine {
 
     fn stream_list(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let request: PagedRequest = parse_or_default(payload)?;
-        let total = self.streams.len();
+        let matching: Vec<&mut Stream> = self
+            .streams
+            .values_mut()
+            .filter(|stream| match &request.subject {
+                Some(subject) => stream
+                    .config
+                    .subjects
+                    .iter()
+                    .any(|s| api::subjects_overlap(s.as_bytes(), subject.as_bytes())),
+                None => true,
+            })
+            .collect();
+        let total = matching.len();
         let mut infos = Vec::new();
-        for stream in self.streams.values_mut().skip(request.offset).take(PAGE) {
+        for stream in matching.into_iter().skip(request.offset).take(PAGE) {
             infos.push(stream.info()?);
         }
         Ok(json!({"total": total, "offset": request.offset, "limit": PAGE, "streams": infos}))
@@ -804,12 +830,11 @@ impl Engine {
         let router = self.router.clone();
         let s = self.stream(stream)?;
         s.add_consumer(config)?;
-        let name = s.name.clone();
-        let Some(c) = s.consumers.get_mut(&consumer_name) else {
+        s.pump_consumer(&consumer_name, router.as_ref())?;
+        let Some(c) = s.consumers.get(&consumer_name) else {
             return Err(ApiError::consumer_not_found());
         };
-        c.pump(&name, &mut s.store, router.as_ref())?;
-        Ok(c.info(&name, &s.store))
+        Ok(c.info(&s.name, &s.store))
     }
 
     fn consumer_info(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
@@ -822,7 +847,11 @@ impl Engine {
     }
 
     fn delete_consumer(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
-        if self.stream(stream)?.delete_consumer(name)? {
+        let router = self.router.clone();
+        if self
+            .stream(stream)?
+            .delete_consumer(name, router.as_ref())?
+        {
             Ok(json!({"success": true}))
         } else {
             Err(ApiError::consumer_not_found())
@@ -865,7 +894,7 @@ impl Engine {
             return self.status_reply(&reply, "404 Consumer Not Found");
         };
         c.add_pull(reply, request);
-        if let Err(e) = c.pump(&s.name, &mut s.store, router.as_ref()) {
+        if let Err(e) = s.pump_consumer(name, router.as_ref()) {
             error!("Consumer {stream}/{name}: {}", e.description);
         }
     }

@@ -87,6 +87,10 @@ pub(super) struct Consumer {
     last_heartbeat: Instant,
     unsaved: bool,
     last_save: Instant,
+    /// Messages this consumer finished with (acknowledged, or delivered
+    /// without acks), for streams whose retention removes them; `None`
+    /// when the stream keeps messages by limits only
+    released: Option<Vec<u64>>,
 }
 
 impl Consumer {
@@ -108,6 +112,7 @@ impl Consumer {
             last_heartbeat: now,
             unsaved: true,
             last_save: now,
+            released: None,
         };
         consumer.start(store)?;
         Ok(consumer)
@@ -134,6 +139,7 @@ impl Consumer {
             last_heartbeat: now,
             unsaved: false,
             last_save: now,
+            released: None,
         };
         consumer.state.skip_to(first_seq);
         consumer.count_filtered_pending(store)?;
@@ -292,8 +298,40 @@ impl Consumer {
         Ok(())
     }
 
-    fn wants(&self, subject: &[u8]) -> bool {
+    pub fn wants(&self, subject: &[u8]) -> bool {
         self.filters.is_empty() || self.filters.iter().any(|f| subject_matches(f, subject))
+    }
+
+    /// Whether this consumer still has to deliver the message, or have it
+    /// acknowledged: what keeps a message in an interest stream
+    pub fn needs(&self, seq: u64, subject: &[u8]) -> bool {
+        self.wants(subject)
+            && (seq >= self.next_seq
+                || self.state.pending.contains_key(&seq)
+                || self.initial.contains(&seq))
+    }
+
+    /// Records the messages this consumer finishes with, or stops doing so
+    pub fn track_releases(&mut self, on: bool) {
+        match (on, &self.released) {
+            (true, None) => self.released = Some(Vec::new()),
+            (false, Some(_)) => self.released = None,
+            _ => {}
+        }
+    }
+
+    /// The messages finished with since the last call
+    pub fn take_released(&mut self) -> Vec<u64> {
+        self.released
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn release(&mut self, seq: u64) {
+        if let Some(released) = &mut self.released {
+            released.push(seq);
+        }
     }
 
     /// Messages not yet delivered
@@ -543,6 +581,7 @@ impl Consumer {
         } else {
             self.state.delivered = self.state.delivered.max(msg.seq);
             self.state.ack_floor = self.state.delivered;
+            self.release(msg.seq);
         }
         self.unsaved = true;
         self.last_active = now;
@@ -579,6 +618,7 @@ impl Consumer {
                 let acked: Vec<u64> = seqs.into_iter().filter(|s| self.state.ack(*s)).collect();
                 for s in &acked {
                     self.deliveries.remove(s);
+                    self.release(*s);
                 }
                 self.unsaved |= !acked.is_empty();
                 acked
@@ -641,6 +681,21 @@ impl Consumer {
             self.last_active = now;
         }
         self.pump(stream, store, router)
+    }
+
+    /// The consumer is being deleted: its waiting pull requests end
+    pub fn on_delete(&mut self, router: &dyn Router) {
+        for w in self.waiting.drain(..) {
+            router.route(
+                &w.reply,
+                Message {
+                    subject: w.reply.clone(),
+                    reply: None,
+                    headers: Some(status_headers("409 Consumer Deleted", &[])),
+                    payload: Bytes::new(),
+                },
+            );
+        }
     }
 
     /// An ephemeral consumer nobody has used for its inactive threshold

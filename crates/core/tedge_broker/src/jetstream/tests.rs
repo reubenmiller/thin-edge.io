@@ -579,3 +579,313 @@ fn purging_one_subject_keeps_the_others() {
         1
     );
 }
+
+fn info(t: &mut TestEngine, stream: &str) -> Value {
+    t.request(&format!("STREAM.INFO.{stream}"), Value::Null)
+}
+
+fn error_code(reply: &Value) -> u64 {
+    reply["error"]["err_code"].as_u64().unwrap_or(0)
+}
+
+#[test]
+fn rollup_headers_replace_the_subject_or_the_whole_stream() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "R", "subjects": ["r.>"]}));
+    let refused = t.publish("r.a", Some("NATS/1.0\r\nNats-Rollup: sub\r\n\r\n"), "x");
+    assert_eq!(
+        refused,
+        json!({"error": {"code": 500, "err_code": 10111, "description": "rollup not permitted"}, "stream": "R", "seq": 0})
+    );
+
+    create_stream(
+        &mut t,
+        json!({"name": "R2", "subjects": ["r2.>"], "allow_rollup_hdrs": true}),
+    );
+    t.publish("r2.a", None, "1");
+    t.publish("r2.a", None, "2");
+    t.publish("r2.b", None, "3");
+    let ack = t.publish("r2.a", Some("NATS/1.0\r\nNats-Rollup: sub\r\n\r\n"), "4");
+    assert_eq!(ack["seq"], 4);
+    let state = &info(&mut t, "R2")["state"];
+    assert_eq!(
+        (state["messages"].as_u64(), state["first_seq"].as_u64()),
+        (Some(2), Some(3))
+    );
+
+    t.publish("r2.c", Some("NATS/1.0\r\nNats-Rollup: ALL\r\n\r\n"), "5");
+    let state = &info(&mut t, "R2")["state"];
+    assert_eq!(
+        (state["messages"].as_u64(), state["first_seq"].as_u64()),
+        (Some(1), Some(5))
+    );
+
+    let bogus = t.publish("r2.c", Some("NATS/1.0\r\nNats-Rollup: bogus\r\n\r\n"), "6");
+    assert_eq!(
+        bogus["error"]["description"],
+        "rollup value invalid: \"bogus\""
+    );
+}
+
+#[test]
+fn deny_delete_deny_purge_and_sealed_protect_messages() {
+    let mut t = TestEngine::new();
+    let reply = t.request(
+        "STREAM.CREATE.X",
+        json!({"name": "X", "allow_rollup_hdrs": true, "deny_purge": true}),
+    );
+    assert_eq!(
+        reply["error"]["description"],
+        "roll-ups require the purge permission"
+    );
+
+    create_stream(
+        &mut t,
+        json!({"name": "D", "subjects": ["d"], "deny_delete": true, "deny_purge": true}),
+    );
+    t.publish("d", None, "1");
+    let reply = t.request("STREAM.MSG.DELETE.D", json!({"seq": 1}));
+    assert_eq!(error_code(&reply), 10057);
+    let reply = t.request("STREAM.PURGE.D", Value::Null);
+    assert_eq!(error_code(&reply), 10110);
+    let reply = t.request(
+        "STREAM.UPDATE.D",
+        json!({"name": "D", "subjects": ["d"], "deny_purge": true}),
+    );
+    assert_eq!(
+        reply["error"]["description"],
+        "stream configuration update can not cancel deny message deletes"
+    );
+
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    t.publish("s", None, "1");
+    let reply = t.request(
+        "STREAM.UPDATE.S",
+        json!({"name": "S", "subjects": ["s"], "sealed": true}),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(error_code(&t.publish("s", None, "2")), 10109);
+    assert_eq!(error_code(&t.request("STREAM.PURGE.S", Value::Null)), 10109);
+    let reply = t.request("STREAM.UPDATE.S", json!({"name": "S", "subjects": ["s"]}));
+    assert_eq!(error_code(&reply), 10052);
+}
+
+#[test]
+fn discard_new_refuses_with_the_limit_that_was_hit() {
+    let mut t = TestEngine::new();
+    let reply = t.request(
+        "STREAM.CREATE.P",
+        json!({"name": "P", "discard": "new", "discard_new_per_subject": true}),
+    );
+    assert_eq!(
+        reply["error"]["description"],
+        "discard new per subject requires max msgs per subject > 0"
+    );
+    create_stream(
+        &mut t,
+        json!({"name": "P", "subjects": ["p.>"], "discard": "new",
+               "discard_new_per_subject": true, "max_msgs_per_subject": 2}),
+    );
+    t.publish("p.a", None, "1");
+    t.publish("p.a", None, "2");
+    let refused = t.publish("p.a", None, "3");
+    assert_eq!(
+        refused["error"]["description"],
+        "maximum messages per subject exceeded"
+    );
+    assert_eq!(refused["error"]["code"], 503);
+    assert_eq!(t.publish("p.b", None, "1")["seq"], 3);
+
+    create_stream(
+        &mut t,
+        json!({"name": "B", "subjects": ["b"], "discard": "new", "max_bytes": 100}),
+    );
+    t.publish("b", None, &"x".repeat(60));
+    let refused = t.publish("b", None, &"x".repeat(60));
+    assert_eq!(refused["error"]["description"], "maximum bytes exceeded");
+}
+
+#[test]
+fn purge_can_keep_the_newest_or_stop_at_a_sequence() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.>"]}));
+    for i in 1..=10 {
+        t.publish(
+            if i % 2 == 0 { "s.even" } else { "s.odd" },
+            None,
+            &i.to_string(),
+        );
+    }
+    let reply = t.request("STREAM.PURGE.S", json!({"filter": "s.even", "keep": 2}));
+    assert_eq!(reply["purged"], 3);
+    let reply = t.request("STREAM.PURGE.S", json!({"filter": "s.odd", "seq": 5}));
+    assert_eq!(reply["purged"], 2);
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 5);
+    let reply = t.request("STREAM.PURGE.S", json!({"keep": 1}));
+    assert_eq!(reply["purged"], 4);
+    let state = &info(&mut t, "S")["state"];
+    assert_eq!(
+        (state["messages"].as_u64(), state["first_seq"].as_u64()),
+        (Some(1), Some(10))
+    );
+    let reply = t.request("STREAM.PURGE.S", json!({"keep": 1, "seq": 3}));
+    assert_eq!(error_code(&reply), 10003);
+}
+
+#[test]
+fn lowering_max_msgs_per_subject_trims_what_is_stored() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s.>"]}));
+    for _ in 0..5 {
+        t.publish("s.a", None, "x");
+        t.publish("s.b", None, "y");
+    }
+    let reply = t.request(
+        "STREAM.UPDATE.S",
+        json!({"name": "S", "subjects": ["s.>"], "max_msgs_per_subject": 2}),
+    );
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 4);
+    t.publish("s.a", None, "z");
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 4);
+}
+
+#[test]
+fn expected_last_msg_id_is_checked() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    t.publish("s", Some("NATS/1.0\r\nNats-Msg-Id: a\r\n\r\n"), "1");
+    let ok = t.publish(
+        "s",
+        Some("NATS/1.0\r\nNats-Expected-Last-Msg-Id: a\r\nNats-Msg-Id: b\r\n\r\n"),
+        "2",
+    );
+    assert_eq!(ok["seq"], 2);
+    let refused = t.publish(
+        "s",
+        Some("NATS/1.0\r\nNats-Expected-Last-Msg-Id: a\r\n\r\n"),
+        "3",
+    );
+    assert_eq!(refused["error"]["description"], "wrong last msg ID: b");
+}
+
+#[test]
+fn unsupported_stream_settings_are_refused() {
+    let mut t = TestEngine::new();
+    for setting in [
+        json!({"allow_msg_ttl": true}),
+        json!({"republish": {"src": ">", "dest": "x.>"}}),
+    ] {
+        let mut config = json!({"name": "S"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(setting.as_object().unwrap().clone());
+        let reply = t.request("STREAM.CREATE.S", config);
+        assert_eq!(error_code(&reply), 10052, "{reply}");
+    }
+    // Settings turned off are fine.
+    create_stream(
+        &mut t,
+        json!({"name": "S", "allow_msg_ttl": false, "republish": null}),
+    );
+}
+
+#[test]
+fn interest_streams_keep_messages_until_every_interested_consumer_acks() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "I", "subjects": ["i.>"], "retention": "interest"}),
+    );
+    // Nobody is interested yet: the sequence is used, the message dropped.
+    assert_eq!(t.publish("i.a", None, "0")["seq"], 1);
+    let state = &info(&mut t, "I")["state"];
+    assert_eq!(
+        (state["messages"].as_u64(), state["last_seq"].as_u64()),
+        (Some(0), Some(1))
+    );
+
+    create_consumer(
+        &mut t,
+        "I",
+        json!({"durable_name": "a", "ack_policy": "explicit", "filter_subject": "i.a"}),
+    );
+    create_consumer(
+        &mut t,
+        "I",
+        json!({"durable_name": "all", "ack_policy": "explicit"}),
+    );
+    t.publish("i.a", None, "1");
+    t.publish("i.b", None, "2");
+    assert_eq!(info(&mut t, "I")["state"]["messages"], 2);
+
+    let got = t.fetch("I", "all", 2);
+    for (_, ack) in &got {
+        t.send(ack, None, None, "+ACK");
+    }
+    // i.b had only "all" interested; i.a still waits for "a".
+    assert_eq!(info(&mut t, "I")["state"]["messages"], 1);
+    let got = t.fetch("I", "a", 1);
+    t.send(&got[0].1, None, None, "+ACK");
+    assert_eq!(info(&mut t, "I")["state"]["messages"], 0);
+
+    // Deleting a consumer gives up its interest.
+    t.publish("i.a", None, "3");
+    let reply = t.request("CONSUMER.DELETE.I.all", Value::Null);
+    assert_eq!(reply["success"], true);
+    assert_eq!(info(&mut t, "I")["state"]["messages"], 1);
+    let reply = t.request("CONSUMER.DELETE.I.a", Value::Null);
+    assert_eq!(reply["success"], true);
+    assert_eq!(info(&mut t, "I")["state"]["messages"], 0);
+}
+
+#[test]
+fn work_queue_consumers_must_ack_explicitly_and_not_overlap() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "W", "subjects": ["w.>"], "retention": "workqueue"}),
+    );
+    let codes: Vec<u64> = [
+        json!({"durable_name": "c", "ack_policy": "none"}),
+        json!({"durable_name": "c", "ack_policy": "all"}),
+        json!({"durable_name": "c", "ack_policy": "explicit", "deliver_policy": "new"}),
+    ]
+    .into_iter()
+    .map(|config| error_code(&create_consumer(&mut t, "W", config)))
+    .collect();
+    assert_eq!(codes, vec![10084, 10098, 10101]);
+
+    let ok = create_consumer(
+        &mut t,
+        "W",
+        json!({"durable_name": "a", "ack_policy": "explicit", "filter_subject": "w.a"}),
+    );
+    assert!(ok.get("error").is_none(), "{ok}");
+    let overlap = create_consumer(
+        &mut t,
+        "W",
+        json!({"durable_name": "b", "ack_policy": "explicit", "filter_subject": "w.*"}),
+    );
+    assert_eq!(error_code(&overlap), 10100);
+    let unfiltered = create_consumer(
+        &mut t,
+        "W",
+        json!({"durable_name": "b", "ack_policy": "explicit"}),
+    );
+    assert_eq!(error_code(&unfiltered), 10099);
+    // Updating a consumer does not conflict with itself.
+    let again = create_consumer(
+        &mut t,
+        "W",
+        json!({"durable_name": "a", "ack_policy": "explicit", "filter_subject": "w.a"}),
+    );
+    assert!(again.get("error").is_none(), "{again}");
+
+    let reply = t.request(
+        "STREAM.UPDATE.W",
+        json!({"name": "W", "subjects": ["w.>"], "retention": "limits"}),
+    );
+    assert_eq!(error_code(&reply), 10052);
+}

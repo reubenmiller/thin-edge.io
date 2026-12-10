@@ -50,8 +50,79 @@ pub(crate) struct StreamConfig {
     pub duplicate_window: i64,
     #[serde(default)]
     pub allow_direct: bool,
+    #[serde(default)]
+    pub mirror_direct: bool,
+    #[serde(default)]
+    pub sealed: bool,
+    #[serde(default)]
+    pub deny_delete: bool,
+    #[serde(default)]
+    pub deny_purge: bool,
+    #[serde(default)]
+    pub allow_rollup_hdrs: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discard_new_per_subject: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<SourceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Settings of nats-server streams that change what is stored or delivered,
+/// and that this broker does not implement: a stream asking for one is
+/// refused rather than created without it
+const UNSUPPORTED_STREAM_SETTINGS: &[(&str, &str)] = &[
+    ("subject_transform", "stream subject transforms"),
+    ("republish", "republish"),
+    ("allow_msg_ttl", "per-message TTL"),
+    ("subject_delete_marker_ttl", "subject delete markers"),
+    ("allow_msg_counter", "counters"),
+    ("allow_atomic", "atomic batch publish"),
+    ("allow_msg_schedules", "message schedules"),
+];
+
+/// Where a mirror or a source takes its messages from
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SourceConfig {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub opt_start_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opt_start_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_transforms: Vec<SubjectTransform>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SubjectTransform {
+    pub src: String,
+    pub dest: String,
+}
+
+impl SourceConfig {
+    /// Identifies a source among the sources of a stream, as nats-server
+    /// does: the same stream may be sourced twice with different filters
+    pub fn key(&self) -> String {
+        let (filter, dest) = self.filter_and_dest();
+        format!("{} {filter} {dest}", self.name)
+    }
+
+    /// The filter and destination written in `Nats-Stream-Source`
+    pub fn filter_and_dest(&self) -> (String, String) {
+        match self.subject_transforms.first() {
+            Some(t) => (t.src.clone(), t.dest.clone()),
+            None => (
+                self.filter_subject.clone().unwrap_or_else(|| ">".into()),
+                ">".into(),
+            ),
+        }
+    }
 }
 
 impl StreamConfig {
@@ -68,6 +139,146 @@ impl StreamConfig {
             };
         }
         self.num_replicas = self.num_replicas.max(1);
+        if self.mirror.is_some() {
+            // A mirror is fed by its origin only.
+            self.subjects.clear();
+        }
+        for source in self.mirror.iter_mut().chain(self.sources.iter_mut()) {
+            if source.filter_subject.as_deref() == Some("") {
+                source.filter_subject = None;
+            }
+        }
+    }
+
+    /// Checks what nats-server checks of a new configuration, and refuses
+    /// settings this broker does not implement
+    pub fn validate(&self, original: Option<&StreamConfig>) -> Result<(), ApiError> {
+        for (key, what) in UNSUPPORTED_STREAM_SETTINGS {
+            if self.extra.get(*key).is_some_and(is_set) {
+                return Err(ApiError::new(
+                    400,
+                    10052,
+                    format!("{what} ({key}) is not supported"),
+                ));
+            }
+        }
+        if !matches!(self.retention.as_str(), "limits" | "interest" | "workqueue") {
+            return Err(ApiError::bad_request(format!(
+                "invalid retention policy {:?}",
+                self.retention
+            )));
+        }
+        if !matches!(self.discard.as_str(), "old" | "new") {
+            return Err(ApiError::bad_request(format!(
+                "invalid discard policy {:?}",
+                self.discard
+            )));
+        }
+        if self.allow_rollup_hdrs && self.deny_purge {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "roll-ups require the purge permission",
+            ));
+        }
+        if self.discard_new_per_subject {
+            if !self.discards_new() {
+                return Err(ApiError::new(
+                    500,
+                    10052,
+                    "discard new per subject requires discard new policy to be set",
+                ));
+            }
+            if self.max_msgs_per_subject <= 0 {
+                return Err(ApiError::new(
+                    500,
+                    10052,
+                    "discard new per subject requires max msgs per subject > 0",
+                ));
+            }
+        }
+        if self.mirror.is_some() || !self.sources.is_empty() {
+            return Err(ApiError::new(
+                400,
+                10052,
+                "mirrors and sources are not supported",
+            ));
+        }
+        if let Some(mirror) = &self.mirror {
+            if !self.sources.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10031,
+                    "stream mirrors can not also contain other sources",
+                ));
+            }
+            if mirror.filter_subject.is_some() && !mirror.subject_transforms.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10033,
+                    "stream mirror can not contain both a filter subject and subject transforms",
+                ));
+            }
+            if mirror.name == self.name {
+                return Err(ApiError::bad_request("a stream can not mirror itself"));
+            }
+        }
+        for source in self.mirror.iter().chain(&self.sources) {
+            source.validate()?;
+        }
+        if self.sources.iter().any(|s| s.name == self.name) {
+            return Err(ApiError::bad_request("a stream can not source itself"));
+        }
+        let mut keys: Vec<String> = self.sources.iter().map(SourceConfig::key).collect();
+        keys.sort();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return Err(ApiError::new(
+                400,
+                10140,
+                "duplicate source configuration detected",
+            ));
+        }
+        let Some(original) = original else {
+            return Ok(());
+        };
+        if original.mirror != self.mirror {
+            return Err(ApiError::new(
+                400,
+                10055,
+                "stream mirror configuration can not be updated",
+            ));
+        }
+        if original.sealed && !self.sealed {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not unseal a sealed stream",
+            ));
+        }
+        if original.deny_delete && !self.deny_delete {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not cancel deny message deletes",
+            ));
+        }
+        if original.deny_purge && !self.deny_purge {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not cancel deny purge",
+            ));
+        }
+        if original.retention != self.retention
+            && (original.is_work_queue() || self.is_work_queue())
+        {
+            return Err(ApiError::new(
+                500,
+                10052,
+                "stream configuration update can not change retention policy to/from workqueue",
+            ));
+        }
+        Ok(())
     }
 
     /// Only file storage is supported: refuses memory storage as nats-server
@@ -92,6 +303,49 @@ impl StreamConfig {
 
     pub fn discards_new(&self) -> bool {
         self.discard == "new"
+    }
+
+    pub fn is_interest(&self) -> bool {
+        self.retention == "interest"
+    }
+}
+
+impl SourceConfig {
+    fn validate(&self) -> Result<(), ApiError> {
+        if self.extra.get("external").is_some_and(is_set) {
+            return Err(ApiError::new(
+                400,
+                10052,
+                "sources and mirrors in another domain or account (external) are not supported",
+            ));
+        }
+        if self.filter_subject.is_some() && !self.subject_transforms.is_empty() {
+            return Err(ApiError::new(
+                400,
+                10145,
+                "source with multiple subject transforms cannot also have a single subject filter",
+            ));
+        }
+        if self.subject_transforms.len() > 1 {
+            return Err(ApiError::new(
+                400,
+                10052,
+                "more than one subject transform per source is not supported",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A JSON value that turns a setting on: anything but null, false, zero or empty
+fn is_set(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
     }
 }
 
@@ -208,6 +462,10 @@ pub(crate) struct MsgGetRequest {
 #[serde(default)]
 pub(crate) struct PurgeRequest {
     pub filter: Option<String>,
+    /// Purge messages before this sequence
+    pub seq: u64,
+    /// Keep this many of the newest messages
+    pub keep: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -253,6 +511,15 @@ impl ApiError {
 
     pub fn internal(e: impl std::fmt::Display) -> Self {
         ApiError::new(500, 10049, e.to_string())
+    }
+
+    /// The `{"code":..,"err_code":..,"description":..}` object
+    pub fn error_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "err_code": self.err_code,
+            "description": self.description,
+        })
     }
 
     pub fn to_json(&self, kind: &str) -> Value {
