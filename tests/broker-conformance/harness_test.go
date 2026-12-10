@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -107,9 +108,20 @@ func TestHarness_DefaultTiers(t *testing.T) {
 		KindNATS:        all,
 		KindTedgeBroker: all,
 	}
+	// Other files register more tiers, so each kind must run at least these.
 	for kind, w := range want {
-		if got := DefaultTiers(kind); !reflect.DeepEqual(got, w) {
-			t.Errorf("DefaultTiers(%s) = %v, want %v", kind, got, w)
+		got := DefaultTiers(kind)
+		if !sort.StringsAreSorted(got) {
+			t.Errorf("DefaultTiers(%s) = %v, not sorted", kind, got)
+		}
+		has := map[string]bool{}
+		for _, tier := range got {
+			has[tier] = true
+		}
+		for _, tier := range w {
+			if !has[tier] {
+				t.Errorf("DefaultTiers(%s) = %v, missing %s", kind, got, tier)
+			}
 		}
 	}
 }

@@ -58,6 +58,7 @@ printed.
 | `BROKER_TIERS` | Comma-separated tiers to run instead of the kind's defaults, e.g. `core,js`. An unknown tier is an error. |
 | `BROKER_STRICT` | `1` turns the relaxed checks for known reference deviations (below) back into failures. |
 | `BROKER_ARGS` | For `mqtt-cmd`: the broker's arguments; `{mqtt_port}` and `{store}` are substituted. |
+| `BROKER_NATS_BIN` | nats-server, run as the hub of the `leaf` tier when the broker under test is not nats-server. Defaults to `nats-server` on `PATH`; without one, the tier is skipped. |
 | `GO_TEST_FLAGS`, `GO_TEST_TIMEOUT` | `run.sh` only: extra `go test` flags (e.g. `-run MQTT -v`) and the timeout (default `15m`). |
 
 The `CATS_BROKER_KIND`, `CATS_BROKER_BIN`, `CATS_TIERS` and `CATS_BROKER_ARGS`
@@ -83,6 +84,7 @@ Tests are grouped into tiers by feature; each test starts with
 | `mqtt` | `TestMQTT_` | all | MQTT 3.1.1 QoS 0/1/2, retained, persistent sessions, wills |
 | `mqtt-restart` | `TestMQTTRestart_` | all | acknowledged QoS 1 messages and retained messages survive a crash |
 | `mqtt-flow` | `TestMQTTFlow_` | all | a slow subscriber slows the publisher instead of losing messages |
+| `leaf` | `TestLeaf_` | nats, tedge-broker | the broker as a leaf node of a nats-server hub: interest both ways, queue groups, deny lists, reconnect, TLS, credentials, JetStream domain |
 
 `go test -run Harness_ListTiers -v .` prints the registry.
 
