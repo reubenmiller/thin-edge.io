@@ -9,9 +9,11 @@ package conformance
 // otherwise.
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +36,7 @@ func init() {
 		Prefix:      "TestLeaf_",
 		Kinds:       NATSKinds,
 		UsesMQTT:    true,
-		Description: "leaf node of a nats-server hub: interest in both directions, queue groups, deny lists, reconnect, TLS, credentials, JetStream domain",
+		Description: "leaf node of a nats-server hub: interest in both directions, queue groups, deny lists, hub permissions, a stalled hub, reconnect, TLS, credentials, JetStream domain",
 	})
 }
 
@@ -58,6 +60,10 @@ func hubBin(t *testing.T) string {
 	}
 	if bin, err := exec.LookPath("nats-server"); err == nil {
 		return bin
+	}
+	// In CI a missing hub is a mistake in the workflow, not a reason to pass.
+	if env("CI") == "true" {
+		t.Fatal("the leaf tier needs nats-server as the hub: set BROKER_NATS_BIN")
 	}
 	t.Skip("the leaf tier needs nats-server as the hub: set BROKER_NATS_BIN")
 	return ""
@@ -517,6 +523,171 @@ func TestLeaf_ReconnectsAndResendsInterest(t *testing.T) {
 	if m, err := lsub.NextMsg(5 * time.Second); err != nil || string(m.Data) != "after restart" {
 		t.Fatalf("subscription from before the hub restart: %v", err)
 	}
+}
+
+// The hub gives a permission-limited leaf user its permissions; the leaf keeps
+// to them, so local subscriptions and publishes outside them do not get the
+// connection closed as a protocol violation.
+func TestLeaf_HubPermissions(t *testing.T) {
+	requireTier(t, "leaf")
+	top := `authorization { users: [
+  {user: leaf, password: pw, permissions: {publish: {allow: ["up.>"], deny: ["up.private.>"]}, subscribe: {allow: ["down.>"]}}},
+  {user: app, password: pw}
+] }
+`
+	hub := startHub(t, "", top)
+	leaf := startLeaf(t, fmt.Sprintf("url: \"nats://leaf:pw@127.0.0.1:%d\"", hub.leafPort), "")
+	hnc := hub.connect(t, nats.UserInfo("app", "pw"))
+	lnc := mustNATS(t, leaf)
+
+	// Local subscriptions outside the leaf user's permissions, literal and wildcard
+	for _, s := range []string{"other.x", "_INBOX.foo.>", "te.>"} {
+		if _, err := lnc.SubscribeSync(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	down, _ := lnc.SubscribeSync("down.x")
+	lnc.Flush()
+	up, _ := hnc.SubscribeSync("up.>")
+	other, _ := hnc.SubscribeSync("other.>")
+	hnc.Flush()
+
+	// hub to leaf, within the permissions
+	deadline := time.Now().Add(15 * time.Second)
+	var m *nats.Msg
+	for m == nil && time.Now().Before(deadline) {
+		hnc.Publish("down.x", []byte("cmd"))
+		m, _ = down.NextMsg(200 * time.Millisecond)
+	}
+	if m == nil {
+		t.Fatal("down.x did not reach the leaf")
+	}
+	// leaf to hub, within the permissions; what is outside them is not sent
+	deadline = time.Now().Add(15 * time.Second)
+	m = nil
+	for m == nil && time.Now().Before(deadline) {
+		lnc.Publish("other.y", []byte("not allowed"))
+		lnc.Publish("up.private.y", []byte("denied"))
+		lnc.Publish("up.y", []byte("ok"))
+		m, _ = up.NextMsg(200 * time.Millisecond)
+	}
+	if m == nil {
+		t.Fatal("up.y did not reach the hub")
+	}
+	if m.Subject != "up.y" {
+		t.Fatalf("hub got %q, want up.y", m.Subject)
+	}
+	expectNone(t, other, 300*time.Millisecond)
+
+	// The connection stays up: the hub saw no violation and did not close it
+	time.Sleep(2 * time.Second)
+	for {
+		m, err := up.NextMsg(50 * time.Millisecond)
+		if err != nil {
+			break
+		}
+		if m.Subject != "up.y" {
+			t.Fatalf("hub got %q, which the leaf user may not publish", m.Subject)
+		}
+	}
+	lnc.Publish("up.later", []byte("still up"))
+	if m, err := up.NextMsg(5 * time.Second); err != nil || m.Subject != "up.later" {
+		t.Fatalf("up.later did not reach the hub: %v", err)
+	}
+	log, err := os.ReadFile(filepath.Join(hub.dir, "hub.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "Violation") {
+		t.Fatalf("the hub reported a violation:\n%s", log)
+	}
+	// (a connection without "Remote:" is the harness waiting for the port)
+	for _, line := range strings.Split(string(log), "\n") {
+		if strings.Contains(line, "Leafnode connection closed") && strings.Contains(line, "Remote:") {
+			t.Fatalf("the hub closed the leaf connection:\n%s", log)
+		}
+	}
+}
+
+// A hub that stops reading (a hung hub, a half-open connection) is dropped
+// after the write deadline (10s in nats-server), and the leaf connects again;
+// its local clients are served all along. The hub is a fake that sends INFO,
+// asks for everything and then reads nothing.
+func TestLeaf_StalledHubIsDropped(t *testing.T) {
+	requireTier(t, "leaf")
+	hubBin(t) // only for the tier's skip and CI rules
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	conns := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				close(conns)
+				return
+			}
+			conns <- c
+		}
+	}()
+	leaf := startLeaf(t, fmt.Sprintf("url: \"nats://%s\"", ln.Addr()), "")
+
+	accept := func(within time.Duration) net.Conn {
+		t.Helper()
+		select {
+		case c, ok := <-conns:
+			if !ok {
+				t.Fatal("listener closed")
+			}
+			return c
+		case <-time.After(within):
+			return nil
+		}
+	}
+	hub := accept(15 * time.Second)
+	if hub == nil {
+		t.Fatal("the leaf did not connect to the hub")
+	}
+	defer hub.Close()
+	hub.(*net.TCPConn).SetReadBuffer(4096)
+	fmt.Fprintf(hub, "INFO {\"server_id\":\"NFAKEHUB\",\"server_name\":\"fake\",\"version\":\"2.15.3\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"client_id\":7,\"leafnode_urls\":[]}\r\n")
+	r := bufio.NewReader(hub)
+	hub.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("no CONNECT from the leaf: %v", err)
+		}
+		if strings.HasPrefix(line, "CONNECT ") {
+			break
+		}
+	}
+	fmt.Fprintf(hub, "LS+ >\r\n")
+	time.Sleep(300 * time.Millisecond)
+
+	// Far more than the connection takes
+	lnc := mustNATS(t, leaf)
+	payload := make([]byte, 100_000)
+	for i := 0; i < 300; i++ {
+		if err := lnc.Publish("big.x", payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := lnc.FlushTimeout(10 * time.Second); err != nil {
+		t.Fatalf("the leaf stopped serving its clients: %v", err)
+	}
+	started := time.Now()
+	roundTrip(t, lnc, uniq("local."))
+
+	again := accept(30 * time.Second)
+	if again == nil {
+		t.Fatal("the leaf kept the stalled connection for 30s")
+	}
+	defer again.Close()
+	t.Logf("the leaf connected again %v after the stall", time.Since(started).Round(time.Second))
+	roundTrip(t, lnc, uniq("local."))
 }
 
 func TestLeaf_UserPassword(t *testing.T) {
