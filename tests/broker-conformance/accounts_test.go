@@ -5,7 +5,10 @@ package conformance
 // accounts that enable it.
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -338,4 +341,110 @@ accounts {
 	if m, err := watch.NextMsg(300 * time.Millisecond); err == nil {
 		t.Fatalf("other account got %s", m.Subject)
 	}
+}
+
+// rawClient is a NATS connection without a client library, for what the
+// libraries never send, such as a second CONNECT.
+type rawClient struct {
+	t    *testing.T
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+func dialRaw(t *testing.T, b *Broker) *rawClient {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", b.Port), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	c := &rawClient{t: t, conn: conn, r: bufio.NewReader(conn)}
+	if info := c.line(5 * time.Second); !strings.HasPrefix(info, "INFO ") {
+		t.Fatalf("expected INFO, got %q", info)
+	}
+	return c
+}
+
+func (c *rawClient) send(s string) {
+	c.t.Helper()
+	if _, err := c.conn.Write([]byte(s)); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// line returns the next line, or "" if none arrives in time
+func (c *rawClient) line(timeout time.Duration) string {
+	c.conn.SetReadDeadline(time.Now().Add(timeout))
+	l, err := c.r.ReadString('\n')
+	if err != nil {
+		return ""
+	}
+	return strings.TrimRight(l, "\r\n")
+}
+
+// expect skips PINGs from the server until the line want
+func (c *rawClient) expect(want string) {
+	c.t.Helper()
+	for {
+		got := c.line(5 * time.Second)
+		if got == "PING" {
+			c.send("PONG\r\n")
+			continue
+		}
+		if got != want {
+			c.t.Fatalf("expected %q, got %q", want, got)
+		}
+		return
+	}
+}
+
+func (c *rawClient) login(user string) {
+	c.t.Helper()
+	c.send(`CONNECT {"verbose":false,"user":"` + user + `","pass":"` + user + `"}` + "\r\nPING\r\n")
+	c.expect("PONG")
+}
+
+// A client that sends CONNECT again on an open connection is logged in
+// again: subscriptions of the first login stop, and it gets only the
+// traffic of the account it logged in to last.
+func TestAccounts_SecondConnectDropsSubscriptions(t *testing.T) {
+	requireTier(t, "accounts")
+	b := startBroker(t, accountsConfig, "")
+	pubA := mustNATS(t, b, nats.UserInfo("a", "a"))
+	pubB := mustNATS(t, b, nats.UserInfo("b", "b"))
+	secret := uniq("secret")
+
+	c := dialRaw(t, b)
+	c.login("a")
+	c.send("SUB " + secret + ".> 1\r\nPING\r\n")
+	c.expect("PONG")
+	pubA.Publish(secret+".1", []byte("before"))
+	pubA.Flush()
+	c.expect("MSG " + secret + ".1 1 6")
+	c.expect("before")
+
+	c.login("b")
+	pubA.Publish(secret+".2", []byte("a"))
+	pubA.Flush()
+	pubB.Publish(secret+".3", []byte("b"))
+	pubB.Flush()
+	c.send("PING\r\n")
+	c.expect("PONG")
+	if l := c.line(500 * time.Millisecond); l != "" && l != "PING" {
+		t.Fatalf("subscription of the first login still delivers: %q", l)
+	}
+
+	// New subscriptions are in account B
+	c.send("SUB " + secret + ".> 2\r\nPING\r\n")
+	c.expect("PONG")
+	pubA.Publish(secret+".4", []byte("a"))
+	pubA.Flush()
+	pubB.Publish(secret+".5", []byte("b"))
+	pubB.Flush()
+	c.expect("MSG " + secret + ".5 2 1")
+	c.expect("b")
+
+	// A wrong password closes the connection
+	c.send(`CONNECT {"verbose":false,"user":"a","pass":"wrong"}` + "\r\nPING\r\n")
+	c.expect("-ERR 'Authorization Violation'")
 }

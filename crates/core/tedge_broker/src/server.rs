@@ -992,14 +992,25 @@ impl Connection {
         };
         match self.broker.auth.authenticate(&creds) {
             Ok(user) => {
-                self.deny = user.as_ref().and_then(|u| deny_list(u));
-                if let Some(user) = &user {
-                    debug!(
-                        "Client {} authenticated as {:?} in account {}",
-                        self.client.id, user.name, user.account.name
-                    );
-                    self.account = user.account.clone();
+                if self.authenticated {
+                    // As nats-server: a client that logs in again, possibly
+                    // as another user or into another account, loses its
+                    // subscriptions, which belong to the earlier login.
+                    debug!("Client {} logs in again", self.client.id);
+                    self.remove_all_subscriptions();
+                    self.replies.clear();
                 }
+                self.deny = user.as_ref().and_then(|u| deny_list(u));
+                self.account = match &user {
+                    Some(user) => {
+                        debug!(
+                            "Client {} authenticated as {:?} in account {}",
+                            self.client.id, user.name, user.account.name
+                        );
+                        user.account.clone()
+                    }
+                    None => self.broker.accounts.global().clone(),
+                };
                 self.user = user;
                 self.authenticated = true;
                 Ok(())
@@ -1234,6 +1245,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(broker.home().subs.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_logs_in_again_loses_its_subscriptions() {
+        let config: BrokerConfig = r#"
+            accounts {
+              A { users: [{user: a, password: a}] }
+              B { users: [{user: b, password: b}] }
+            }
+            authorization { token: t0ken }
+        "#
+        .parse()
+        .unwrap();
+        let accounts = Accounts::new(&config).unwrap();
+        let auth = Authenticator::new(
+            config.auth.as_ref(),
+            None,
+            false,
+            &accounts,
+            crate::security::Scope::Nats,
+        )
+        .unwrap();
+        let broker = Broker::with_security(config, None, auth);
+        let count = |name: &str| accounts.by_name(name).unwrap().subs.read().unwrap().len();
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send(
+                "CONNECT {\"user\":\"a\",\"pass\":\"a\"}\r\nSUB secret.> 1\r\nSUB x 2\r\nPING\r\n",
+            )
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("A"), 2);
+
+        client
+            .send("CONNECT {\"user\":\"b\",\"pass\":\"b\"}\r\nSUB y 3\r\nPING\r\n")
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("A"), 0, "subscriptions of the first login are left");
+        assert_eq!(count("B"), 1);
+
+        // A token login has no restrictions, in the global account
+        client
+            .send("CONNECT {\"auth_token\":\"t0ken\"}\r\nSUB z 4\r\nPING\r\n")
+            .await;
+        client.expect("PONG").await;
+        assert_eq!(count("B"), 0);
+        assert_eq!(count("$G"), 1);
+
+        // A failed login closes the connection, which removes its subscriptions
+        client
+            .send("CONNECT {\"user\":\"a\",\"pass\":\"wrong\"}\r\n")
+            .await;
+        client.expect("-ERR 'Authorization Violation'").await;
+        timeout(Duration::from_secs(5), client.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count("$G"), 0);
     }
 
     struct TestClient {
