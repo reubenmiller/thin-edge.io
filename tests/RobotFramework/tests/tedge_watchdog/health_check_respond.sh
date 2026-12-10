@@ -14,11 +14,12 @@ HEALTH_STATUS_TOPIC="te/device/main/service/$SERVICE_NAME/status/health"
 echo "Respond: $RESPOND"
 
 while true; do
-    mosquitto_sub -p 8883 --cafile /etc/mosquitto/ca_certificates/ca.crt -C 1 -t "$HEALTH_CHECK_TOPIC"
+    # tedge mqtt connects as configured in tedge.toml (port, TLS), as the real service does
+    tedge mqtt sub --count 1 "$HEALTH_CHECK_TOPIC"
     echo "got check"
     if [ "$RESPOND" != 0 ]; then
         message=$(echo '{"status":"up"}' | jq -c --argjson pid $$ --argjson time "$(date +%s)" '. + {pid: $pid, time: $time}')
-        mosquitto_pub -p 8883 --cafile /etc/mosquitto/ca_certificates/ca.crt -t "$HEALTH_STATUS_TOPIC" -m "$message"
+        tedge mqtt pub "$HEALTH_STATUS_TOPIC" "$message"
         echo "sent response" "$message"
     fi
 done

@@ -14,14 +14,12 @@ mosquitto:
 
 `bootstrap-tedge-broker-dropin.sh` runs the usual `/setup/bootstrap.sh`, then:
 
-- serves the secure listener that `bootstrap.sh` adds to mosquitto (port 8883,
-  its server certificate, client certificates optional) from tedge-broker, as
-  `mqtt.external.*`, and sets `mqtt.bridge.built_in true` (tedge-broker has no
-  mosquitto bridge)
-- points the local clients at the plain listener on 1883 instead of 8883:
-  `mqtt.external.*` is tedge-broker's only extra listener, and the tests with
-  child devices set it up for themselves, which takes 8883 away (mosquitto keeps
-  both). So TLS between the local clients and the broker is not covered here
+- sets `mqtt.bridge.built_in true` (tedge-broker has no mosquitto bridge)
+- points the local clients at the plain listener on 1883 instead of the secure
+  listener that `bootstrap.sh` adds to mosquitto on 8883: tedge-broker's only
+  extra listener is `mqtt.external.*`, which the tests with child devices set up
+  for themselves as a plain listener. So TLS between the local clients and the
+  broker is not covered here (the conformance suite covers TLS)
 - sets `broker.mqtt.message_log.path` to `/var/log/mosquitto`, so that
   tedge-broker records the messages it receives as mosquitto's message logger
   plugin does: `mqtt-log`, and so `Should Have MQTT Messages`, work unchanged

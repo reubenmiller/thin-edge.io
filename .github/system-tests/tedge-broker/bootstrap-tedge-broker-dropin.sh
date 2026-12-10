@@ -3,12 +3,12 @@
 # drop-in replacement of mosquitto: the components keep their own services
 # (tedge-agent, tedge-mapper-*), and only the broker changes.
 #
-# - tedge-broker.service runs in place of mosquitto, on the same ports: 1883, and
-#   the secure listener that bootstrap.sh adds to mosquitto on 8883 (its server
-#   certificate, client certificates optional), served as mqtt.external.*
-# - the local clients use the plain listener on 1883, not 8883: mqtt.external.*
-#   is tedge-broker's only extra listener, and the tests with child devices set
-#   it up for themselves, which takes 8883 away (mosquitto keeps both)
+# - tedge-broker.service runs in place of mosquitto, on its port (1883). The
+#   local clients use it instead of the secure listener that bootstrap.sh adds to
+#   mosquitto (8883, conf.d/secure-listener.conf): tedge-broker's only extra
+#   listener is mqtt.external.*, which the tests with child devices set up for
+#   themselves (as a plain listener), so it cannot also serve 8883. The client
+#   certificates bootstrap.sh makes are still there for the tests that use them.
 # - it runs as the user of /etc/tedge/system.toml, as the components do (it
 #   switches to it itself, so a custom user needs no override)
 # - mosquitto.service is an alias of tedge-broker.service, so that tests which
@@ -37,17 +37,6 @@ TEDGE_GROUP=$(system_toml_value group)
 TEDGE_USER=${TEDGE_USER:-tedge}
 TEDGE_GROUP=${TEDGE_GROUP:-tedge}
 
-MOSQUITTO_CERTS=/etc/mosquitto/ca_certificates
-if [ -f "$MOSQUITTO_CERTS/server.crt" ] && [ -f "$MOSQUITTO_CERTS/server.key" ]; then
-    BROKER_CERTS=/etc/tedge/device-local-certs/tedge-broker
-    mkdir -p "$BROKER_CERTS"
-    cp "$MOSQUITTO_CERTS/server.crt" "$MOSQUITTO_CERTS/server.key" "$BROKER_CERTS/"
-    chown -R "$TEDGE_USER:$TEDGE_GROUP" "$BROKER_CERTS"
-    chmod 600 "$BROKER_CERTS/server.key"
-    tedge config set mqtt.external.bind.port 8883
-    tedge config set mqtt.external.cert_file "$BROKER_CERTS/server.crt"
-    tedge config set mqtt.external.key_file "$BROKER_CERTS/server.key"
-fi
 for key in mqtt.client.port mqtt.client.auth.ca_file mqtt.client.auth.cert_file mqtt.client.auth.key_file; do
     tedge config unset "$key"
 done
