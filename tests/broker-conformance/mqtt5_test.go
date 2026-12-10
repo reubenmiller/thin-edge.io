@@ -640,6 +640,43 @@ func TestMQTT5_MessageExpiry(t *testing.T) {
 	late.none(300 * time.Millisecond)
 }
 
+// A message expiry interval of 0 is no expiry: the message is delivered and
+// a retained one stays.
+func TestMQTT5_MessageExpiryOfZeroNeverExpires(t *testing.T) {
+	requireTier(t, "mqtt5")
+	topic := uniq("exp0/")
+	sub, _ := connectV5(t, broker, uniq("sub"), true, nil)
+	sub.subscribe(1, nil, packets.SubOptions{Topic: topic + "/#", QoS: 1})
+	pub, _ := connectV5(t, broker, uniq("pub"), true, nil)
+	pub.pub(&packets.Publish{Topic: topic + "/zero", QoS: 1, PacketID: 1, Payload: []byte("zero"),
+		Properties: &packets.Properties{MessageExpiry: u32(0)}})
+	pub.pub(&packets.Publish{Topic: topic + "/none", QoS: 1, PacketID: 2, Payload: []byte("none")})
+	pub.pub(&packets.Publish{Topic: topic + "/retained", QoS: 1, PacketID: 3, Retain: true, Payload: []byte("r"),
+		Properties: &packets.Properties{MessageExpiry: u32(0)}})
+	for _, want := range []string{"zero", "none", "r"} {
+		got := sub.publish()
+		if string(got.Payload) != want {
+			t.Fatalf("got %q (%s), want %q", got.Payload, got.Topic, want)
+		}
+		if e := got.Properties.MessageExpiry; e != nil && *e != 0 {
+			t.Fatalf("%q: message expiry %d", want, *e)
+		}
+		sub.ack(got)
+	}
+
+	// The retained message is still there for later subscribers, twice.
+	for i := 0; i < 2; i++ {
+		late, _ := connectV5(t, broker, uniq("late"), true, nil)
+		late.subscribe(1, nil, packets.SubOptions{Topic: topic + "/#", QoS: 1})
+		got := late.publish()
+		if string(got.Payload) != "r" || !got.Retain {
+			t.Fatalf("subscriber %d got %q retained=%t", i, got.Payload, got.Retain)
+		}
+		late.ack(got)
+	}
+	pub.pub(&packets.Publish{Topic: topic + "/retained", QoS: 1, PacketID: 4, Retain: true})
+}
+
 func TestMQTT5_TopicAliasesFromTheClient(t *testing.T) {
 	requireTier(t, "mqtt5")
 	topic := uniq("alias/")

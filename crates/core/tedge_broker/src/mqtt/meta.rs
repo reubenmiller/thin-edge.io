@@ -11,7 +11,7 @@
 //! | response topic | the reply subject |
 //! | correlation data | header `Nmqtt-Correlation`, base64 |
 //! | payload format indicator 1 (UTF-8) | header `Nmqtt-Format: 1` |
-//! | message expiry interval | header `Nmqtt-Expires`: when it expires, in milliseconds since the Unix epoch |
+//! | message expiry interval, if not 0 | header `Nmqtt-Expires`: when it expires, in milliseconds since the Unix epoch |
 //! | the retain flag of the publish | header `Nmqtt-Retain: 1`, for Retain As Published |
 //!
 //! Headers of NATS messages become user properties the same way, so a NATS
@@ -78,7 +78,8 @@ pub(crate) fn headers(props: &Properties, retain: bool, now_ms: u64) -> Option<B
     if props.payload_format == Some(1) {
         line(FORMAT, b"1");
     }
-    if let Some(expiry) = props.message_expiry {
+    // An interval of 0 is no expiry, as for mosquitto
+    if let Some(expiry) = props.message_expiry.filter(|e| *e > 0) {
         let at = now_ms.saturating_add(u64::from(expiry) * 1000);
         line(EXPIRES, at.to_string().as_bytes());
     }
@@ -287,6 +288,24 @@ mod tests {
             headers(&Properties::default(), true, 0).as_deref(),
             Some(&b"NATS/1.0\r\nNmqtt-Retain: 1\r\n\r\n"[..])
         );
+    }
+
+    #[test]
+    fn a_message_expiry_interval_of_0_never_expires() {
+        let props = Properties {
+            message_expiry: Some(0),
+            ..Properties::default()
+        };
+        assert_eq!(headers(&props, false, 5_000), None);
+        let props = Properties {
+            message_expiry: Some(0),
+            content_type: Some("text/plain".into()),
+            ..Properties::default()
+        };
+        let meta = Meta::parse(&headers(&props, false, 5_000).unwrap());
+        assert_eq!(meta.expires_at, None);
+        assert!(!meta.expired(u64::MAX));
+        assert_eq!(meta.properties(5_000).message_expiry, None);
     }
 
     #[test]
