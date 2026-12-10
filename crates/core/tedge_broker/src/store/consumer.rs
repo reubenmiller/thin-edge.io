@@ -78,7 +78,7 @@ impl ConsumerState {
             return false;
         }
         self.ack_floor = match self.pending.keys().next() {
-            Some(first_pending) => first_pending - 1,
+            Some(first_pending) => first_pending.saturating_sub(1),
             None => self.delivered,
         };
         true
@@ -112,6 +112,15 @@ mod tests {
         assert!(state.ack(4));
         assert_eq!(state.ack_floor, 4);
         assert!(!state.ack(4));
+    }
+
+    #[test]
+    fn a_damaged_state_with_sequence_zero_pending_can_be_acked() {
+        let mut state: ConsumerState =
+            serde_json::from_str(r#"{"delivered":5,"ack_floor":0,"pending":{"0":1,"5":1}}"#)
+                .unwrap();
+        assert!(state.ack(5));
+        assert_eq!(state.ack_floor, 0);
     }
 
     #[test]

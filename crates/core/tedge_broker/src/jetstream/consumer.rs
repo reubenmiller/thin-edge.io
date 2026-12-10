@@ -331,7 +331,8 @@ impl Consumer {
         self.waiting.push_back(Waiting {
             reply,
             remaining: request.batch.max(1),
-            expires: nanos(request.expires).map(|d| now + d),
+            // Beyond what an Instant can hold means never
+            expires: nanos(request.expires).and_then(|d| now.checked_add(d)),
             heartbeat: nanos(request.idle_heartbeat),
             last_heartbeat: now,
             no_wait: request.no_wait,
@@ -478,10 +479,10 @@ impl Consumer {
                 let dseq = self
                     .deliveries
                     .get(&msg.seq)
-                    .map_or(self.dseq + 1, |d| d.dseq);
+                    .map_or(self.dseq.saturating_add(1), |d| d.dseq);
                 (count, dseq)
             }
-            Source::Initial | Source::New => (1, self.dseq + 1),
+            Source::Initial | Source::New => (1, self.dseq.saturating_add(1)),
         };
         let pending_after = match source {
             Source::Redelivery => self.num_pending(store),

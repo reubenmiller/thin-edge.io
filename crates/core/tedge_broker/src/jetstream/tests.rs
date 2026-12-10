@@ -579,3 +579,21 @@ fn purging_one_subject_keeps_the_others() {
         1
     );
 }
+
+#[test]
+fn a_pull_request_that_never_expires_is_accepted() {
+    // The longest expiry a client can ask for
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    create_consumer(&mut t, "S", json!({"durable_name": "w"}));
+    t.send(
+        "$JS.API.CONSUMER.MSG.NEXT.S.w",
+        Some("inbox"),
+        None,
+        &format!(r#"{{"batch":1,"expires":{}}}"#, i64::MAX),
+    );
+    t.engine.tick();
+    t.take();
+    t.send("S", None, None, "late");
+    assert_eq!(deliveries(&t.take(), "inbox"), vec!["late"]);
+}
