@@ -62,29 +62,32 @@ until it lands, treat it as not supported.
 | Feature | Status | Notes |
 |---|---|---|
 | Stream create, update, info, delete, names, list | supported | tier `js` |
-| Limits: `max_msgs`, `max_bytes`, `max_age`, `max_msgs_per_subject`, `max_msg_size`, `max_consumers` | supported | discard old or new |
+| Limits: `max_msgs`, `max_bytes`, `max_age`, `max_msgs_per_subject`, `max_msg_size`, `max_consumers` | supported | discard old or new, `discard_new_per_subject`; lowering `max_msgs_per_subject` trims what is stored; tier `js-advanced` |
 | Limits retention | supported | |
-| Work-queue retention | supported | |
-| Interest retention | in progress | refused today |
+| Work-queue retention | supported | consumer rules (explicit ack, deliver all, no overlapping filters) checked with nats-server's error codes; tier `js-advanced` |
+| Interest retention | supported | messages nobody is interested in are not stored; tier `js-advanced` |
 | File storage, `sync_interval` (`always` or a period) | supported | stores survive restarts and crashes; tier `js-restart` |
 | Memory storage | not supported | refused with error 10028, as nats-server without memory reserved for JetStream |
 | Publish acks, dedupe with `Nats-Msg-Id` and `duplicate_window` | supported | |
 | `Nats-Expected-Stream`, `-Last-Sequence`, `-Last-Subject-Sequence` | supported | |
-| `Nats-Expected-Last-Msg-Id` | not supported | |
-| Purge | partial | whole stream and by subject; the `keep` and `seq` options are not supported |
-| Message get, direct get, message delete | supported | |
-| Rollup headers (`Nats-Rollup`) | in progress | |
-| Mirrors and sources | in progress | |
-| Subject transforms, republish, per-message TTL, counters, scheduling | not supported | features of newer nats-server versions than the one reported |
+| `Nats-Expected-Last-Msg-Id` | supported | |
+| Purge | supported | whole stream or by subject, with `keep` or `seq` |
+| `deny_delete`, `deny_purge`, `sealed` | supported | |
+| Message get, direct get, message delete | supported | direct get batches, `multi_last` and `start_time` end with `204 EOB`; `last_by_subj` may hold wildcards |
+| Rollup headers (`Nats-Rollup`) | supported | `sub` and `all`, with `allow_rollup_hdrs` |
+| Mirrors and sources | supported | streams of the same server, with filters and subject transforms; `external` (other domains or accounts) is not supported; tier `js-advanced` |
+| Stream subject transforms, republish, per-message TTL, counters, scheduling | not supported | refused with error 10052; features of newer nats-server versions than the one reported |
 | Consumers: durable and ephemeral, pull and push | supported | tier `js` |
 | Deliver policies: all, last, new, by start sequence, by start time, last per subject | supported | |
 | Ack policies: explicit, all, none; `ack_wait` redelivery, `max_deliver`, `max_ack_pending` | supported | |
 | Replay policy `instant` | supported | `original` (replay at the original pace) is not supported: messages are delivered at once |
 | Filter subjects (one or several), `headers_only`, idle heartbeats | supported | |
-| Flow control for push consumers | in progress | |
-| `backoff`, `rate_limit_bps`, `sample_freq`, pinned or overflow priority groups, pausing | not supported | |
+| Pull request limits: `max_waiting`, `max_batch`, `max_expires`, `max_bytes` | supported | 409 and 408 statuses as nats-server sends them; tier `js-advanced` |
+| Flow control for push consumers | supported | asks for an answer after about 1 MiB, stops at 2 MiB until answered |
+| Pausing consumers (`pause_until`, `CONSUMER.PAUSE`) | supported | |
+| `backoff`, `rate_limit_bps`, `sample_freq`, pinned or overflow priority groups | not supported | |
 | Key/value buckets (through client libraries) | supported | tier `kv` |
-| Object store | not supported | |
+| Object store (through client libraries) | supported | tier `objstore` |
 | Clustering, replicas > 1, leader election | out of scope | an edge broker runs as one server; a stream keeps one copy whatever `num_replicas` says (nats-server without a cluster refuses replicas > 1) |
 
 ## MQTT
