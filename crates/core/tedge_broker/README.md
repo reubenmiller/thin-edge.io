@@ -12,17 +12,27 @@ that has JetStream persistence and replay, and MQTT for existing clients. It sup
   limits, discard old or new, work-queue retention, dedupe by `Nats-Msg-Id`,
   `Nats-Expected-*` headers, purge (whole or by subject), message get and direct get
 - consumers: durable and ephemeral, pull and push, every deliver policy,
-  `explicit`/`all`/`none` acks, redelivery after `ack_wait`, idle heartbeats
-- key/value buckets through the standard client libraries (they are built on the above)
-- MQTT 3.1.1 (and 3.1) on the same subjects: QoS 0, 1 and 2, retained messages,
-  wills, persistent sessions, keep alive, and session takeover by client id
-- TLS (rustls) on both listeners, client certificates (`verify`), users picked by
-  client certificate (`verify_and_map`), users with passwords, a token,
-  `no_auth_user`, and publish/subscribe permissions, as in nats-server
+  `explicit`/`all`/`none` acks, redelivery after `ack_wait`, idle heartbeats,
+  pull request limits, pause, flow control
+- mirrors and sources, rollup headers, interest retention, deny flags, purge
+  options, direct get batches
+- key/value buckets and the object store through the standard client libraries
+- MQTT 5, 3.1.1 and 3.1 on the same subjects and sessions: QoS 0, 1 and 2,
+  retained messages, wills (with delay), persistent sessions with expiry,
+  properties, reason codes, topic aliases, subscription options and
+  identifiers, shared subscriptions (`$share/...`), message expiry
+- NATS and MQTT over websockets (ws and wss)
+- TLS (rustls) on every listener, client certificates (`verify`), users picked by
+  client certificate (`verify_and_map`), users with plain, bcrypt or
+  mosquitto `password_file` passwords, NKEYs, a token, `no_auth_user`,
+  publish/subscribe permissions, `allow_responses`, accounts with exports and
+  imports, and operator mode (JWTs), as in nats-server
+- leaf node remotes to a NATS hub, with a JetStream domain
 
-Not implemented: MQTT 5, websockets, hashed (bcrypt) passwords, NKEYs and JWTs, accounts,
-monitoring, mirrors and sources, rollup headers, interest retention, flow control,
-object store, clustering.
+`COMPATIBILITY.md` lists each feature against nats-server and mosquitto, what
+is missing (monitoring endpoints, `$SYS` events, auth callout, MQTT enhanced
+authentication, hub mode for leaf nodes, among others) and how the conformance
+suite in `tests/broker-conformance` checks it. Clustering is out of scope.
 
 ## TLS and authorization
 
@@ -194,9 +204,16 @@ mosquitto, on the external listener for child devices when `mqtt.external.bind.p
 is set: `mqtt.external.bind.address` (default `0.0.0.0`), with TLS from
 `cert_file` and `key_file`, and client certificates checked against `ca_path` (a
 file or a directory). Both listeners share sessions and retained messages.
-`mqtt.external.bind.interface` is not supported; the broker warns and does not
-open the external listener when it is set, or when the TLS settings are
+`mqtt.external.bind.interface` binds the external listener to the interface's
+address when the broker starts, as mosquitto's `bind_interface`. The broker
+warns and does not open the external listener when the TLS settings are
 incomplete. With `broker.config_file`, that file configures the listeners.
+
+Websocket listeners are off unless a port is set: `broker.nats.websocket.bind.port`
+(NATS, and MQTT on paths ending in `/mqtt`) and `broker.mqtt.websocket.bind.port`
+(MQTT on any path), each with `bind.address`, `cert_file`, `key_file`, `ca_path`
+and `allowed_origins`. `broker.leaf.*` connects the broker to a NATS hub as a
+leaf node; see `tedge config list --doc broker.leaf`.
 
 MQTT packets can be as large as the protocol allows (256 MiB), as with
 mosquitto. A topic level that is exactly `*` or `>` is refused, as it would be a
@@ -235,10 +252,16 @@ Inside `tedge run all`:
   only); `start`, `restart` and `is_active` of other components act on the
   `tedge` service, and `stop`, `enable` or `disable` of one component are refused.
 
-Not covered yet: the templated `tedge-mapper-*@` units do not conflict with the
-`tedge` service, and if `tedge-broker.service` is enabled but failed, `tedge connect`
-still restarts mosquitto. The collectd mapper is not part of the `tedge`
-service, and `tedge-watchdog` does not watch it. Only systemd units are packaged.
+The templated `tedge-mapper-*@` units conflict with the `tedge` service too.
+An enabled `tedge-broker` or `tedge` service is used even when it is not
+running (`is_enabled` in `system.toml`), so `tedge connect` never falls back to
+mosquitto. The collectd mapper runs inside `tedge run all` when it is
+configured. The systemd watchdog is opt-in: add `WatchdogSec=60` with
+`systemctl edit tedge`, and `tedge run all` health-checks each of its own
+components. Definitions for OpenRC, SysVinit, s6-overlay and runit are in
+`configuration/init` (not packaged; stop the services they replace first).
+On Debian, `tedge-full` accepts the `tedge-broker` package in place of
+mosquitto; rpm uses a boolean dependency, and apk still needs mosquitto.
 
 The container image holds `/etc/tedge/tedge-broker.conf` for a broker
 container; `containers/tedge/docker-compose.tedge-broker.yaml` runs the broker,
