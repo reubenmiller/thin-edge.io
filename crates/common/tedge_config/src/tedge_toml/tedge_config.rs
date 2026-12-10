@@ -1448,6 +1448,72 @@ define_tedge_config! {
                     token_file: AbsolutePath,
                 },
             },
+
+            websocket: {
+                bind: {
+                    /// The address tedge-broker listens on for NATS clients over websockets, as nats-server's
+                    /// websocket block. MQTT clients can connect to it too, on a path ending in /mqtt
+                    #[tedge_config(example = "127.0.0.1", default(from_key = "broker.nats.bind.address"))]
+                    address: IpAddr,
+
+                    /// The port tedge-broker listens on for NATS clients over websockets; not set means no websocket listener
+                    #[tedge_config(example = "8080")]
+                    #[doku(as = "u16")]
+                    port: NonZeroU16,
+                },
+
+                /// Certificate of the NATS websocket listener; with `key_file`, clients connect with wss://
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.pem")]
+                cert_file: AbsolutePath,
+
+                /// Private key of the NATS websocket listener's certificate
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.key")]
+                key_file: AbsolutePath,
+
+                /// CA certificates (a file or a directory) that clients of the NATS websocket listener must
+                /// present a certificate signed by; needs `cert_file` and `key_file`
+                #[tedge_config(example = "/etc/ssl/certs")]
+                ca_path: AbsolutePath,
+
+                /// Web page origins (such as https://example.com) allowed to connect to the NATS websocket
+                /// listener. Not set allows any origin; clients that send no Origin header are always allowed
+                #[tedge_config(example = "https://example.com,http://localhost:8080")]
+                allowed_origins: TemplatesSet,
+            },
+        },
+
+        mqtt: {
+            websocket: {
+                bind: {
+                    /// The address tedge-broker listens on for MQTT clients over websockets, as a mosquitto
+                    /// listener with `protocol websockets`
+                    #[tedge_config(example = "127.0.0.1", default(from_key = "mqtt.bind.address"))]
+                    address: IpAddr,
+
+                    /// The port tedge-broker listens on for MQTT clients over websockets; not set means no websocket listener
+                    #[tedge_config(example = "8081")]
+                    #[doku(as = "u16")]
+                    port: NonZeroU16,
+                },
+
+                /// Certificate of the MQTT websocket listener; with `key_file`, clients connect with wss://
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.pem")]
+                cert_file: AbsolutePath,
+
+                /// Private key of the MQTT websocket listener's certificate
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.key")]
+                key_file: AbsolutePath,
+
+                /// CA certificates (a file or a directory) that clients of the MQTT websocket listener must
+                /// present a certificate signed by; needs `cert_file` and `key_file`
+                #[tedge_config(example = "/etc/ssl/certs")]
+                ca_path: AbsolutePath,
+
+                /// Web page origins (such as https://example.com) allowed to connect to the MQTT websocket
+                /// listener. Not set allows any origin; clients that send no Origin header are always allowed
+                #[tedge_config(example = "https://example.com,http://localhost:8080")]
+                allowed_origins: TemplatesSet,
+            },
         },
 
         stream: {
