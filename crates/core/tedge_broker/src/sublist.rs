@@ -131,19 +131,27 @@ impl<T> Sublist<T> {
     /// Returns every subscription whose subject matches the literal `subject`
     pub fn matches(&self, subject: &[u8]) -> Vec<Arc<T>> {
         let mut out = Vec::new();
-        let mut stack: [&[u8]; STACK_TOKENS] = [&[]; STACK_TOKENS];
-        let mut n = 0;
-        for token in subject.split(|b| *b == b'.') {
-            if n == STACK_TOKENS {
-                let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
-                collect(&self.root, &tokens, &mut out);
-                return out;
-            }
-            stack[n] = token;
-            n += 1;
-        }
-        collect(&self.root, &stack[..n], &mut out);
+        self.matches_into(subject, &mut out);
         out
+    }
+
+    /// Appends every subscription whose subject matches the literal `subject`
+    /// to `out`, which callers reuse to save an allocation per message
+    pub fn matches_into(&self, subject: &[u8], out: &mut Vec<Arc<T>>) {
+        with_tokens(subject, |tokens| {
+            collect(&self.root, tokens, &mut |subs| {
+                out.extend(subs.iter().cloned())
+            })
+        });
+    }
+
+    /// Whether any subscription matches the literal `subject`
+    pub fn has_match(&self, subject: &[u8]) -> bool {
+        let mut found = false;
+        with_tokens(subject, |tokens| {
+            collect(&self.root, tokens, &mut |subs| found |= !subs.is_empty())
+        });
+        found
     }
 
     #[cfg(test)]
@@ -173,19 +181,35 @@ fn split(subject: &Bytes) -> impl Iterator<Item = Bytes> + '_ {
     })
 }
 
-fn collect<T>(level: &Level<T>, tokens: &[&[u8]], out: &mut Vec<Arc<T>>) {
+/// Calls `f` with the tokens of `subject`, split without allocating for most subjects
+fn with_tokens(subject: &[u8], f: impl FnOnce(&[&[u8]])) {
+    let mut stack: [&[u8]; STACK_TOKENS] = [&[]; STACK_TOKENS];
+    let mut n = 0;
+    for token in subject.split(|b| *b == b'.') {
+        if n == STACK_TOKENS {
+            let tokens: Vec<&[u8]> = subject.split(|b| *b == b'.').collect();
+            return f(&tokens);
+        }
+        stack[n] = token;
+        n += 1;
+    }
+    f(&stack[..n])
+}
+
+/// Calls `found` with each set of subscriptions matching `tokens`
+fn collect<T>(level: &Level<T>, tokens: &[&[u8]], found: &mut impl FnMut(&[Arc<T>])) {
     let Some((first, rest)) = tokens.split_first() else {
         return;
     };
     if let Some(node) = &level.rest {
-        out.extend(node.subs.iter().cloned());
+        found(&node.subs);
     }
     let candidates = [level.literals.get(*first), level.single.as_deref()];
     for node in candidates.into_iter().flatten() {
         if rest.is_empty() {
-            out.extend(node.subs.iter().cloned());
+            found(&node.subs);
         } else if let Some(next) = &node.next {
-            collect(next, rest, out);
+            collect(next, rest, found);
         }
     }
 }
@@ -275,6 +299,41 @@ mod tests {
         assert_eq!(ids(&list, "a.b"), vec![3, 5, 6]);
         assert_eq!(ids(&list, "a"), vec![6]);
         assert_eq!(ids(&list, "x.y"), vec![6]);
+    }
+
+    #[test]
+    fn has_match_agrees_with_matches() {
+        let mut list = Sublist::default();
+        for (subject, id) in [("a.b.c", 1), ("a.*.d", 2), ("x.>", 3)] {
+            list.insert(&Bytes::from(subject), Arc::new(id));
+        }
+        let long = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(".");
+        list.insert(&Bytes::from(format!("{long}.>")), Arc::new(4));
+        for subject in [
+            "a.b.c",
+            "a.q.d",
+            "a.b",
+            "x",
+            "x.y.z",
+            "q",
+            &format!("{long}.end"),
+            &long,
+        ] {
+            assert_eq!(
+                list.has_match(subject.as_bytes()),
+                !list.matches(subject.as_bytes()).is_empty(),
+                "{subject}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_into_appends_to_what_is_there() {
+        let mut list = Sublist::default();
+        list.insert(&Bytes::from("a.>"), Arc::new(1));
+        let mut out = vec![Arc::new(0)];
+        list.matches_into(b"a.b", &mut out);
+        assert_eq!(out.iter().map(|s| **s).collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]
