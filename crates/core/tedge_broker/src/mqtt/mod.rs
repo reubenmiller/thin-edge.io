@@ -224,7 +224,7 @@ enum Inflight {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum MqttError {
+pub(crate) enum MqttError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -492,6 +492,17 @@ impl Mqtt {
         }
     }
 
+    /// Who may connect to the main listener; MQTT clients on websockets
+    /// connect as they would there
+    pub(crate) fn auth(&self) -> &Authenticator {
+        &self.security.auth
+    }
+
+    /// The largest packet accepted from a client
+    pub(crate) fn max_packet(&self) -> usize {
+        self.max_packet
+    }
+
     /// Serves the main listener, and saves the MQTT state periodically
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
         let security = self.security.clone();
@@ -584,7 +595,8 @@ impl Mqtt {
             .await
     }
 
-    async fn serve_connection<S>(
+    /// Serves a client connected over any transport, such as a websocket
+    pub(crate) async fn serve_connection<S>(
         self: Arc<Self>,
         stream: S,
         certificate: Vec<String>,

@@ -195,19 +195,23 @@ pub(crate) struct User {
 pub(crate) struct AuthError;
 
 /// Who may connect, and as whom
+#[derive(Clone)]
 pub(crate) struct Authenticator {
     users: HashMap<String, Arc<User>>,
     nkeys: HashMap<PublicKey, Arc<User>>,
     token: Option<Password>,
     no_auth_user: Option<Arc<User>>,
     map_certificates: bool,
+    /// Set by [Self::without_certificate_mapping] when certificates could
+    /// log in: authentication stays required
+    unmapped_certificates: bool,
     accounts: Arc<Accounts>,
     scope: Scope,
     /// Only users of [Accounts::home] may connect (MQTT)
     home_only: bool,
-    nonces: Nonces,
+    nonces: Arc<Nonces>,
     /// Checks hashed passwords off the async runtime, and remembers results
-    verifier: Verifier,
+    verifier: Arc<Verifier>,
     pub timeout: Duration,
 }
 
@@ -317,11 +321,12 @@ impl Authenticator {
                 .map(Password::from_config),
             no_auth_user,
             map_certificates,
+            unmapped_certificates: false,
             accounts: accounts.clone(),
             scope,
             home_only: scope != Scope::Nats,
-            nonces: Nonces::new(),
-            verifier: Verifier::new(timeout)?,
+            nonces: Arc::new(Nonces::new()),
+            verifier: Arc::new(Verifier::new(timeout)?),
             timeout,
         })
     }
@@ -330,12 +335,30 @@ impl Authenticator {
         &self.accounts
     }
 
+    /// The same users and token, without `verify_and_map`: for clients
+    /// whose certificates are checked by another listener's CA
+    ///
+    /// As nats-server, which maps the certificates of websocket clients only
+    /// with the `websocket` block's own `verify_and_map`, a certificate
+    /// trusted by a websocket listener never logs in as a user of the
+    /// NATS or MQTT listener; its clients log in with passwords or tokens.
+    /// Authentication stays required if it was: with `verify_and_map` and
+    /// no other way to log in, no such client gets in.
+    pub fn without_certificate_mapping(&self) -> Authenticator {
+        Authenticator {
+            map_certificates: false,
+            unmapped_certificates: self.map_certificates || self.unmapped_certificates,
+            ..self.clone()
+        }
+    }
+
     /// Whether clients must authenticate at all
     pub fn required(&self) -> bool {
         !self.users.is_empty()
             || !self.nkeys.is_empty()
             || self.token.is_some()
             || self.map_certificates
+            || self.unmapped_certificates
             || self.operator_mode()
     }
 
@@ -771,6 +794,61 @@ mod tests {
         let own = auth(Scope::MqttOwn);
         assert_eq!(login(&own, "global").await, Ok(Some("JS".into())));
         assert_eq!(login(&own, "js").await, Err(AuthError));
+    }
+
+    #[tokio::test]
+    async fn without_certificate_mapping_a_certificate_is_no_login_but_a_password_is() {
+        let config = AuthConfig {
+            users: vec![
+                UserConfig {
+                    name: "CN=alice".into(),
+                    password: None,
+                    nkey: None,
+                    permissions: Permissions::default(),
+                },
+                UserConfig {
+                    name: "bob".into(),
+                    password: Some("secret".into()),
+                    nkey: None,
+                    permissions: Permissions::default(),
+                },
+            ],
+            token: None,
+            password_file: None,
+            timeout: Duration::from_secs(2),
+        };
+        let mapping = Authenticator::new(Some(&config), None, true, &Accounts::single(), Scope::Nats).unwrap();
+        let auth = mapping.without_certificate_mapping();
+        assert!(auth.required());
+        let ids = ["CN=alice".to_string()];
+        let alice = Credentials {
+            certificate: &ids,
+            ..Credentials::default()
+        };
+        assert_eq!(name(auth.authenticate(&alice).await), Err(AuthError));
+        let bob = Credentials {
+            user: Some("bob"),
+            password: Some("secret"),
+            ..Credentials::default()
+        };
+        assert_eq!(name(auth.authenticate(&bob).await), Ok(Some("bob".into())));
+        // The original still maps certificates, and only them
+        assert_eq!(
+            name(mapping.authenticate(&alice).await),
+            Ok(Some("CN=alice".into()))
+        );
+        assert_eq!(name(mapping.authenticate(&bob).await), Err(AuthError));
+
+        // Only certificates could log in: nobody can without them
+        let only_mapping = Authenticator::new(None, None, true, &Accounts::single(), Scope::Nats)
+            .unwrap()
+            .without_certificate_mapping();
+        assert!(only_mapping.required());
+        assert_eq!(name(only_mapping.authenticate(&alice).await), Err(AuthError));
+        assert_eq!(
+            name(only_mapping.authenticate(&Credentials::default()).await),
+            Err(AuthError)
+        );
     }
 
     #[tokio::test]

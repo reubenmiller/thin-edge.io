@@ -118,7 +118,7 @@ pub(crate) struct Broker {
     next_client_id: AtomicU64,
     jetstream: OnceLock<JetStream>,
     tls: Option<Tls>,
-    auth: Authenticator,
+    auth: Arc<Authenticator>,
 }
 
 /// The subscribers of one subject, as found at one generation of the index
@@ -385,8 +385,13 @@ impl Broker {
             next_client_id: AtomicU64::new(1),
             jetstream: OnceLock::new(),
             tls,
-            auth,
+            auth: Arc::new(auth),
         })
+    }
+
+    /// Who may connect to the NATS listener, and as whom
+    pub(crate) fn auth(&self) -> &Arc<Authenticator> {
+        &self.auth
     }
 
     pub fn set_jetstream(&self, jetstream: JetStream) {
@@ -451,9 +456,10 @@ impl Broker {
     /// Serves a TCP client, starting TLS after INFO if it is configured
     async fn serve_socket(self: Arc<Self>, stream: TcpStream, peer: String) {
         let id = self.next_client_id();
+        let auth = self.auth.clone();
         if self.tls.is_none() {
             return self
-                .serve_connection(stream, peer, id, true, Vec::new())
+                .serve_connection(stream, peer, id, true, Vec::new(), auth)
                 .await;
         }
         // Boxed: a TLS connection's state is several times larger than a plain
@@ -463,6 +469,7 @@ impl Broker {
     }
 
     async fn serve_tls(self: Arc<Self>, mut stream: TcpStream, peer: String, id: u64) {
+        let auth = self.auth.clone();
         let Some(tls) = &self.tls else {
             return;
         };
@@ -489,7 +496,7 @@ impl Broker {
             .and_then(|certs| certs.first())
             .map(|cert| certificate_identities(cert))
             .unwrap_or_default();
-        self.serve_connection(stream, peer, id, false, identities)
+        self.serve_connection(stream, peer, id, false, identities, auth)
             .await
     }
 
@@ -500,6 +507,7 @@ impl Broker {
         id: u64,
         send_info: bool,
         certificate: Vec<String>,
+        auth: Arc<Authenticator>,
     ) where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -512,7 +520,8 @@ impl Broker {
             subs: HashMap::new(),
             rx,
             pings_out: 0,
-            authenticated: !self.auth.required(),
+            authenticated: !auth.required(),
+            auth,
             user: None,
             account: self.accounts.global().clone(),
             deny: None,
@@ -936,7 +945,12 @@ impl Broker {
     }
 
     fn info(&self, client_id: u64) -> String {
-        let info = serde_json::json!({
+        format!("INFO {}\r\n", self.info_json(client_id))
+    }
+
+    /// The fields of INFO; websocket clients get it with their listener's
+    pub(crate) fn info_json(&self, client_id: u64) -> serde_json::Value {
+        let mut info = serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.config.server_name,
             "version": COMPATIBLE_NATS_VERSION,
@@ -952,11 +966,10 @@ impl Broker {
             "max_payload": self.config.max_payload,
             "client_id": client_id,
         });
-        let mut info = info;
         if self.auth.nonce_required() {
             info["nonce"] = self.auth.nonce(client_id).into();
         }
-        format!("INFO {info}\r\n")
+        info
     }
 }
 
@@ -1017,6 +1030,9 @@ struct Connection {
     account: Arc<Account>,
     /// Subjects the user may not receive, given to its subscriptions
     deny: Option<Arc<Vec<Bytes>>>,
+    /// Who may connect, and as whom: the broker's authenticator, or a
+    /// websocket listener's
+    auth: Arc<Authenticator>,
     /// Names from the client certificate, for `verify_and_map`
     certificate: Vec<String>,
     /// Sent in INFO for NKEY users to sign
@@ -1069,7 +1085,7 @@ impl Connection {
                 .write_all(self.broker.info(self.client.id).as_bytes())
                 .await?;
         }
-        let auth_deadline = tokio::time::sleep(self.broker.auth.timeout);
+        let auth_deadline = tokio::time::sleep(self.auth.timeout);
         tokio::pin!(auth_deadline);
 
         let result = loop {
@@ -1238,7 +1254,7 @@ impl Connection {
     }
 
     async fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
-        if !self.broker.auth.required() {
+        if !self.auth.required() {
             return Ok(());
         }
         let creds = Credentials {
@@ -1251,7 +1267,7 @@ impl Connection {
             jwt: options.jwt.as_deref(),
             nonce: self.nonce.as_deref(),
         };
-        match self.broker.auth.authenticate(&creds).await {
+        match self.auth.authenticate(&creds).await {
             Ok(user) => {
                 if self.authenticated {
                     // As nats-server: a client that logs in again, possibly
@@ -1808,6 +1824,7 @@ mod tests {
                 id,
                 true,
                 Vec::new(),
+                broker.auth().clone(),
             ));
             let (reader, writer) = tokio::io::split(client);
             let mut client = TestClient {
