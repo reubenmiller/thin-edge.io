@@ -44,7 +44,7 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     };
 
     let log_services = log_service_names(&mappers);
-    let watched_services = watched_service_names(&mappers);
+    let watched_services = watched_service_names(&mappers, tedge_config.broker.enable);
     let log_services: Vec<_> = log_services.iter().map(String::as_str).collect();
     let log_reload = log_init_reloadable_for_services(
         &log_services,
@@ -170,10 +170,12 @@ fn parse_mapper_args(args: &[String]) -> anyhow::Result<Vec<MapperName>> {
     Ok(mappers)
 }
 
-/// The service names of the hosted units, as used in their health topics
-fn watched_service_names(mappers: &[MapperName]) -> Vec<String> {
+/// The service names of the hosted units, as used in their health topics,
+/// and of tedge-broker when it runs in the process too (`broker.enable`)
+fn watched_service_names(mappers: &[MapperName], broker: bool) -> Vec<String> {
     std::iter::once(tedge_agent::AGENT_NAME.to_string())
         .chain(mappers.iter().map(MapperName::to_string))
+        .chain(broker.then(|| tedge_broker::health::SERVICE_NAME.to_string()))
         .collect()
 }
 
@@ -238,13 +240,22 @@ mod tests {
             MapperName::Collectd,
         ];
         assert_eq!(
-            watched_service_names(&mappers),
+            watched_service_names(&mappers, false),
             [
                 "tedge-agent",
                 "tedge-mapper-c8y",
                 "tedge-mapper-c8y@secondary",
                 "tedge-mapper-collectd"
             ]
+        );
+    }
+
+    #[test]
+    fn the_watchdog_checks_the_broker_when_run_all_runs_it() {
+        let mappers = [MapperName::C8y { profile: None }];
+        assert_eq!(
+            watched_service_names(&mappers, true),
+            ["tedge-agent", "tedge-mapper-c8y", "tedge-broker"]
         );
     }
 

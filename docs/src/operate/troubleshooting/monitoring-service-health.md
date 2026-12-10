@@ -63,6 +63,11 @@ The following endpoints are currently supported:
 * `te/device/main/service/tedge-mapper-az/status/health`
 * `te/device/main/service/tedge-mapper-aws/status/health`
 * `te/device/main/service/tedge-mapper-collectd/status/health`
+* `te/device/main/service/tedge-broker/status/health`, when `tedge-broker` is the MQTT broker
+
+`tedge-broker` publishes its status itself, as it is the broker: `up` once it accepts clients, and `down` when it is stopped.
+If it is killed or crashes, it cannot publish `down`; `up` stays retained until it is restarted, which publishes `up` again.
+Under `tedge run all` (with `broker.enable`), `tedge-broker` reports its status as when it runs as its own service.
 
 All future tedge services will also follow the same topic naming scheme convention.
 

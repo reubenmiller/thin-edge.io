@@ -1195,6 +1195,72 @@ impl Mqtt {
         self.route(&will.publish, will.subject, will.reply, from, None, None);
     }
 
+    /// Publishes a message of the broker itself, as an MQTT client would:
+    /// to MQTT and NATS subscribers and streams, and kept if `retain` is set.
+    /// `from` is the broker's own client id for these messages.
+    pub(crate) fn publish_own(
+        &self,
+        topic: &str,
+        payload: Bytes,
+        qos: u8,
+        retain: bool,
+        from: u64,
+    ) -> Result<(), TopicError> {
+        let subject = topic::topic_to_subject(topic.as_bytes())?;
+        let publish = Publish {
+            topic: Bytes::copy_from_slice(topic.as_bytes()),
+            payload,
+            qos,
+            retain,
+            dup: false,
+            pid: 0,
+            props: None,
+        };
+        self.route(&publish, subject, None, from, None, None);
+        Ok(())
+    }
+
+    /// Subscribes the broker itself to an MQTT topic filter: the messages
+    /// published on it are sent to `client`
+    pub(crate) fn subscribe_own(
+        &self,
+        filter: &str,
+        client: &Arc<ClientHandle>,
+    ) -> Result<Vec<Arc<Subscription>>, TopicError> {
+        let subjects = topic::filter_to_subjects(filter.as_bytes())?;
+        Ok(subjects
+            .into_iter()
+            .map(|subject| {
+                let sub = Subscription::new(client.clone(), subject, 0, None, None);
+                self.broker.add_subscription(&sub);
+                sub
+            })
+            .collect())
+    }
+
+    /// Whether a client, MQTT or NATS, is subscribed to an MQTT topic
+    pub(crate) fn has_subscribers(&self, topic: &str) -> bool {
+        topic::topic_to_subject(topic.as_bytes())
+            .is_ok_and(|subject| self.broker.has_interest(&subject))
+    }
+
+    /// The payload retained on an MQTT topic
+    #[cfg(test)]
+    pub(crate) fn retained_payload(&self, topic: &str) -> Option<Bytes> {
+        let subject = topic::topic_to_subject(topic.as_bytes()).ok()?;
+        self.retained
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(s, _)| **s == subject)
+            .map(|(_, r)| r.payload.clone())
+    }
+
+    /// The broker that routes the messages of the MQTT clients
+    pub(crate) fn broker(&self) -> &Arc<Broker> {
+        &self.broker
+    }
+
     /// Serves a connected client until it disconnects or the connection fails
     #[allow(clippy::too_many_arguments)]
     async fn run<R, W>(

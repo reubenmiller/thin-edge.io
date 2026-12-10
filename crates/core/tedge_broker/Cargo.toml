@@ -26,6 +26,7 @@ nix = { workspace = true, features = ["net"] }
 fastrand = { workspace = true }
 futures-util = { workspace = true }
 httparse = { workspace = true }
+mqtt_channel = { workspace = true }
 # 64-bit atomics on targets without them, such as armv5te
 portable-atomic = { workspace = true }
 ring = { workspace = true }
@@ -34,8 +35,9 @@ rustls-native-certs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
+tedge_api = { workspace = true }
 tedge_config = { workspace = true }
-tedge_utils = { workspace = true }
+tedge_utils = { workspace = true, features = ["timestamp"] }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = [
