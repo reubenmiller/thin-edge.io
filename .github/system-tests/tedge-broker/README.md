@@ -12,22 +12,28 @@ mosquitto:
 
 ## Drop-in
 
-`bootstrap-tedge-broker-dropin.sh` runs the usual `/setup/bootstrap.sh`, then:
+`bootstrap-tedge-broker-dropin.sh` runs the usual `/setup/bootstrap.sh` with
+`--no-secure`, then:
 
-- serves the secure listener that `bootstrap.sh` made for mosquitto (port 8883,
-  its server certificate, client certificates optional) from tedge-broker, and
-  sets `mqtt.bridge.built_in true` (tedge-broker has no mosquitto bridge)
+- sets `mqtt.bridge.built_in true` (tedge-broker has no mosquitto bridge). The
+  local clients use the plain listener on 1883: the secure listener that
+  `bootstrap.sh` otherwise adds to mosquitto (8883) would take tedge-broker's
+  only extra listener, `mqtt.external.*`, which the tests with child devices
+  set up for themselves
 - sets `broker.mqtt.message_log.path` to `/var/log/mosquitto`, so that
   tedge-broker records the messages it receives as mosquitto's message logger
   plugin does: `mqtt-log`, and so `Should Have MQTT Messages`, work unchanged
 - disables mosquitto and runs `tedge-broker.service` in its place, with
   `mosquitto.service` as an alias of it, so that tests which stop, start or
   restart mosquitto act on tedge-broker
+- runs tedge-broker as the user and group of `/etc/tedge/system.toml`, as the
+  components are
 - restarts the running components, as mosquitto's retained messages are gone
 
 `invoke test --exclude-list dropin-exclude.txt` leaves out the tests listed
 there (`tests/RobotFramework/libraries/ExcludeTests.py`), each with the reason:
-tests of mosquitto itself, such as its configuration files or its bridge.
+tests of mosquitto itself, such as its configuration files, its log or its
+bridge.
 
 In CI: run `build-workflow` manually with `system_test_setup` set to
 `tedge-broker-dropin`; the report is `report-<target>-tedge-broker-dropin`.

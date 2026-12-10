@@ -3,9 +3,12 @@
 # drop-in replacement of mosquitto: the components keep their own services
 # (tedge-agent, tedge-mapper-*), and only the broker changes.
 #
-# - tedge-broker.service runs in place of mosquitto, on the same ports: 1883, and
-#   the secure listener that bootstrap.sh made for mosquitto on 8883 (its server
-#   certificate, client certificates optional)
+# - tedge-broker.service runs in place of mosquitto, on its port (1883). The
+#   device is bootstrapped with --no-secure: the secure listener bootstrap.sh
+#   otherwise adds to mosquitto (8883, conf.d/secure-listener.conf) would take
+#   tedge-broker's only extra listener (mqtt.external.*), which the tests that
+#   set up child devices need for themselves
+# - it runs as the user of /etc/tedge/system.toml, as the components do
 # - mosquitto.service is an alias of tedge-broker.service, so that tests which
 #   stop, start or restart mosquitto act on tedge-broker
 # - tedge-broker records the messages it receives in /var/log/mosquitto, in the
@@ -14,7 +17,7 @@
 # - the cloud bridges are the built-in ones (tedge-broker has no mosquitto bridge)
 set -e
 
-/setup/bootstrap.sh "$@"
+/setup/bootstrap.sh "$@" --no-secure
 
 # Bootstrapped without installing thin-edge.io: nothing to switch
 if ! command -v tedge >/dev/null 2>&1; then
@@ -23,23 +26,20 @@ fi
 
 echo "Replacing mosquitto with tedge-broker"
 
-MOSQUITTO_CERTS=/etc/mosquitto/ca_certificates
-if [ -f "$MOSQUITTO_CERTS/server.crt" ] && [ -f "$MOSQUITTO_CERTS/server.key" ]; then
-    BROKER_CERTS=/etc/tedge/device-local-certs/tedge-broker
-    mkdir -p "$BROKER_CERTS"
-    cp "$MOSQUITTO_CERTS/server.crt" "$MOSQUITTO_CERTS/server.key" "$BROKER_CERTS/"
-    chown -R tedge:tedge "$BROKER_CERTS"
-    chmod 600 "$BROKER_CERTS/server.key"
-    tedge config set mqtt.external.bind.port 8883
-    tedge config set mqtt.external.cert_file "$BROKER_CERTS/server.crt"
-    tedge config set mqtt.external.key_file "$BROKER_CERTS/server.key"
-fi
+# The user and group of thin-edge.io (system.toml can set others than tedge)
+system_toml_value() {
+    sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\\1/p" /etc/tedge/system.toml 2>/dev/null | head -n 1
+}
+TEDGE_USER=$(system_toml_value user)
+TEDGE_GROUP=$(system_toml_value group)
+TEDGE_USER=${TEDGE_USER:-tedge}
+TEDGE_GROUP=${TEDGE_GROUP:-tedge}
 
 tedge config set mqtt.bridge.built_in true
 
 # The message log, where mosquitto's plugin writes it
 mkdir -p /var/log/mosquitto
-chown tedge:tedge /var/log/mosquitto
+chown "$TEDGE_USER:$TEDGE_GROUP" /var/log/mosquitto
 tedge config set broker.mqtt.message_log.path /var/log/mosquitto
 
 systemctl disable --now mosquitto >/dev/null 2>&1 || true
@@ -48,6 +48,11 @@ systemctl disable --now mosquitto >/dev/null 2>&1 || true
 sed '/^Conflicts=mosquitto.service/d' /lib/systemd/system/tedge-broker.service \
     > /etc/systemd/system/tedge-broker.service
 ln -sf /etc/systemd/system/tedge-broker.service /etc/systemd/system/mosquitto.service
+if [ "$TEDGE_USER" != tedge ] || [ "$TEDGE_GROUP" != tedge ]; then
+    mkdir -p /etc/systemd/system/tedge-broker.service.d
+    printf '[Service]\nUser=%s\nGroup=%s\n' "$TEDGE_USER" "$TEDGE_GROUP" \
+        > /etc/systemd/system/tedge-broker.service.d/user.conf
+fi
 systemctl daemon-reload
 systemctl enable --now tedge-broker
 

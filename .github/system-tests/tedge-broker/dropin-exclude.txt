@@ -2,3 +2,24 @@
 # mosquitto), as they test mosquitto itself rather than thin-edge.io. One entry
 # per line: a full suite name, optionally followed by " :: " and a test name.
 # Case, spaces and underscores in names are ignored. Each entry says why.
+
+# Configure mosquitto's password file and listeners (conf.d) for local authentication
+tests.mqtt.local_broker_authentication.local_broker_authentication
+
+# The local_cleansession option of the mosquitto bridge
+tests.cumulocity.bridge_config.local_cleansession
+
+# Assert on mosquitto's own log (journalctl -u mosquitto: "Received DISCONNECT from ...")
+tests.mqtt.disconnect_from_broker :: Publish Connection Closed after publish
+tests.mqtt.disconnect_from_broker :: Publish Connection Closed after publish and no error message with TLS
+tests.mqtt.disconnect_from_broker :: Subscribe Connection Closed On Interruption
+
+# Add a TLS listener to mosquitto with a configuration file of their own
+tests.mqtt.basic_pub_sub :: Publish on a local secure broker
+tests.mqtt.basic_pub_sub :: Publish on a local secure broker with client authentication
+
+# Use the mosquitto bridge (mqtt.bridge.built_in false) or its configuration files
+tests.tedge_connect.tedge_connect_mqtt_service :: Connect to Cumulocity MQTT Service endpoint mosquitto bridge
+tests.tedge_connect.tedge_connect_test :: Non-root users should be able to read the mosquitto configuration files #2154
+tests.tedge_connect.tedge_connect_test :: tedge connect --test fails if c8y-bridge.conf is missing and mosquitto bridge is used
+tests.cumulocity.smartrest_one.smartrest_one :: Supports SmartREST 1.0 Templates - mosquitto
