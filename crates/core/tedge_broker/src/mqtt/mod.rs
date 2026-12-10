@@ -11,6 +11,8 @@
 //! sessions ([journal]) and their subscriptions ([snapshot]) survive a crash.
 
 mod codec;
+#[cfg(feature = "fuzzing")]
+pub(crate) mod fuzzing;
 mod journal;
 mod retained;
 mod snapshot;

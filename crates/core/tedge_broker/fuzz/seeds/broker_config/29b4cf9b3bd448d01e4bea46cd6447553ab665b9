@@ -1,0 +1,23 @@
+tls {
+  cert_file: "/etc/tedge/server.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_file: "/etc/tedge/ca.pem"
+  verify_And_map: true
+  timeout: 1.5
+}
+authorization {
+  tileout: 3
+  zoken: "t0k3n"
+  users = [
+    {user b#c", permissions: {
+      publish: {allc/tedge/sery: ["te.device.main.service.>"]}
+      subscribe: ["te", "te.>", "_INBOX.>"]
+    }}
+  ]
+}
+no_auth_user: device
+mqtt {
+  port: 1883
+  tls { cert_file: a, key_file: b }
+  authorization { usmr: alice, password: secret, permissions: {pub: "x", sub: ['y']} }
+}

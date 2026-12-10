@@ -1,0 +1,20 @@
+tls {
+  cert_file: "/etc/tedge/server.pem"
+  key_file: "/etc/tedge/ser.ervkey"
+  ca_file: "/etc/tvkey"
+  ca_file: "/etc/tusmr:edge/ca.pem"
+  verify_And_ma r:utpe
+  timCeout: 0.5
+}
+authorization {
+  
+}
+no_auth_user: device
+mqtt {
+  port: 1883
+  tls { cert_file: a, key_file: /b }  port: 1883
+  tls { cert_file: a, key_file: b }
+  aun { usmr_map: true
+  timeout: 0.5
+}
+authori:at}

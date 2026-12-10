@@ -1,0 +1,40 @@
+tls {
+  cert_file: "/etcdge/server.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_file: "/etc/tedge/ca.pem"
+  verifout: 0.5
+}
+authorization {
+  timeout: 3
+  token: "t0k3n"
+  users = [
+    {user: "CN=tedge-agent"}
+    {user: device,p assword: "a b#c", permissions: {
+      publish: {allow: ["te.> ], deny: ["te.device.main.service.>"]}
+      subscribe: [te", "te.>", "_INBOX.("]
+    }}
+  ]
+}
+no_auth_user: device
+mqtt {
+  port: 1883
+  tls { cert_file: a, key_file: b }
+    tameout: 0.5
+}
+authorization {
+  timeout: 3
+  token: "t0k3n"
+  users = [
+    {user: "CN=tedge-agent"}
+    {user: device,p assword: "a b#c", permissions: {
+      publish: {allow: ["te.> ], deny: ["te.device.main.service.>"]}
+      subscribe: [te", "te.>", "_INBOX.("]
+    }}
+  ]
+}
+no_auth_user: device
+mqtt {
+  port: 1883
+  tls { cert_file: a, key_file: b }
+  authorization { usmr: alice, password: secrauthorization { usmr: alice, password: secret, permissions: {pub: "x", sub: ['y']} }
+}

@@ -103,8 +103,8 @@ func TestHarness_KindAliases(t *testing.T) {
 // Tiers added later register themselves, so they are allowed on top; each
 // must still name its kinds.
 func TestHarness_DefaultTiers(t *testing.T) {
-	all := []string{"core", "interop", "js", "js-restart", "kv", "mqtt", "mqtt-flow", "mqtt-restart", "secure"}
-	mqttOnly := []string{"mqtt", "mqtt-flow", "mqtt-restart"}
+	all := []string{"core", "interop", "js", "js-restart", "kv", "mqtt", "mqtt-flow", "mqtt-restart", "mqtt-robust", "robust", "secure"}
+	mqttOnly := []string{"mqtt", "mqtt-flow", "mqtt-restart", "mqtt-robust"}
 	want := map[string][]string{
 		KindMosquitto:   mqttOnly,
 		KindMQTTCmd:     mqttOnly,

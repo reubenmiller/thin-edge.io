@@ -125,6 +125,9 @@ pub enum StoreError {
 
     #[error(transparent)]
     AtomicWrite(#[from] tedge_utils::fs::AtomFileError),
+
+    #[error("No sequence numbers left in {dir}")]
+    SequencesExhausted { dir: Utf8PathBuf },
 }
 
 trait IoContext<T> {
@@ -269,12 +272,25 @@ impl StreamStore {
         let count = names.len();
         let mut tombstones = Vec::new();
         for (i, (first_seq, path)) in names.into_iter().enumerate() {
+            // Only a damaged or tampered directory has such files; using
+            // them would give two messages the same sequence.
+            let overlaps = store
+                .segments
+                .last()
+                .is_some_and(|s| first_seq < s.next_seq);
+            if first_seq == 0 || overlaps {
+                warn!("Ignoring {path}: its sequence numbers are taken by other segments");
+                continue;
+            }
             let is_last = i + 1 == count;
             let scan = scan_segment(&path, is_last)?;
+            let Some(next_seq) = first_seq.checked_add(scan.entries.len() as u64) else {
+                warn!("Ignoring {path}: its sequence numbers run out");
+                continue;
+            };
             tombstones.extend(scan.tombstones);
             store.msgs += scan.entries.len() as u64;
             store.bytes += scan.entries.iter().map(|e| u64::from(e.len)).sum::<u64>();
-            let next_seq = first_seq + scan.entries.len() as u64;
             store.last_seq = store.last_seq.max(next_seq - 1);
             let index = if is_last {
                 Some(SegmentIndex {
@@ -301,7 +317,11 @@ impl StreamStore {
         }
         // Messages counted above but already purged or deleted are taken off again.
         while store.first_seq < purged_to && store.first_seq <= store.last_seq {
-            store.remove_first()?;
+            match store.segment_of(store.first_seq) {
+                Some(_) => store.remove_first()?,
+                // Between segments there is nothing to take off.
+                None => store.first_seq = store.next_segment_start(store.first_seq).min(purged_to),
+            }
         }
         store.first_seq = store.first_seq.max(purged_to);
         for seq in tombstones {
@@ -383,6 +403,13 @@ impl StreamStore {
         payload: &[u8],
         timestamp: i64,
     ) -> Result<u64, StoreError> {
+        // The last one is kept unused, so `next_seq` always fits; only a
+        // damaged head.json can bring the stream anywhere near it.
+        if self.last_seq >= u64::MAX - 1 {
+            return Err(StoreError::SequencesExhausted {
+                dir: self.dir.clone(),
+            });
+        }
         let seq = self.last_seq + 1;
         self.roll_if_needed(seq)?;
         let segment = self
@@ -393,7 +420,7 @@ impl StreamStore {
         record::encode(
             &mut self.wbuf,
             &Record::Message {
-                ts_delta: timestamp - segment.last_ts,
+                ts_delta: timestamp.wrapping_sub(segment.last_ts),
                 subject,
                 headers,
                 payload,
@@ -524,12 +551,22 @@ impl StreamStore {
     pub fn next_from(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = seq.max(self.first_seq);
         while seq <= self.last_seq {
+            if self.segment_of(seq).is_none() {
+                seq = self.next_segment_start(seq);
+                continue;
+            }
             if let Some(msg) = self.get(seq)? {
                 return Ok(Some(msg));
             }
             seq += 1;
         }
         Ok(None)
+    }
+
+    /// The first sequence of the first segment after `seq`, or `u64::MAX`
+    fn next_segment_start(&self, seq: u64) -> u64 {
+        let i = self.segments.partition_point(|s| s.first_seq <= seq);
+        self.segments.get(i).map_or(u64::MAX, |s| s.first_seq)
     }
 
     /// Returns the sequence of the first message stored at or after `timestamp`
@@ -563,6 +600,21 @@ impl StreamStore {
     ) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = self.last_seq;
         while seq >= self.first_seq && seq > 0 {
+            if self.segment_of(seq).is_none() {
+                // Skip to the last message of an earlier segment, if any.
+                let i = self.segments.partition_point(|s| s.first_seq <= seq);
+                match self.segments[..i]
+                    .iter()
+                    .rev()
+                    .find(|s| s.next_seq > s.first_seq)
+                {
+                    Some(segment) => {
+                        seq = segment.next_seq - 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
             if let Some(msg) = self.get(seq)? {
                 if msg.subject == subject {
                     return Ok(Some(msg));
@@ -695,6 +747,7 @@ impl StreamStore {
 
     fn apply_size_limits(&mut self) -> Result<(), StoreError> {
         while self.msgs > 0
+            && self.first_seq <= self.last_seq
             && (self.config.max_msgs.is_some_and(|max| self.msgs > max)
                 || self.config.max_bytes.is_some_and(|max| self.bytes > max))
         {
@@ -709,11 +762,17 @@ impl StreamStore {
             return Ok(());
         };
         let cutoff = now.saturating_sub(i64::try_from(max_age.as_nanos()).unwrap_or(i64::MAX));
-        while self.msgs > 0 {
+        while self.msgs > 0 && self.first_seq <= self.last_seq {
             let seq = self.first_live_seq();
-            let i = self
-                .segment_of(seq)
-                .expect("live messages are in a segment");
+            let Some(i) = self.segment_of(seq) else {
+                // Between segments, in a damaged store: nothing is stored
+                // there, so move past the gap without removing a message.
+                while self.deleted.remove(&self.first_seq) {
+                    self.first_seq += 1;
+                }
+                self.first_seq = self.next_segment_start(seq).min(self.last_seq + 1);
+                continue;
+            };
             if self.entry(i, seq)?.ts >= cutoff {
                 break;
             }
@@ -732,18 +791,27 @@ impl StreamStore {
 
     /// Moves the start of the stream past its oldest message
     fn remove_first(&mut self) -> Result<(), StoreError> {
-        while self.deleted.remove(&self.first_seq) {
-            self.first_seq += 1;
-        }
-        if self.first_seq > self.last_seq {
-            return Ok(());
-        }
-        let seq = self.first_seq;
-        if let Some(i) = self.segment_of(seq) {
-            let len = self.entry(i, seq)?.len;
-            self.msgs -= 1;
-            self.bytes -= u64::from(len);
-        }
+        let i = loop {
+            while self.deleted.remove(&self.first_seq) {
+                self.first_seq += 1;
+            }
+            if self.first_seq > self.last_seq {
+                return Ok(());
+            }
+            match self.segment_of(self.first_seq) {
+                Some(i) => break i,
+                // Only a damaged store has gaps between segments; nothing
+                // is stored there.
+                None => {
+                    self.first_seq = self
+                        .next_segment_start(self.first_seq)
+                        .min(self.last_seq + 1)
+                }
+            }
+        };
+        let len = self.entry(i, self.first_seq)?.len;
+        self.msgs -= 1;
+        self.bytes -= u64::from(len);
         self.first_seq += 1;
         Ok(())
     }
@@ -865,7 +933,8 @@ fn scan_segment(path: &Utf8Path, is_last: bool) -> Result<Scan, StoreError> {
             Decoded::Record(record, len) => {
                 match record {
                     Record::Message { ts_delta, .. } => {
-                        scan.last_ts += ts_delta;
+                        // As appended: the difference may wrap around.
+                        scan.last_ts = scan.last_ts.wrapping_add(ts_delta);
                         scan.entries.push(IndexEntry {
                             offset: offset as u32,
                             len: len as u32,

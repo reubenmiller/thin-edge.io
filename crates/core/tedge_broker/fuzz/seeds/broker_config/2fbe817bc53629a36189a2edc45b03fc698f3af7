@@ -1,0 +1,8 @@
+r_name: edge
+max_payload = 65536
+jetstreame: edge
+max_payload = 65536
+jetstream {
+  store:i_rd dde-broker"
+  sync_interval: 30s }
+leafnodes { port: 7422 }

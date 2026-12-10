@@ -1,0 +1,18 @@
+tls {
+  cert_file: "/.tc/tedge/server.pem"
+  key_file: "/etc/tedge/server.key"
+  ca_fsssssssssssssssssssssssssssssssssssssile: "/etc/tedge/ca.pem"
+  v: true
+  timeout: 0.5
+}
+authorization {
+  timeout: 2
+  token: "t0k3n"
+  users = [
+    {user:""CN=tedge-agent"}
+    {user: d*vice, password: "a b#c", permissions: {
+      publish: {allow: ["te.>"], deny: ["te.device.main.service.>"]}
+      subscribe: ["te", "te.>", "_INBOX.>"]
+    }}
+  ]
+}no_auth_user: d

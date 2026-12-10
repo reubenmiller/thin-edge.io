@@ -1,0 +1,10 @@
+listen: 127.0.0.1:4222
+server_name: edge
+max_payload = 65536
+jetstream {
+  store_dir: "/var/lib/tedge-broker"
+  sync_interval: always
+  max_file_store: 1G
+}
+mqtt { listen: 127.0.0.1:1883, ack_wait: 30s }
+leafnodes { port: 7422 }

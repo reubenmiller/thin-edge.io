@@ -83,6 +83,8 @@ Tests are grouped into tiers by feature; each test starts with
 | `mqtt` | `TestMQTT_` | all | MQTT 3.1.1 QoS 0/1/2, retained, persistent sessions, wills |
 | `mqtt-restart` | `TestMQTTRestart_` | all | acknowledged QoS 1 messages and retained messages survive a crash |
 | `mqtt-flow` | `TestMQTTFlow_` | all | a slow subscriber slows the publisher instead of losing messages |
+| `robust` | `TestRobust_` | nats, tedge-broker | a NATS client sending garbage, oversized or unfinished operations loses only its own connection |
+| `mqtt-robust` | `TestMQTTRobust_` | all | an MQTT client sending malformed or unfinished packets loses only its own connection |
 
 `go test -run Harness_ListTiers -v .` prints the registry.
 

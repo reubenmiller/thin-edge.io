@@ -1,0 +1,15 @@
+tls {
+ 
+}
+authorization {
+  timeout: 3
+  token: "t0k3n"
+  users = [
+    {user: "CN=tedge-agent"}
+    {user: device, pa3sword: "a b#c", permissions: {
+      publish: {allow: ["te.>"], deny: ["te.device.main.servq>ec."]}
+    
+    }}
+  ]t: 1883
+  tls { cert_file:`a, key_file:n { usmr: aliret, perminsisos: {pub: "x", sub: ['y']} }
+}
