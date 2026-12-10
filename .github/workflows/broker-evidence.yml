@@ -10,6 +10,11 @@ name: broker-evidence
 #   messages: it shows the procedure detects a loss.
 # - benchmark: footprint and speed next to nats-server and mosquitto
 #   (tests/broker-bench), natively on amd64 and arm64.
+# - soak: the load of a busy gateway for an hour (20 minutes on pushes):
+#   every command must reach its device, sessions of devices that go offline
+#   included, and memory, open files, threads and the store must not keep
+#   growing (tests/broker-bench/cmd/soak). mosquitto runs it too, as the
+#   reference for memory.
 #
 # Runs on demand, weekly, and on pushes to spike/** branches (fork runs, as a
 # workflow can only be started by hand once it is on the default branch).
@@ -20,6 +25,9 @@ on:
       cycles:
         description: Power cuts per broker
         default: "20"
+      soak:
+        description: Soak duration
+        default: "60m"
   schedule:
     # Mondays 05:17 UTC
     - cron: "17 5 * * 1"
@@ -40,6 +48,7 @@ concurrency:
 env:
   NATS_SERVER_VERSION: v2.15.3
   CYCLES: ${{ inputs.cycles || '20' }}
+  SOAK: ${{ inputs.soak || (github.event_name == 'push' && '20m') || '60m' }}
 
 jobs:
   build:
@@ -152,8 +161,12 @@ jobs:
           summary=$(grep -E 'cycles lost acknowledged messages' "$RUNNER_TEMP/powercut.log" | tail -n 1)
           echo "### Power cut: $NAME" >> "$GITHUB_STEP_SUMMARY"
           echo "${summary:-no result (exit $status)}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$summary" ]; then
+            echo "::error::$NAME: no result (exit $status); see the logs artifact"
+            exit 1
+          fi
           if [ "$EXPECT" = no-loss ]; then
-            [ "$status" = 0 ] || { echo "::error::$NAME lost acknowledged messages"; exit 1; }
+            [ "$status" = 0 ] || { echo "::error::$NAME lost acknowledged messages: $summary"; exit 1; }
           else
             # The control must detect a loss, or the procedure proves nothing
             case "$summary" in
@@ -166,9 +179,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/out"
           cp "$RUNNER_TEMP/powercut.log" "$RUNNER_TEMP/out/" 2>/dev/null || true
-          sudo sh -c 'for d in /tmp/powercut.*; do [ -d "$d" ] && cp "$d"/*.log "$RUNNER_TEMP/out/" 2>/dev/null; done; chmod -R a+r "$RUNNER_TEMP/out"' || true
-        env:
-          RUNNER_TEMP: ${{ runner.temp }}
+          sudo env OUT="$RUNNER_TEMP/out" sh -c 'for d in /tmp/powercut.*; do [ -d "$d" ] && cp "$d"/*.log "$OUT/" 2>/dev/null; done; chmod -R a+r "$OUT"' || true
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -241,4 +252,56 @@ jobs:
         with:
           name: bench-${{ matrix.arch }}
           path: ${{ runner.temp }}/bench
+          retention-days: 14
+
+  soak:
+    name: Soak (${{ matrix.kind }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [tedge-broker, mosquitto]
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        if: matrix.kind == 'tedge-broker'
+        with:
+          name: tedge-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/tedge
+      - name: Broker
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          if [ "$KIND" = tedge-broker ]; then
+            chmod +x "$RUNNER_TEMP/tedge/tedge"
+            echo "BIN=$RUNNER_TEMP/tedge/tedge" >> "$GITHUB_ENV"
+          else
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends mosquitto
+            sudo systemctl disable --now mosquitto || true
+            echo "BIN=$(command -v mosquitto || echo /usr/sbin/mosquitto)" >> "$GITHUB_ENV"
+          fi
+      - name: Soak for ${{ env.SOAK }}
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          ulimit -n 8192
+          go run ./cmd/soak -kind "$KIND" -bin "$BIN" -duration "$SOAK" -out "$RUNNER_TEMP/soak"
+      - name: Job summary
+        if: always()
+        run: cat "$RUNNER_TEMP/soak/soak.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: soak-${{ matrix.kind }}
+          path: ${{ runner.temp }}/soak
           retention-days: 14
