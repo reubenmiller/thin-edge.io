@@ -14,10 +14,17 @@
 //! wrong upgrade headers, 403 for an origin that is not allowed, and 404 for
 //! `/mqtt` without MQTT. Compression (permessage-deflate) is never
 //! negotiated; clients then send uncompressed frames.
+//!
+//! Clients log in with the users and tokens of the NATS (or MQTT) listener,
+//! but never with a certificate: as nats-server, whose websocket clients are
+//! mapped to users only by the `websocket` block's own `verify_and_map`
+//! (which tedge-broker does not support), a certificate trusted by a
+//! websocket listener's CA is not a login, whatever `verify_and_map` says
+//! for the NATS or MQTT listener.
 
 use crate::config::WebsocketConfig;
 use crate::mqtt::Mqtt;
-use crate::security::certificate_identities;
+use crate::security::Authenticator;
 use crate::security::Tls;
 use crate::server::Broker;
 use base64::Engine;
@@ -81,6 +88,10 @@ pub(crate) struct Listener {
     allowed_origins: Vec<Origin>,
     broker: Arc<Broker>,
     protocols: Protocols,
+    /// The NATS listener's users, without certificate mapping
+    nats_auth: Arc<Authenticator>,
+    /// The MQTT listener's users, without certificate mapping
+    mqtt_auth: Option<Authenticator>,
 }
 
 impl Listener {
@@ -95,12 +106,20 @@ impl Listener {
             .iter()
             .map(|o| Origin::parse(o).ok_or_else(|| anyhow::anyhow!("Invalid origin {o:?}")))
             .collect::<anyhow::Result<_>>()?;
+        let nats_auth = Arc::new(broker.auth().without_certificate_mapping());
+        let mqtt_auth = match &protocols {
+            Protocols::Nats { mqtt } => mqtt.as_ref(),
+            Protocols::Mqtt(mqtt) => Some(mqtt),
+        }
+        .map(|mqtt| mqtt.auth().without_certificate_mapping());
         Ok(Arc::new(Listener {
             config,
             tls,
             allowed_origins,
             broker,
             protocols,
+            nats_auth,
+            mqtt_auth,
         }))
     }
 
@@ -149,7 +168,7 @@ impl Listener {
     /// Serves a TCP client, over TLS if it is configured
     async fn serve_socket(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
         let Some(tls) = &self.tls else {
-            return self.upgrade(stream, peer, Vec::new(), false).await;
+            return self.upgrade(stream, peer, false).await;
         };
         let stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await {
             Ok(Ok(stream)) => stream,
@@ -162,24 +181,14 @@ impl Listener {
                 return;
             }
         };
-        let identities = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|cert| certificate_identities(cert))
-            .unwrap_or_default();
-        self.upgrade(stream, peer, identities, true).await
+        // The certificate, if verified, only let the client in: it is not
+        // a login (see the module documentation)
+        self.upgrade(stream, peer, true).await
     }
 
     /// Answers the HTTP upgrade request and serves the client
-    async fn upgrade<S>(
-        self: Arc<Self>,
-        mut stream: S,
-        peer: SocketAddr,
-        certificate: Vec<String>,
-        secure: bool,
-    ) where
+    async fn upgrade<S>(self: Arc<Self>, mut stream: S, peer: SocketAddr, secure: bool)
+    where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         // The request is dropped once answered: a connection keeps only
@@ -216,14 +225,19 @@ impl Listener {
                         format!("{peer} (websocket)"),
                         id,
                         false,
-                        certificate,
+                        Vec::new(),
+                        self.nats_auth.clone(),
                     )
                     .await;
             }
             Serve::Mqtt(mqtt) => {
+                let auth = self
+                    .mqtt_auth
+                    .as_ref()
+                    .expect("set whenever the listener serves MQTT");
                 if let Err(e) = mqtt
                     .clone()
-                    .serve_connection(&mut io, certificate, mqtt.auth())
+                    .serve_connection(&mut io, Vec::new(), auth)
                     .await
                 {
                     debug!("MQTT websocket client {peer} closed: {e}");
@@ -287,6 +301,7 @@ impl Listener {
         info["port"] = self.config.listen.port().into();
         info["tls_required"] = self.tls.is_some().into();
         info["tls_verify"] = self.tls.as_ref().is_some_and(|t| t.verify).into();
+        info["auth_required"] = self.nats_auth.required().into();
         info
     }
 

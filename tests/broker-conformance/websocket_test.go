@@ -9,7 +9,14 @@ package conformance
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -543,4 +550,143 @@ func TestWebsocket_MQTTOverTLS(t *testing.T) {
 		c.Disconnect(0)
 		t.Fatal("plain websocket connection to a TLS listener succeeded")
 	}
+}
+
+// otherCA writes a second CA, unrelated to certs(t)'s, and returns its file
+// and a client certificate it signed with subject CN=alice: the same names
+// as certs(t)'s client certificate, from a CA the NATS and MQTT listeners do
+// not trust.
+func otherCA(t *testing.T) (string, tls.Certificate) {
+	t.Helper()
+	dir := t.TempDir()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "websocket-only test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caFile, err := writePEM(dir, "ca.pem", "CERTIFICATE", caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "alice"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caFile, tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// wssTLS is a client TLS configuration that trusts the test server
+// certificate and presents cert.
+func wssTLS(p *testPKI, cert tls.Certificate) *tls.Config {
+	return &tls.Config{RootCAs: p.pool, ServerName: "127.0.0.1", Certificates: []tls.Certificate{cert}}
+}
+
+// certificateMappingUsers has a user for the CN=alice client certificate and
+// a user with a password.
+const certificateMappingUsers = `
+authorization {
+  users = [
+    {user: "CN=alice"}
+    {user: bob, password: secret}
+  ]
+}
+`
+
+// The NATS listener maps certificates to users (verify_and_map), and the
+// websocket listener trusts a different CA. As nats-server, which maps the
+// certificates of websocket clients only by the websocket block's own
+// verify_and_map: a certificate of the websocket CA does not log in as the
+// user its names match, but a password does.
+func TestWebsocket_NATSCertificateOfAnotherCAIsNoLogin(t *testing.T) {
+	requireTier(t, "websocket")
+	p := certs(t)
+	caB, aliceB := otherCA(t)
+	ws := fmt.Sprintf("tls {\n  cert_file: %q\n  key_file: %q\n  ca_file: %q\n  verify: true\n}\n",
+		p.server, p.serverKey, caB)
+	w := startNATSWebsocket(t, ws, p.tlsBlock("  verify_and_map: true\n")+certificateMappingUsers)
+
+	// Over TCP, the main CA's CN=alice is alice, and the other CA's is refused
+	roundTrip(t, mustNATS(t, w.Broker, nats.Secure(p.clientTLS(true))), uniq("tcp.alice"))
+	if nc, err := tryNATS(w.Broker, nats.Secure(wssTLS(p, aliceB))); err == nil {
+		nc.Close()
+		t.Fatal("TCP client with a certificate of the websocket CA connected")
+	}
+
+	// Over websockets, the websocket CA's CN=alice is no login...
+	nc, err := tryWSNATS(w, "", nats.Secure(wssTLS(p, aliceB)))
+	if err == nil {
+		nc.Close()
+		t.Fatal("websocket client logged in as CN=alice with a certificate of the websocket CA")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "authorization violation") {
+		t.Fatalf("expected an authorization violation, got %v", err)
+	}
+	// ... but a password is
+	nc = wsNATS(t, w, nats.Secure(wssTLS(p, aliceB)), nats.UserInfo("bob", "secret"))
+	roundTrip(t, nc, uniq("wss.bob"))
+}
+
+// The same for MQTT clients: the MQTT listener maps certificates to users,
+// and the websocket listener serving MQTT (tedge-broker's mqtt.websocket,
+// nats-server's websocket block on /mqtt) trusts a different CA. mosquitto
+// configures certificate mapping per listener, so the case does not arise.
+func TestWebsocket_MQTTCertificateOfAnotherCAIsNoLogin(t *testing.T) {
+	requireTier(t, "websocket")
+	requireNATS(t)
+	p := certs(t)
+	caB, aliceB := otherCA(t)
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := fmt.Sprintf("websocket {\n  listen: \"127.0.0.1:%d\"\n  tls {\n    cert_file: %q\n    key_file: %q\n    ca_file: %q\n    verify: true\n  }\n}\n",
+		port, p.server, p.serverKey, caB)
+	mqttTLS := p.tlsBlock("  verify_and_map: true\n")
+	var b *Broker
+	if broker.Kind == KindNATS {
+		b = startBroker(t, listener+certificateMappingUsers, mqttTLS)
+	} else {
+		b = startBroker(t, certificateMappingUsers, mqttTLS+listener)
+	}
+	if err := waitPort(port, 15*time.Second); err != nil {
+		t.Fatalf("websocket port %d not open: %v", port, err)
+	}
+	w := &wsBroker{Broker: b, WSPort: port, TLS: true, MQTTPath: "/mqtt"}
+	withCert := func(o *mqtt.ClientOptions) { o.SetTLSConfig(wssTLS(p, aliceB)) }
+
+	if c, err := tryWSMQTT(w, uniq("wsalice"), true, withCert); err == nil {
+		c.Disconnect(0)
+		if !knownDeviation(t, "it maps the certificate of an MQTT websocket client with mqtt.tls verify_and_map, "+
+			"whichever CA signed it, so a certificate of the websocket CA logs in as CN=alice", KindNATS) {
+			t.Fatal("websocket client logged in as CN=alice with a certificate of the websocket CA")
+		}
+		// It then takes no password either
+		return
+	}
+	c := wsMQTT(t, w, uniq("wsbob"), true, withCert, func(o *mqtt.ClientOptions) {
+		o.SetUsername("bob").SetPassword("secret")
+	})
+	ch := make(chan mqtt.Message, 1)
+	topic := uniq("wss") + "/bob"
+	wait(t, c.Subscribe(topic, 1, func(_ mqtt.Client, m mqtt.Message) { ch <- m }))
+	wait(t, c.Publish(topic, 1, false, "x"))
+	recv(t, ch)
 }

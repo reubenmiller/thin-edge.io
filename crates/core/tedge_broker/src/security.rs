@@ -173,11 +173,14 @@ pub(crate) struct User {
 pub(crate) struct AuthError;
 
 /// Who may connect, and as whom
+#[derive(Clone)]
 pub(crate) struct Authenticator {
     users: HashMap<String, Arc<User>>,
     token: Option<String>,
     no_auth_user: Option<Arc<User>>,
     map_certificates: bool,
+    /// Whether clients must authenticate at all
+    required: bool,
     pub timeout: Duration,
 }
 
@@ -190,6 +193,7 @@ impl Authenticator {
             token: None,
             no_auth_user: None,
             map_certificates: false,
+            required: false,
             timeout: Duration::from_secs(2),
         }
     }
@@ -221,18 +225,36 @@ impl Authenticator {
             ),
             None => None,
         };
+        let token = config.and_then(|c| c.token.clone());
         Ok(Authenticator {
+            required: !users.is_empty() || token.is_some() || map_certificates,
             users,
-            token: config.and_then(|c| c.token.clone()),
+            token,
             no_auth_user,
             map_certificates,
             timeout: config.map_or(Duration::from_secs(2), |c| c.timeout),
         })
     }
 
+    /// The same users and token, without `verify_and_map`: for clients
+    /// whose certificates are checked by another listener's CA
+    ///
+    /// As nats-server, which maps the certificates of websocket clients only
+    /// with the `websocket` block's own `verify_and_map`, a certificate
+    /// trusted by a websocket listener never logs in as a user of the
+    /// NATS or MQTT listener; its clients log in with passwords or tokens.
+    /// Authentication stays required if it was: with `verify_and_map` and
+    /// no other way to log in, no such client gets in.
+    pub fn without_certificate_mapping(&self) -> Authenticator {
+        Authenticator {
+            map_certificates: false,
+            ..self.clone()
+        }
+    }
+
     /// Whether clients must authenticate at all
     pub fn required(&self) -> bool {
-        !self.users.is_empty() || self.token.is_some() || self.map_certificates
+        self.required
     }
 
     /// The user the client connects as; `None` means no restrictions
@@ -473,6 +495,58 @@ mod tests {
         assert_eq!(name(auth.authenticate(&creds)), Ok(Some("CN=alice".into())));
         assert_eq!(
             name(auth.authenticate(&Credentials::default())),
+            Err(AuthError)
+        );
+    }
+
+    #[test]
+    fn without_certificate_mapping_a_certificate_is_no_login_but_a_password_is() {
+        let config = AuthConfig {
+            users: vec![
+                UserConfig {
+                    name: "CN=alice".into(),
+                    password: None,
+                    permissions: Permissions::default(),
+                },
+                UserConfig {
+                    name: "bob".into(),
+                    password: Some("secret".into()),
+                    permissions: Permissions::default(),
+                },
+            ],
+            token: None,
+            timeout: Duration::from_secs(2),
+        };
+        let mapping = Authenticator::new(Some(&config), None, true).unwrap();
+        let auth = mapping.without_certificate_mapping();
+        assert!(auth.required());
+        let ids = ["CN=alice".to_string()];
+        let alice = Credentials {
+            certificate: &ids,
+            ..Credentials::default()
+        };
+        assert_eq!(name(auth.authenticate(&alice)), Err(AuthError));
+        let bob = Credentials {
+            user: Some("bob"),
+            password: Some("secret"),
+            ..Credentials::default()
+        };
+        assert_eq!(name(auth.authenticate(&bob)), Ok(Some("bob".into())));
+        // The original still maps certificates, and only them
+        assert_eq!(
+            name(mapping.authenticate(&alice)),
+            Ok(Some("CN=alice".into()))
+        );
+        assert_eq!(name(mapping.authenticate(&bob)), Err(AuthError));
+
+        // Only certificates could log in: nobody can without them
+        let only_mapping = Authenticator::new(None, None, true)
+            .unwrap()
+            .without_certificate_mapping();
+        assert!(only_mapping.required());
+        assert_eq!(name(only_mapping.authenticate(&alice)), Err(AuthError));
+        assert_eq!(
+            name(only_mapping.authenticate(&Credentials::default())),
             Err(AuthError)
         );
     }
