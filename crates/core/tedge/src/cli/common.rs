@@ -424,9 +424,13 @@ pub const RUN_ALL_SERVICE: &str = "tedge";
 /// The service of the experimental `tedge-broker`, which replaces mosquitto
 pub const TEDGE_BROKER_SERVICE: &str = "tedge-broker";
 
-/// The service of the local MQTT broker: `tedge-broker` when it is running,
+/// The service of the local MQTT broker: `tedge-broker` when its service is in use,
 /// otherwise mosquitto. `None` when the broker runs inside `tedge run all`
 /// (`broker.enable`), which restarts with the [RUN_ALL_SERVICE].
+///
+/// The `tedge-broker` service is in use when it is active or enabled: an enabled
+/// service that has failed, or that is waiting to be restarted, is still the broker
+/// of the device, and restarting mosquitto would make it lose the MQTT port.
 ///
 /// With `broker.enable`, mosquitto is never returned, even when `tedge run all`
 /// is not visibly running (started from a terminal, or the [RUN_ALL_SERVICE] waiting
@@ -439,12 +443,32 @@ pub async fn mqtt_broker_service(
     if config.broker.enable {
         return None;
     }
-    match service_manager
-        .is_service_running(SystemService::new(TEDGE_BROKER_SERVICE))
-        .await
-    {
-        Ok(true) => Some(TEDGE_BROKER_SERVICE),
-        _ => Some("mosquitto"),
+    if is_service_in_use(service_manager, SystemService::new(TEDGE_BROKER_SERVICE)).await {
+        Some(TEDGE_BROKER_SERVICE)
+    } else {
+        Some("mosquitto")
+    }
+}
+
+/// Returns true when a service is active or enabled.
+///
+/// A failure to query the init system counts as no. When `system.toml` does not define
+/// the `is_enabled` action (files written before it existed), only `is_active` is used.
+pub async fn is_service_in_use(
+    service_manager: &dyn SystemServiceManager,
+    service: SystemService<'_>,
+) -> bool {
+    match service_manager.is_service_running(service).await {
+        Ok(true) => return true,
+        Ok(false) => (),
+        Err(err) => debug!("Failed to check whether the '{service}' service is active: {err}"),
+    }
+    match service_manager.is_service_enabled(service).await {
+        Ok(enabled) => enabled,
+        Err(err) => {
+            debug!("Failed to check whether the '{service}' service is enabled: {err}");
+            false
+        }
     }
 }
 
@@ -471,25 +495,18 @@ pub async fn fail_if_mosquitto_bridge_is_unsupported(
 }
 
 /// Returns true when the thin-edge components run inside `tedge run all`,
-/// i.e. when the [RUN_ALL_SERVICE] init service is active.
+/// i.e. when the [RUN_ALL_SERVICE] init service is active or enabled.
 ///
-/// A failure to query the init system is treated as not active,
+/// An enabled [RUN_ALL_SERVICE] that has failed or is waiting to be restarted still
+/// owns the components: starting one of their own services would stop it, as they conflict.
+/// A failure to query the init system is treated as not in use,
 /// so the caller falls back to managing the per-component services.
 pub async fn is_run_all_active(service_manager: &dyn SystemServiceManager) -> bool {
-    match service_manager
-        .is_service_running(SystemService::new(RUN_ALL_SERVICE))
-        .await
-    {
-        Ok(active) => active,
-        Err(err) => {
-            debug!("Failed to check whether the '{RUN_ALL_SERVICE}' service is active: {err}");
-            false
-        }
-    }
+    is_service_in_use(service_manager, SystemService::new(RUN_ALL_SERVICE)).await
 }
 
 /// Returns true when the thin-edge components are to run inside `tedge run all`:
-/// when the [RUN_ALL_SERVICE] is active, or when it hosts the MQTT broker (`broker.enable`).
+/// when the [RUN_ALL_SERVICE] is active or enabled, or when it hosts the MQTT broker (`broker.enable`).
 ///
 /// With `broker.enable`, the per-component services are never started, even when the [RUN_ALL_SERVICE]
 /// is not visibly running (waiting to be restarted, or `tedge run all` started from a terminal):
@@ -517,6 +534,8 @@ pub(crate) mod test_service_manager {
     pub struct RecordingServiceManager {
         /// Services reported as active; `None` makes every status query fail
         pub active: Option<Vec<String>>,
+        /// Services reported as enabled; `None` reports `is_enabled` as not defined
+        pub enabled: Option<Vec<String>>,
         /// The actions run so far, formatted as `<action> <service>`
         pub actions: Mutex<Vec<String>>,
         /// Executables reported as installed
@@ -528,6 +547,13 @@ pub(crate) mod test_service_manager {
             Self {
                 active: Some(services.iter().map(|s| s.to_string()).collect()),
                 ..Self::default()
+            }
+        }
+
+        pub fn with_enabled(self, services: &[&str]) -> Self {
+            Self {
+                enabled: Some(services.iter().map(|s| s.to_string()).collect()),
+                ..self
             }
         }
 
@@ -592,6 +618,21 @@ pub(crate) mod test_service_manager {
                 None => Err(SystemServiceError::ServiceManagerUnavailable {
                     cmd: format!("is_active {service}"),
                     name: "test".to_string(),
+                }),
+            }
+        }
+
+        async fn is_service_enabled(
+            &self,
+            service: SystemService<'_>,
+        ) -> Result<bool, SystemServiceError> {
+            match &self.enabled {
+                Some(enabled) => Ok(enabled.contains(&service.to_string())),
+                None => Err(SystemServiceError::UnsupportedAction {
+                    action: "is_enabled".to_string(),
+                    manager: "test".to_string(),
+                    defined: "is_active".to_string(),
+                    path: "system.toml".into(),
                 }),
             }
         }
@@ -685,6 +726,45 @@ mod tests {
         let manager = RecordingServiceManager::with_active(active);
 
         assert_eq!(mqtt_broker_service(&manager, &config).await, expected);
+    }
+
+    #[test_case(&[], &["tedge-broker"], Some("tedge-broker"); "tedge-broker enabled but failed")]
+    #[test_case(&[], &["mosquitto", "tedge-broker"], Some("tedge-broker"); "both enabled")]
+    #[test_case(&["mosquitto"], &["mosquitto"], Some("mosquitto"); "mosquitto enabled")]
+    #[test_case(&[], &[], Some("mosquitto"); "nothing enabled")]
+    #[tokio::test]
+    async fn an_enabled_tedge_broker_is_the_broker_even_when_not_running(
+        active: &[&str],
+        enabled: &[&str],
+        expected: Option<&'static str>,
+    ) {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "");
+        let manager = RecordingServiceManager::with_active(active).with_enabled(enabled);
+
+        assert_eq!(mqtt_broker_service(&manager, &config).await, expected);
+        assert!(manager.actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_is_enabled_only_an_active_tedge_broker_is_the_broker() {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "");
+        // `enabled: None`: system.toml does not define is_enabled
+        let manager = RecordingServiceManager::with_active(&[]);
+        assert_eq!(
+            mqtt_broker_service(&manager, &config).await,
+            Some("mosquitto")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_all_is_in_use_when_the_tedge_service_is_enabled_but_not_running() {
+        let manager = RecordingServiceManager::with_active(&[]).with_enabled(&["tedge"]);
+        assert!(is_run_all_active(&manager).await);
+
+        let manager = RecordingServiceManager::with_active(&[]).with_enabled(&["tedge-agent"]);
+        assert!(!is_run_all_active(&manager).await);
     }
 
     #[test_case("mqtt.bridge.built_in = false\nbroker.enable = true", &[], false; "run all broker")]
