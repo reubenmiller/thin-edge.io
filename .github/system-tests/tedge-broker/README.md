@@ -1,10 +1,48 @@
 # System tests with tedge-broker
 
-Runs the core Robot Framework system tests on a device where thin-edge.io runs
-as one `tedge` service (`tedge run all`) with the embedded broker
-(`broker.enable true`), instead of mosquitto and a service per component.
+Two setups run the Robot Framework system tests with tedge-broker in place of
+mosquitto:
 
-## How it is switched
+- `tedge-broker-dropin`: tedge-broker as a drop-in replacement of mosquitto.
+  The components keep their own services, as in the default setup, and all the
+  tests run but those in `dropin-exclude.txt`. See [Drop-in](#drop-in).
+- `tedge-broker`: the core suites listed in `suites.txt`, on a device where
+  thin-edge.io runs as one `tedge` service (`tedge run all`) with the embedded
+  broker (`broker.enable true`). The rest of this file is about this setup.
+
+## Drop-in
+
+`bootstrap-tedge-broker-dropin.sh` runs the usual `/setup/bootstrap.sh`, then:
+
+- serves the secure listener that `bootstrap.sh` made for mosquitto (port 8883,
+  its server certificate, client certificates optional) from tedge-broker, and
+  sets `mqtt.bridge.built_in true` (tedge-broker has no mosquitto bridge)
+- sets `broker.mqtt.message_log.path` to `/var/log/mosquitto`, so that
+  tedge-broker records the messages it receives as mosquitto's message logger
+  plugin does: `mqtt-log`, and so `Should Have MQTT Messages`, work unchanged
+- disables mosquitto and runs `tedge-broker.service` in its place, with
+  `mosquitto.service` as an alias of it, so that tests which stop, start or
+  restart mosquitto act on tedge-broker
+- restarts the running components, as mosquitto's retained messages are gone
+
+`invoke test --exclude-list dropin-exclude.txt` leaves out the tests listed
+there (`tests/RobotFramework/libraries/ExcludeTests.py`), each with the reason:
+tests of mosquitto itself, such as its configuration files or its bridge.
+
+In CI: run `build-workflow` manually with `system_test_setup` set to
+`tedge-broker-dropin`; the report is `report-<target>-tedge-broker-dropin`.
+Locally, from `tests/RobotFramework` after `invoke build`:
+
+```sh
+docker build -t debian-systemd-tedge-broker ../../.github/system-tests/tedge-broker
+export DOCKER_CONFIG_IMAGE=debian-systemd-tedge-broker
+export DOCKER_CONFIG_BOOTSTRAP_SCRIPT=/setup/bootstrap-tedge-broker-dropin.sh
+invoke test --exclude-list ../../.github/system-tests/tedge-broker/dropin-exclude.txt
+```
+
+## tedge run all
+
+### How it is switched
 
 The tests already take the device image and its bootstrap script from the
 environment (`tests/RobotFramework/resources/common.resource`):
@@ -14,7 +52,7 @@ environment (`tests/RobotFramework/resources/common.resource`):
 | `DOCKER_CONFIG_IMAGE` | `debian-systemd` | `debian-systemd-tedge-broker` |
 | `DOCKER_CONFIG_BOOTSTRAP_SCRIPT` | `/setup/bootstrap.sh` | `/setup/bootstrap-tedge-broker.sh` |
 
-`Dockerfile` adds `bootstrap-tedge-broker.sh` to the usual test image.
+`Dockerfile` adds both bootstrap scripts to the usual test image.
 The script runs the usual `/setup/bootstrap.sh` with the same arguments
 (install, certificates, test user), then:
 
@@ -30,7 +68,7 @@ The script runs the usual `/setup/bootstrap.sh` with the same arguments
 
 The test then registers and connects the device as usual.
 
-## Running it
+### Running it
 
 In CI: run the `build-workflow` workflow manually with `system_test_setup`
 set to `tedge-broker` (or `both`). The `test` job then builds this image on
@@ -47,7 +85,7 @@ export DOCKER_CONFIG_BOOTSTRAP_SCRIPT=/setup/bootstrap-tedge-broker.sh
 invoke test --suite tests.tedge.tedge_mqtt
 ```
 
-## Suites
+### Suites
 
 `suites.txt` lists what runs, one suite (or `suite :: test`) per line:
 `tedge mqtt`, service control (`tedge service`), the agent's entity store and
@@ -63,7 +101,7 @@ setup, or that read mosquitto's message log (`Should Have MQTT Messages` uses
 learn about the `tedge` service and a message log that does not depend on
 mosquitto.
 
-## What is verified
+### What is verified
 
 - The image builds and the bootstrap script leaves a device where `tedge run
   all` serves MQTT on 1883 and TLS on 8883, `tedge mqtt pub`/`sub` work over

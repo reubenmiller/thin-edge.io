@@ -357,6 +357,9 @@ test_common_help = {
     "test_name": ("Only run tests matching the given text"),
     "include": ("Only run tests matching the given tag"),
     "exclude": ("Don't run tests matching the given tag"),
+    "exclude_list": (
+        "File listing suites (or 'suite :: test') not to run, one per line"
+    ),
     "retries": ("Max global retries to execute on failed tests. Defaults to 0"),
     "adapter": (
         "Default device adapter to use to run tests. e.g. docker, ssh or local"
@@ -384,6 +387,7 @@ def flake_finder(
     exclude="test:on_demand OR theme:benchmarks",
     clean=False,
     slow=False,
+    exclude_list="",
 ):
     """Run tests multiple times to find any flakey tests
 
@@ -434,6 +438,7 @@ def flake_finder(
                 include=include,
                 exclude=exclude,
                 slow=slow,
+                exclude_list=exclude_list,
             )
             passed.append(i)
         except invoke.exceptions.Failure:
@@ -472,6 +477,7 @@ def test(
     include="",
     exclude="test:on_demand OR theme:benchmarks",
     slow=False,
+    exclude_list="",
 ):
     """Run tests
 
@@ -570,6 +576,16 @@ def test(
             [
                 "--exclude",
                 shlex.quote(exclude),
+            ]
+        )
+
+    # suites and tests listed in a file (see libraries/ExcludeTests.py)
+    if exclude_list:
+        modifier = f"{Path(__file__).parent / 'libraries' / 'ExcludeTests.py'}:{Path(exclude_list).resolve()}"
+        command.extend(
+            [
+                "--prerunmodifier" if processes == 1 else "--pabotprerunmodifier",
+                shlex.quote(modifier),
             ]
         )
 

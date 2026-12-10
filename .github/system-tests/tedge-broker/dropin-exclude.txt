@@ -1,0 +1,4 @@
+# Tests left out of the tedge-broker-dropin setup (tedge-broker in place of
+# mosquitto), as they test mosquitto itself rather than thin-edge.io. One entry
+# per line: a full suite name, optionally followed by " :: " and a test name.
+# Case, spaces and underscores in names are ignored. Each entry says why.

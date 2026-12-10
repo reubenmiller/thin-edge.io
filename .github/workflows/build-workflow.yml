@@ -36,6 +36,8 @@ on:
           Device setup for the system tests. default: mosquitto and a service per component.
           tedge-broker: one `tedge run all` service with broker.enable, running the core suites
           listed in .github/system-tests/tedge-broker/suites.txt. both: run the two.
+          tedge-broker-dropin: tedge-broker in place of mosquitto, a service per component,
+          running all tests but those in .github/system-tests/tedge-broker/dropin-exclude.txt.
         type: choice
         required: false
         default: default
@@ -43,6 +45,7 @@ on:
           - default
           - tedge-broker
           - both
+          - tedge-broker-dropin
 
   # Use a manual approval process before PR's are given access to
   # the secrets which are required to run the integration tests.
@@ -350,7 +353,9 @@ jobs:
         # default: mosquitto and a service per component (all tests)
         # tedge-broker: `tedge run all` with the embedded broker (core suites only),
         #   on manual runs with system_test_setup tedge-broker or both
-        setup: ${{ fromJSON(inputs.system_test_setup == 'tedge-broker' && '["tedge-broker"]' || inputs.system_test_setup == 'both' && '["default","tedge-broker"]' || '["default"]') }}
+        # tedge-broker-dropin: tedge-broker in place of mosquitto (all tests but a few),
+        #   on manual runs with system_test_setup tedge-broker-dropin
+        setup: ${{ fromJSON(inputs.system_test_setup == 'tedge-broker' && '["tedge-broker"]' || inputs.system_test_setup == 'both' && '["default","tedge-broker"]' || inputs.system_test_setup == 'tedge-broker-dropin' && '["tedge-broker-dropin"]' || '["default"]') }}
     env:
       SYSTEM_TEST_SETUP: ${{ matrix.setup }}
     steps:
@@ -396,7 +401,7 @@ jobs:
         run: |
           source .venv/bin/activate
           invoke build --arch "${{ matrix.job.target }}"
-          if [ "$SYSTEM_TEST_SETUP" = tedge-broker ]; then
+          if [ "$SYSTEM_TEST_SETUP" = tedge-broker ] || [ "$SYSTEM_TEST_SETUP" = tedge-broker-dropin ]; then
             docker build -t debian-systemd-tedge-broker --build-arg BASE_IMAGE=debian-systemd \
               ../../.github/system-tests/tedge-broker
           fi
@@ -444,6 +449,23 @@ jobs:
           rebot --nostatusrc --name "System tests (tedge-broker)" --outputdir output \
             --output output.xml output-runs/*/output.xml
           exit "$status"
+
+      - name: Run tests (tedge-broker-dropin)
+        if: matrix.setup == 'tedge-broker-dropin'
+        working-directory: tests/RobotFramework
+        env:
+          # Devices use the image with the tedge-broker bootstrap scripts; this one
+          # runs the usual bootstrap and then replaces mosquitto with tedge-broker
+          DOCKER_CONFIG_IMAGE: debian-systemd-tedge-broker
+          DOCKER_CONFIG_BOOTSTRAP_SCRIPT: /setup/bootstrap-tedge-broker-dropin.sh
+        run: |
+          source .venv/bin/activate
+          invoke test \
+            --processes "${{ inputs.processes || '' }}" \
+            --include "${{ inputs.include || '' }}" \
+            --retries "${{ inputs.retries || vars.SYSTEM_TEST_RETRIES || '0' }}" \
+            --exclude-list ../../.github/system-tests/tedge-broker/dropin-exclude.txt \
+            --outputdir output
 
       - name: Upload test results
         uses: actions/upload-artifact@v7
