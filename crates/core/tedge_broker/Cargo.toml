@@ -28,6 +28,7 @@ httparse = { workspace = true }
 portable-atomic = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }

@@ -13,6 +13,7 @@ mod config;
 #[doc(hidden)]
 pub mod fuzzing;
 mod jetstream;
+mod leaf;
 mod mqtt;
 mod protocol;
 mod security;
@@ -111,6 +112,13 @@ pub async fn start_with_tedge_config(
             mqtt.websocket = mqtt_websocket(config);
         }
         broker_config.0.websocket = nats_websocket(config);
+        // A mistake in the leaf settings must not keep the local broker down.
+        broker_config.1 = leaf_from_tedge_config(config).unwrap_or_else(|err| {
+            tracing::error!(
+                "Not connecting to a leafnode hub: invalid broker.leaf settings: {err:#}"
+            );
+            leaf::LeafConfig::default()
+        });
     }
     if let Some(listen) = listen {
         broker_config.0.listen = listen;
@@ -364,41 +372,101 @@ async fn ensure_stream(config: &TEdgeConfig, address: SocketAddr) -> anyhow::Res
 
 /// The broker's configuration
 #[derive(Debug)]
-pub struct Config(BrokerConfig);
+pub struct Config(BrokerConfig, leaf::LeafConfig);
 
 impl Config {
     /// Reads a nats-server style configuration file
     pub async fn from_file(path: &camino::Utf8Path) -> anyhow::Result<Config> {
-        let config = tokio::fs::read_to_string(path)
+        let text = tokio::fs::read_to_string(path)
             .await
-            .with_context(|| format!("Failed to read broker configuration {path}"))?
-            .parse::<BrokerConfig>()
-            .with_context(|| format!("Invalid broker configuration {path}"))?;
-        Ok(Config(config))
+            .with_context(|| format!("Failed to read broker configuration {path}"))?;
+        Config::parse(&text).with_context(|| format!("Invalid broker configuration {path}"))
+    }
+
+    fn parse(text: &str) -> anyhow::Result<Config> {
+        let mut config = text.parse::<BrokerConfig>()?;
+        let leaf = leaf::LeafConfig::from_conf(text)?;
+        // Read here rather than by BrokerConfig
+        config
+            .ignored
+            .retain(|key| key != "leafnodes" && key != "leaf" && key != "jetstream.domain");
+        Ok(Config(config, leaf))
     }
 
     /// A broker for the local thin-edge.io components: NATS and MQTT on the
     /// given addresses, without authentication, with JetStream and the MQTT
     /// state stored in `store_dir`, accepting messages as large as MQTT allows
     pub fn local(nats: SocketAddr, mqtt: SocketAddr, store_dir: Utf8PathBuf) -> Config {
-        Config(BrokerConfig {
-            listen: nats,
-            max_payload: config::MQTT_MAX_PAYLOAD,
-            jetstream: Some(config::JetStreamConfig {
-                store_dir,
-                ..config::JetStreamConfig::default()
-            }),
-            mqtt: Some(config::MqttConfig {
-                listen: mqtt,
-                tls: None,
-                auth: None,
-                external: None,
-                websocket: None,
-                max_keepalive: None,
-            }),
-            ..BrokerConfig::default()
-        })
+        Config(
+            BrokerConfig {
+                listen: nats,
+                max_payload: config::MQTT_MAX_PAYLOAD,
+                jetstream: Some(config::JetStreamConfig {
+                    store_dir,
+                    ..config::JetStreamConfig::default()
+                }),
+                mqtt: Some(config::MqttConfig {
+                    listen: mqtt,
+                    tls: None,
+                    auth: None,
+                    external: None,
+                    websocket: None,
+                    max_keepalive: None,
+                }),
+                ..BrokerConfig::default()
+            },
+            leaf::LeafConfig::default(),
+        )
     }
+}
+
+/// The leafnode settings of tedge.toml: one remote, `broker.leaf.*`
+fn leaf_from_tedge_config(config: &TEdgeConfig) -> anyhow::Result<leaf::LeafConfig> {
+    let settings = &config.broker.leaf;
+    let mut leaf = leaf::LeafConfig::default();
+    if let Some(domain) = settings.jetstream_domain.or_none() {
+        leaf.domain = Some(leaf::config::domain(domain).context("broker.leaf.jetstream_domain")?);
+    }
+    let Some(url) = settings.url.or_none() else {
+        return Ok(leaf);
+    };
+    let parsed = leaf::config::RemoteUrl::parse(url).context("broker.leaf.url")?;
+    let tls_settings = &settings.tls;
+    let ca_file = tls_settings
+        .ca_file
+        .or_none()
+        .map(|p| Utf8PathBuf::from(p.clone()));
+    let cert_file = tls_settings
+        .cert_file
+        .or_none()
+        .map(|p| Utf8PathBuf::from(p.clone()));
+    let key_file = tls_settings
+        .key_file
+        .or_none()
+        .map(|p| Utf8PathBuf::from(p.clone()));
+    if cert_file.is_some() != key_file.is_some() {
+        anyhow::bail!(
+            "broker.leaf.tls.cert_file and broker.leaf.tls.key_file must be set together"
+        );
+    }
+    let tls =
+        (parsed.tls || ca_file.is_some() || cert_file.is_some()).then(|| leaf::config::RemoteTls {
+            ca_file,
+            cert_file,
+            key_file,
+            ..leaf::config::RemoteTls::default()
+        });
+    leaf.remotes.push(leaf::config::RemoteConfig {
+        urls: vec![url.clone()],
+        credentials: settings
+            .credentials_file
+            .or_none()
+            .map(|p| Utf8PathBuf::from(p.clone())),
+        tls,
+        deny_imports: Vec::new(),
+        deny_exports: Vec::new(),
+    });
+    Ok(leaf)
 }
 
 /// A running broker; see [start]
@@ -409,12 +477,13 @@ pub struct RunningBroker {
     mqtt: Option<(Arc<mqtt::Mqtt>, Vec<tokio::task::JoinHandle<()>>)>,
     websockets: Vec<tokio::task::JoinHandle<()>>,
     engine: Option<std::thread::JoinHandle<()>>,
+    leaf: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// Binds the listeners and starts serving clients
 pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
-    let config = config.0;
-    for key in &config.ignored {
+    let Config(config, leaf_config) = config;
+    for key in config.ignored.iter().chain(&leaf_config.ignored) {
         warn!("Ignoring unsupported configuration: {key}");
     }
     let listener = TcpListener::bind(config.listen)
@@ -518,7 +587,17 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         .map(security::Tls::load)
         .transpose()
         .context("Invalid TLS configuration for external MQTT clients (mqtt.external.*)")?;
+    let local_js = js_config.is_some();
+    if leaf_config.domain.is_some() && !local_js {
+        warn!("A JetStream domain is set, but JetStream is not enabled: the domain has no effect");
+    }
     let broker = server::Broker::with_security(config, tls, auth);
+    // Before any client connects, so every subscription is announced to the hubs
+    let leaf = leaf_config.is_active().then(|| {
+        let leaf = leaf::Leaf::new(leaf_config, local_js, || broker.next_client_id());
+        broker.set_leaf(leaf.clone());
+        leaf
+    });
     let engine = match js_config {
         Some(js_config) => {
             let router: Arc<dyn jetstream::Router> = broker.clone();
@@ -583,6 +662,10 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         websockets.push(tokio::spawn(ws.serve(listener, shutdown.clone())));
     }
 
+    let leaf = leaf
+        .map(|leaf| leaf.start(broker.clone(), shutdown.clone()))
+        .unwrap_or_default();
+
     Ok(RunningBroker {
         shutdown,
         broker,
@@ -590,6 +673,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         mqtt,
         websockets,
         engine,
+        leaf,
     })
 }
 
@@ -600,6 +684,9 @@ impl RunningBroker {
         self.serve.await.context("Broker task failed")?;
         for task in self.websockets {
             task.await.context("Websocket task failed")?;
+        }
+        for task in self.leaf {
+            task.await.context("Leafnode task failed")?;
         }
         if let Some((mqtt, tasks)) = self.mqtt {
             for task in tasks {
@@ -991,6 +1078,67 @@ mod tests {
             .await
             .expect("the broker did not stop on SIGQUIT")
             .unwrap();
+    }
+
+    #[test]
+    fn tedge_toml_configures_one_leafnode_remote() {
+        let config = TEdgeConfig::load_toml_str(
+            "broker.leaf.url = \"tls://hub.example.com:7422\"\n\
+             broker.leaf.credentials_file = \"/etc/tedge/leaf.creds\"\n\
+             broker.leaf.jetstream_domain = \"device01\"\n\
+             broker.leaf.tls.ca_file = \"/etc/ssl/hub.pem\"\n",
+        );
+
+        let leaf = leaf_from_tedge_config(&config).unwrap();
+
+        assert_eq!(leaf.domain.as_deref(), Some("device01"));
+        assert_eq!(
+            leaf.remotes,
+            vec![leaf::config::RemoteConfig {
+                urls: vec!["tls://hub.example.com:7422".into()],
+                credentials: Some("/etc/tedge/leaf.creds".into()),
+                tls: Some(leaf::config::RemoteTls {
+                    ca_file: Some("/etc/ssl/hub.pem".into()),
+                    ..leaf::config::RemoteTls::default()
+                }),
+                deny_imports: vec![],
+                deny_exports: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn without_a_leaf_url_there_is_no_remote() {
+        let config = TEdgeConfig::load_toml_str("broker.enable = true");
+        assert!(!leaf_from_tedge_config(&config).unwrap().is_active());
+
+        let plain = TEdgeConfig::load_toml_str("broker.leaf.url = \"nats://hub:7422\"");
+        assert_eq!(leaf_from_tedge_config(&plain).unwrap().remotes[0].tls, None);
+
+        for invalid in [
+            "broker.leaf.url = \"http://hub\"",
+            "broker.leaf.jetstream_domain = \"a.b\"",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.tls.cert_file = \"/a.pem\"",
+        ] {
+            let config = TEdgeConfig::load_toml_str(invalid);
+            assert!(
+                leaf_from_tedge_config(&config).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configuration_file_with_leafnodes_does_not_warn_about_them() {
+        let config = Config::parse(
+            "jetstream { store_dir: /tmp/js, domain: dev1 }\n\
+             leafnodes { remotes: [ { url: \"nats://hub:7422\" } ] }\n\
+             cluster { name: c }\n",
+        )
+        .unwrap();
+        assert_eq!(config.0.ignored, vec!["cluster".to_string()]);
+        assert_eq!(config.1.domain.as_deref(), Some("dev1"));
+        assert_eq!(config.1.remotes.len(), 1);
     }
 
     #[test]

@@ -58,6 +58,7 @@ printed.
 | `BROKER_TIERS` | Comma-separated tiers to run instead of the kind's defaults, e.g. `core,js`. An unknown tier is an error. |
 | `BROKER_STRICT` | `1` turns the relaxed checks for known reference deviations (below) back into failures. |
 | `BROKER_ARGS` | For `mqtt-cmd`: the broker's arguments; `{mqtt_port}` and `{store}` are substituted. |
+| `BROKER_NATS_BIN` | nats-server, run as the hub of the `leaf` tier when the broker under test is not nats-server. Defaults to `nats-server` on `PATH`; without one, the tier is skipped, or fails when `CI=true`. |
 | `GO_TEST_FLAGS`, `GO_TEST_TIMEOUT` | `run.sh` only: extra `go test` flags (e.g. `-run MQTT -v`) and the timeout (default `15m`). |
 
 The `CATS_BROKER_KIND`, `CATS_BROKER_BIN`, `CATS_TIERS` and `CATS_BROKER_ARGS`
@@ -86,6 +87,7 @@ Tests are grouped into tiers by feature; each test starts with
 | `robust` | `TestRobust_` | nats, tedge-broker | a NATS client sending garbage, oversized or unfinished operations loses only its own connection |
 | `mqtt-robust` | `TestMQTTRobust_` | all | an MQTT client sending malformed or unfinished packets loses only its own connection |
 | `mqtt5` | `TestMQTT5_` | mosquitto, tedge-broker | MQTT 5: properties, reason codes, session and message expiry, topic aliases, flow control, subscription options and identifiers, shared subscriptions, will delay, MQTT 5 properties as NATS headers (tedge-broker only, it needs NATS) |
+| `leaf` | `TestLeaf_` | nats, tedge-broker | the broker as a leaf node of a nats-server hub: interest both ways, queue groups, deny lists, hub permissions, a stalled hub, reconnect, TLS, credentials, JetStream domain |
 
 `go test -run Harness_ListTiers -v .` prints the registry.
 
