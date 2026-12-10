@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -883,4 +884,175 @@ func TestJSAdv_MsgGetAndDeleteErrors(t *testing.T) {
 	if err != nil || info.State.Subjects[name+".a"] != 2 {
 		t.Fatalf("subjects: %+v %v", info.State.Subjects, err)
 	}
+}
+
+// waitFor polls until ok or fails after a few seconds.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestJSAdv_Mirror(t *testing.T) {
+	requireTier(t, "js-advanced")
+	js, ctx := newJS(t, connectNATS(t))
+	origin := uniq("MO")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: origin, Subjects: []string{origin + ".*"}})
+	for _, s := range []string{"a", "b", "a", "b"} {
+		if _, err := js.Publish(ctx, origin+"."+s, []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := uniq("MM")
+	m := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Mirror: &jetstream.StreamSource{Name: origin, FilterSubject: origin + ".b"}})
+	if _, err := js.Publish(ctx, origin+".b", []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	waitMsgs(t, m, 3, "mirrored")
+	info, err := m.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.FirstSeq != 2 || info.State.LastSeq != 5 || info.State.NumDeleted != 1 {
+		t.Errorf("mirror state: %+v", info.State)
+	}
+	if info.Mirror == nil || info.Mirror.Name != origin || info.Mirror.FilterSubject != origin+".b" {
+		t.Errorf("mirror info: %+v", info.Mirror)
+	}
+	o, _ := js.Stream(ctx, origin)
+	om, _ := o.GetMsg(ctx, 4)
+	mm, err := m.GetMsg(ctx, 4)
+	if err != nil || !om.Time.Equal(mm.Time) || mm.Subject != origin+".b" || len(mm.Header) != 0 {
+		t.Errorf("mirrored message 4: %+v %v", mm, err)
+	}
+
+	// A mirror takes no subjects, and its mirror can not change.
+	_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: uniq("MX"), Subjects: []string{uniq("mx")}, Mirror: &jetstream.StreamSource{Name: origin}})
+	expectErrCode(t, "mirror with subjects", err, 10034)
+	_, err = js.UpdateStream(ctx, jetstream.StreamConfig{Name: name, Mirror: &jetstream.StreamSource{Name: origin}})
+	expectErrCode(t, "changing the mirror", err, 10055)
+	_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: uniq("MS"), Mirror: &jetstream.StreamSource{Name: origin}, Sources: []*jetstream.StreamSource{{Name: origin}}})
+	expectErrCode(t, "mirror with sources", err, 10031)
+
+	// Starting part way through.
+	late := createStream(t, js, ctx, jetstream.StreamConfig{Name: uniq("ML"), Mirror: &jetstream.StreamSource{Name: origin, OptStartSeq: 3}})
+	waitMsgs(t, late, 3, "mirrored from sequence 3")
+	if st := streamState(t, late); st.FirstSeq != 3 {
+		t.Errorf("mirror from 3 starts at %d", st.FirstSeq)
+	}
+}
+
+func TestJSAdv_Sources(t *testing.T) {
+	requireTier(t, "js-advanced")
+	js, ctx := newJS(t, connectNATS(t))
+	a, b := uniq("SA"), uniq("SB")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: a, Subjects: []string{a + ".*"}})
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: b, Subjects: []string{b}})
+	js.Publish(ctx, a+".x", []byte("1"))
+	js.Publish(ctx, a+".y", []byte("2"))
+	js.Publish(ctx, b, []byte("3"))
+	name := uniq("SS")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Sources: []*jetstream.StreamSource{
+		{Name: a, SubjectTransforms: []jetstream.SubjectTransformConfig{{Source: a + ".*", Destination: "moved.{{wildcard(1)}}"}}},
+		{Name: b},
+		{Name: a, FilterSubject: a + ".y"},
+	}})
+	waitMsgs(t, s, 4, "sourced")
+	seen := map[string]string{}
+	for seq := uint64(1); seq <= 4; seq++ {
+		m, err := s.GetMsg(ctx, seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[m.Subject+" "+string(m.Data)] = m.Header.Get("Nats-Stream-Source")
+	}
+	want := map[string]string{
+		"moved.x 1": a + " 1 " + a + ".* moved.{{wildcard(1)}} " + a + ".x",
+		"moved.y 2": a + " 2 " + a + ".* moved.{{wildcard(1)}} " + a + ".y",
+		b + " 3":    b + " 1 > > " + b,
+		a + ".y 2":  a + " 2 " + a + ".y > " + a + ".y",
+	}
+	for k, prefix := range want {
+		if got, ok := seen[k]; !ok || !strings.HasPrefix(got, prefix+" ") {
+			t.Errorf("message %q: Nats-Stream-Source %q, want %q and an identity", k, got, prefix)
+		}
+	}
+	info, err := s.Info(ctx)
+	if err != nil || len(info.Sources) != 3 {
+		t.Fatalf("sources info: %+v %v", info, err)
+	}
+	if info.Sources[0].Name != a || info.Sources[2].FilterSubject != a+".y" {
+		t.Errorf("sources info: %+v %+v", info.Sources[0], info.Sources[2])
+	}
+
+	// A source that does not exist reports an error. (nats-server retries
+	// it with a back-off of several seconds, so picking it up later is not
+	// checked here.)
+	w := createStream(t, js, ctx, jetstream.StreamConfig{Name: uniq("SW"), Sources: []*jetstream.StreamSource{{Name: uniq("SN")}}})
+	waitFor(t, "the missing source error", func() bool {
+		info, err := w.Info(ctx)
+		return err == nil && len(info.Sources) == 1 && info.Sources[0].Error != nil && info.Sources[0].Error.ErrorCode == 10059
+	})
+
+	// Cycles are refused.
+	_, err = js.CreateStream(ctx, jetstream.StreamConfig{Name: a, Subjects: []string{a + ".*"}, Sources: []*jetstream.StreamSource{{Name: name}}})
+	if err == nil {
+		_, err = js.UpdateStream(ctx, jetstream.StreamConfig{Name: a, Subjects: []string{a + ".*"}, Sources: []*jetstream.StreamSource{{Name: name}}})
+	}
+	if err == nil || !strings.Contains(err.Error(), "detected cycle") {
+		t.Errorf("a source cycle: %v", err)
+	}
+}
+
+// Key-value buckets built from others, as nats.go sets them up.
+func TestJSAdv_KVMirrorAndSources(t *testing.T) {
+	requireTier(t, "js-advanced")
+	js, ctx := newJS(t, connectNATS(t))
+	bucket := uniq("KVO")
+	kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: bucket, History: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv.Put(ctx, "k1", []byte("v1"))
+	kv.Put(ctx, "k2", []byte("v2"))
+
+	// A mirror bucket holds the keys under the origin's subjects.
+	mirrorBucket := uniq("KVM")
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: mirrorBucket, Mirror: &jetstream.StreamSource{Name: bucket}}); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := js.Stream(ctx, "KV_"+mirrorBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitMsgs(t, ms, 2, "mirrored keys")
+	if m, err := ms.GetLastMsgForSubject(ctx, "$KV."+bucket+".k2"); err != nil || string(m.Data) != "v2" {
+		t.Errorf("mirrored key: %v %v", m, err)
+	}
+	if info, err := ms.Info(ctx); err != nil || !info.Config.MirrorDirect {
+		t.Errorf("mirror bucket config: %+v %v", info, err)
+	}
+
+	combined, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: uniq("KVS"), Sources: []*jetstream.StreamSource{{Name: bucket}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the sourced key", func() bool {
+		e, err := combined.Get(ctx, "k1")
+		return err == nil && string(e.Value()) == "v1"
+	})
+	kv.Put(ctx, "k1", []byte("v1b"))
+	waitFor(t, "the updated sourced key", func() bool {
+		e, err := combined.Get(ctx, "k1")
+		return err == nil && string(e.Value()) == "v1b"
+	})
+	kv.Delete(ctx, "k2")
+	waitFor(t, "the sourced delete", func() bool {
+		_, err := combined.Get(ctx, "k2")
+		return errors.Is(err, jetstream.ErrKeyNotFound)
+	})
 }

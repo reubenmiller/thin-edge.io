@@ -118,10 +118,11 @@ impl TestEngine {
     }
 }
 
-fn create_stream(t: &mut TestEngine, config: Value) {
+fn create_stream(t: &mut TestEngine, config: Value) -> Value {
     let name = config["name"].as_str().unwrap().to_string();
     let reply = t.request(&format!("STREAM.CREATE.{name}"), config);
     assert!(reply.get("error").is_none(), "{reply}");
+    reply
 }
 
 fn create_consumer(t: &mut TestEngine, stream: &str, config: Value) -> Value {
@@ -1117,4 +1118,139 @@ fn flow_control_stalls_a_push_consumer_until_the_subscriber_answers() {
         .filter(|(to, m)| to == "out" && !m.payload.is_empty())
         .count();
     assert_eq!(data + rest, 30);
+}
+
+fn get_msg(t: &mut TestEngine, stream: &str, seq: u64) -> Value {
+    t.request(&format!("STREAM.MSG.GET.{stream}"), json!({"seq": seq}))
+}
+
+fn source_header_of(msg: &Value) -> String {
+    let hdrs = BASE64_STANDARD
+        .decode(msg["message"]["hdrs"].as_str().unwrap_or_default())
+        .unwrap();
+    let hdrs = String::from_utf8(hdrs).unwrap();
+    hdrs.lines()
+        .find_map(|l| l.strip_prefix("Nats-Stream-Source: "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn a_mirror_keeps_the_sequences_and_times_of_its_origin() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "O", "subjects": ["o.*"]}));
+    for s in ["a", "b", "a", "b"] {
+        t.publish(&format!("o.{s}"), None, s);
+    }
+    let created = create_stream(
+        &mut t,
+        json!({"name": "M", "mirror": {"name": "O", "filter_subject": "o.b"}}),
+    );
+    assert_eq!(created["config"].get("subjects"), None);
+    assert_eq!(created["mirror"]["name"], "O");
+    t.publish("o.b", None, "b");
+
+    let state = info(&mut t, "M")["state"].clone();
+    assert_eq!(
+        (
+            state["messages"].clone(),
+            state["first_seq"].clone(),
+            state["last_seq"].clone()
+        ),
+        (json!(3), json!(2), json!(5))
+    );
+    assert_eq!(state["num_deleted"], 1);
+    let origin = get_msg(&mut t, "O", 4);
+    let mirrored = get_msg(&mut t, "M", 4);
+    assert_eq!(mirrored["message"]["time"], origin["message"]["time"]);
+    assert_eq!(mirrored["message"].get("hdrs"), None);
+    assert_eq!(info(&mut t, "M")["mirror"]["lag"], 0);
+
+    // Publishing to a mirror's subjects is not possible: it has none, and
+    // its mirror settings can not change.
+    let update = t.request(
+        "STREAM.UPDATE.M",
+        json!({"name": "M", "mirror": {"name": "O"}}),
+    );
+    assert_eq!(error_code(&update), 10055);
+    // After a restart the mirror goes on where it was.
+    t.restart();
+    t.publish("o.b", None, "b");
+    assert_eq!(info(&mut t, "M")["state"]["messages"], 4);
+}
+
+#[test]
+fn sources_add_messages_with_the_source_header_and_transforms() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "O", "subjects": ["o.*"]}));
+    create_stream(&mut t, json!({"name": "P", "subjects": ["p"]}));
+    t.publish("o.a", None, "1");
+    t.publish("p", Some("NATS/1.0\r\nNats-Msg-Id: x\r\n\r\n"), "2");
+    let created = create_stream(
+        &mut t,
+        json!({"name": "S", "sources": [
+            {"name": "O", "subject_transforms": [{"src": "o.*", "dest": "t.{{wildcard(1)}}"}]},
+            {"name": "P"},
+        ]}),
+    );
+    assert_eq!(created["config"].get("subjects"), None);
+    let first = get_msg(&mut t, "S", 1);
+    assert_eq!(first["message"]["subject"], "t.a");
+    let header = source_header_of(&first);
+    assert!(
+        header.starts_with("O 1 o.* t.{{wildcard(1)}} o.a "),
+        "{header}"
+    );
+    let second = get_msg(&mut t, "S", 2);
+    assert!(source_header_of(&second).starts_with("P 1 > > p "));
+
+    // A message id seen before is not stored twice.
+    t.publish("p", Some("NATS/1.0\r\nNats-Msg-Id: x\r\n\r\n"), "2");
+    t.publish("o.b", None, "3");
+    let sources = info(&mut t, "S")["sources"].clone();
+    assert_eq!(sources[0]["seq"], 2);
+    assert_eq!(sources[1]["seq"], 1);
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 3);
+
+    // Restarting does not take anything twice, even after a purge.
+    t.request("STREAM.PURGE.S", Value::Null);
+    t.restart();
+    t.publish("o.c", None, "4");
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 1);
+}
+
+#[test]
+fn a_missing_origin_is_reported_and_picked_up_once_created() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "sources": [{"name": "O"}]}));
+    let error = info(&mut t, "S")["sources"][0]["error"].clone();
+    assert_eq!(error["err_code"], 10059);
+    create_stream(&mut t, json!({"name": "O", "subjects": ["o"]}));
+    t.publish("o", None, "1");
+    let source = info(&mut t, "S")["sources"][0].clone();
+    assert_eq!(source.get("error"), None);
+    assert_eq!(info(&mut t, "S")["state"]["messages"], 1);
+}
+
+#[test]
+fn cycles_and_mirrors_with_sources_are_refused() {
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "A", "subjects": ["a"], "sources": [{"name": "B"}]}),
+    );
+    let codes: Vec<u64> = [
+        json!({"name": "B", "subjects": ["b"], "sources": [{"name": "A"}]}),
+        json!({"name": "C", "subjects": ["c"], "sources": [{"name": "C"}]}),
+        json!({"name": "D", "mirror": {"name": "A"}, "sources": [{"name": "A"}]}),
+        json!({"name": "E", "subjects": ["e"], "mirror": {"name": "A"}}),
+        json!({"name": "F", "sources": [{"name": "A"}, {"name": "A"}]}),
+    ]
+    .into_iter()
+    .map(|config| {
+        let name = config["name"].as_str().unwrap().to_string();
+        error_code(&t.request(&format!("STREAM.CREATE.{name}"), config))
+    })
+    .collect();
+    assert_eq!(codes, vec![10052, 10052, 10031, 10034, 10140]);
 }

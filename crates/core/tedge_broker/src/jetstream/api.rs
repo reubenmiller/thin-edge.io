@@ -23,7 +23,7 @@ pub(crate) const DEFAULT_MAX_WAITING: i64 = 512;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamConfig {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<String>,
     #[serde(default = "limits")]
     pub retention: String,
@@ -114,22 +114,178 @@ impl SourceConfig {
         format!("{} {filter} {dest}", self.name)
     }
 
-    /// The filter and destination written in `Nats-Stream-Source`
+    /// The filter and destination written in `Nats-Stream-Source`; several
+    /// transforms are joined with form feeds, as nats-server joins them
     pub fn filter_and_dest(&self) -> (String, String) {
-        match self.subject_transforms.first() {
-            Some(t) => (t.src.clone(), t.dest.clone()),
-            None => (
-                self.filter_subject.clone().unwrap_or_else(|| ">".into()),
+        let or_all = |s: &str| {
+            if s.is_empty() {
+                ">".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        if self.subject_transforms.is_empty() {
+            return (
+                or_all(self.filter_subject.as_deref().unwrap_or_default()),
                 ">".into(),
-            ),
+            );
         }
+        let join = |f: fn(&SubjectTransform) -> &str| {
+            self.subject_transforms
+                .iter()
+                .map(|t| or_all(f(t)))
+                .collect::<Vec<_>>()
+                .join("\x0c")
+        };
+        (join(|t| &t.src), join(|t| &t.dest))
+    }
+
+    /// The subjects taken from the origin and what they become
+    pub fn mappings(&self) -> Result<Vec<SubjectMapping>, ApiError> {
+        if self.subject_transforms.is_empty() {
+            let filter = self.filter_subject.as_deref().unwrap_or(">");
+            return Ok(vec![SubjectMapping::new(filter, ">")?]);
+        }
+        self.subject_transforms
+            .iter()
+            .map(|t| SubjectMapping::new(&t.src, &t.dest))
+            .collect()
+    }
+}
+
+/// A subject transform of a source, as nats-server applies them: `src` may
+/// hold wildcards, which `dest` refers to as `{{wildcard(n)}}` or `$n`
+#[derive(Debug, Clone)]
+pub(crate) struct SubjectMapping {
+    src: Vec<String>,
+    dest: Vec<DestToken>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DestToken {
+    Literal(String),
+    Wildcard(usize),
+    /// `>` copied from the source
+    Rest,
+}
+
+impl SubjectMapping {
+    pub fn new(src: &str, dest: &str) -> Result<Self, ApiError> {
+        let invalid = |why: &str| {
+            ApiError::new(
+                400,
+                10092,
+                format!("invalid subject transform {src:?} -> {dest:?}: {why}"),
+            )
+        };
+        let src_tokens: Vec<String> = if src.is_empty() { ">" } else { src }
+            .split('.')
+            .map(str::to_string)
+            .collect();
+        if src_tokens.iter().any(String::is_empty) {
+            return Err(invalid("empty token"));
+        }
+        let wildcards = src_tokens.iter().filter(|t| *t == "*").count();
+        let src_has_rest = src_tokens.last().is_some_and(|t| t == ">");
+        let mut out = Vec::new();
+        if dest.is_empty() || dest == ">" {
+            // Filters only; the subject stays as it is.
+            return Ok(SubjectMapping {
+                src: src_tokens,
+                dest: vec![DestToken::Rest],
+            });
+        }
+        for token in dest.split('.') {
+            let token = token.trim();
+            let index = if let Some(n) = token
+                .strip_prefix('$')
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(n)
+            } else {
+                token
+                    .strip_prefix("{{")
+                    .and_then(|t| t.strip_suffix("}}"))
+                    .map(|t| t.trim())
+                    .map(|t| {
+                        t.strip_prefix("wildcard(")
+                            .or_else(|| t.strip_prefix("Wildcard("))
+                            .and_then(|t| t.strip_suffix(')'))
+                            .ok_or_else(|| invalid("only the wildcard() function is supported"))
+                    })
+                    .transpose()?
+            };
+            match index {
+                Some(n) => {
+                    let n: usize = n
+                        .trim()
+                        .parse()
+                        .map_err(|_| invalid("bad wildcard index"))?;
+                    if n == 0 || n > wildcards {
+                        return Err(invalid("wildcard index out of range"));
+                    }
+                    out.push(DestToken::Wildcard(n));
+                }
+                None if token == ">" => {
+                    if !src_has_rest {
+                        return Err(invalid("'>' in the destination needs '>' in the source"));
+                    }
+                    out.push(DestToken::Rest);
+                }
+                None if token == "*" || token.is_empty() => {
+                    return Err(invalid("the destination can not contain '*'"));
+                }
+                None => out.push(DestToken::Literal(token.to_string())),
+            }
+        }
+        Ok(SubjectMapping {
+            src: src_tokens,
+            dest: out,
+        })
+    }
+
+    /// The transformed subject, or `None` if `subject` does not match the source
+    pub fn apply(&self, subject: &[u8]) -> Option<Bytes> {
+        let subject = std::str::from_utf8(subject).ok()?;
+        let tokens: Vec<&str> = subject.split('.').collect();
+        let mut wildcards = Vec::new();
+        let mut rest: &[&str] = &[];
+        for (i, s) in self.src.iter().enumerate() {
+            match s.as_str() {
+                ">" => {
+                    rest = tokens.get(i..).filter(|r| !r.is_empty())?;
+                    break;
+                }
+                "*" => wildcards.push(*tokens.get(i)?),
+                lit => {
+                    if tokens.get(i) != Some(&lit) {
+                        return None;
+                    }
+                }
+            }
+            if i + 1 == self.src.len() && tokens.len() != self.src.len() {
+                return None;
+            }
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for d in &self.dest {
+            match d {
+                DestToken::Literal(l) => out.push(l),
+                DestToken::Wildcard(n) => out.push(wildcards.get(n - 1)?),
+                DestToken::Rest if self.dest.len() == 1 => {
+                    return Some(Bytes::copy_from_slice(subject.as_bytes()))
+                }
+                DestToken::Rest => out.extend_from_slice(rest),
+            }
+        }
+        Some(Bytes::from(out.join(".")))
     }
 }
 
 impl StreamConfig {
     /// Fills in what nats-server fills in when a field is left out
     pub fn normalize(&mut self) {
-        if self.subjects.is_empty() {
+        if self.subjects.is_empty() && self.mirror.is_none() && self.sources.is_empty() {
             self.subjects.push(self.name.clone());
         }
         if self.duplicate_window <= 0 {
@@ -140,10 +296,6 @@ impl StreamConfig {
             };
         }
         self.num_replicas = self.num_replicas.max(1);
-        if self.mirror.is_some() {
-            // A mirror is fed by its origin only.
-            self.subjects.clear();
-        }
         for source in self.mirror.iter_mut().chain(self.sources.iter_mut()) {
             if source.filter_subject.as_deref() == Some("") {
                 source.filter_subject = None;
@@ -198,14 +350,14 @@ impl StreamConfig {
                 ));
             }
         }
-        if self.mirror.is_some() || !self.sources.is_empty() {
-            return Err(ApiError::new(
-                400,
-                10052,
-                "mirrors and sources are not supported",
-            ));
-        }
         if let Some(mirror) = &self.mirror {
+            if !self.subjects.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    10034,
+                    "stream mirrors can not contain subjects",
+                ));
+            }
             if !self.sources.is_empty() {
                 return Err(ApiError::new(
                     400,
@@ -220,15 +372,12 @@ impl StreamConfig {
                     "stream mirror can not contain both a filter subject and subject transforms",
                 ));
             }
-            if mirror.name == self.name {
-                return Err(ApiError::bad_request("a stream can not mirror itself"));
-            }
         }
         for source in self.mirror.iter().chain(&self.sources) {
             source.validate()?;
-        }
-        if self.sources.iter().any(|s| s.name == self.name) {
-            return Err(ApiError::bad_request("a stream can not source itself"));
+            if source.name == self.name {
+                return Err(ApiError::detected_cycle());
+            }
         }
         let mut keys: Vec<String> = self.sources.iter().map(SourceConfig::key).collect();
         keys.sort();
@@ -327,14 +476,19 @@ impl SourceConfig {
                 "source with multiple subject transforms cannot also have a single subject filter",
             ));
         }
-        if self.subject_transforms.len() > 1 {
-            return Err(ApiError::new(
-                400,
-                10052,
-                "more than one subject transform per source is not supported",
+        if self.opt_start_seq > 0 && self.opt_start_time.is_some() {
+            return Err(ApiError::bad_request(
+                "a source can not have both a start sequence and a start time",
             ));
         }
-        Ok(())
+        if let Some(time) = &self.opt_start_time {
+            if parse_rfc3339(time).is_none() {
+                return Err(ApiError::bad_request(format!(
+                    "invalid opt_start_time {time:?}"
+                )));
+            }
+        }
+        self.mappings().map(|_| ())
     }
 }
 
@@ -604,6 +758,11 @@ impl ApiError {
         ApiError::new(404, 10059, "stream not found")
     }
 
+    /// A stream that mirrors or sources itself, through others or not
+    pub fn detected_cycle() -> Self {
+        ApiError::new(500, 10052, "detected cycle")
+    }
+
     pub fn consumer_not_found() -> Self {
         ApiError::new(404, 10014, "consumer not found")
     }
@@ -756,6 +915,29 @@ fn is_false(v: &bool) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn subject_transforms_map_as_nats_server_maps_them() {
+        let map = |src: &str, dest: &str, subject: &str| {
+            SubjectMapping::new(src, dest)
+                .unwrap()
+                .apply(subject.as_bytes())
+                .map(|s| String::from_utf8(s.to_vec()).unwrap())
+        };
+        assert_eq!(map("o.*", "t.{{wildcard(1)}}", "o.a"), Some("t.a".into()));
+        assert_eq!(map("o.*.*", "t.$2.$1", "o.a.b"), Some("t.b.a".into()));
+        assert_eq!(
+            map("$KV.A.>", "$KV.B.>", "$KV.A.k.x"),
+            Some("$KV.B.k.x".into())
+        );
+        assert_eq!(map("o.*", "", "o.a"), Some("o.a".into()));
+        assert_eq!(map("o.*", ">", "p.a"), None);
+        assert_eq!(map("o.a", "t", "o.a.b"), None);
+        assert_eq!(map(">", ">", "x.y"), Some("x.y".into()));
+        assert!(SubjectMapping::new("o.*", "t.$2").is_err());
+        assert!(SubjectMapping::new("o.a", "t.>").is_err());
+        assert!(SubjectMapping::new("o.*", "t.*").is_err());
+    }
 
     #[test]
     fn overlapping_subjects() {

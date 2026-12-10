@@ -285,6 +285,7 @@ impl Engine {
     /// Syncs if every publish must be on disk before it is acknowledged,
     /// then sends the held-back acks
     fn commit(&mut self) {
+        self.sync_sources();
         // Buffered appends are written once per batch; the acks go out after.
         for stream in self.streams.values_mut() {
             if let Err(e) = stream.store.flush() {
@@ -300,6 +301,71 @@ impl Engine {
         for (reply, body) in std::mem::take(&mut self.deferred) {
             self.send_bytes(&reply, body);
         }
+    }
+
+    /// Brings mirrors and sourcing streams up to date with their origins
+    fn sync_sources(&mut self) {
+        let mut work = Vec::new();
+        for (name, stream) in &self.streams {
+            for (i, source) in stream.sources.iter().enumerate() {
+                match self.streams.get(&source.config.name) {
+                    Some(origin) if stream.behind(i, origin) => work.push((name.clone(), i)),
+                    Some(_) => {}
+                    None if source.error.is_none() => work.push((name.clone(), i)),
+                    None => {}
+                }
+            }
+        }
+        for (name, index) in work {
+            // Taken out of the map, so that the origin can be borrowed too.
+            let Some(mut stream) = self.streams.remove(&name) else {
+                continue;
+            };
+            let origin_name = stream.sources[index].config.name.clone();
+            match self.streams.get_mut(&origin_name) {
+                Some(origin) => {
+                    if let Err(e) = stream.take_from(index, origin, self.router.as_ref()) {
+                        error!(
+                            "Stream {name} cannot read from {origin_name}: {}",
+                            e.description
+                        );
+                    }
+                }
+                None => stream.origin_missing(index),
+            }
+            self.streams.insert(name, stream);
+        }
+    }
+
+    /// Whether `sources` lead back to `name`, through the mirrors and
+    /// sources of other streams
+    fn has_cycle(&self, name: &str, config: &StreamConfig) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo: Vec<&str> = config
+            .mirror
+            .iter()
+            .chain(&config.sources)
+            .map(|s| s.name.as_str())
+            .collect();
+        while let Some(next) = todo.pop() {
+            if next == name {
+                return true;
+            }
+            if !seen.insert(next) {
+                continue;
+            }
+            if let Some(stream) = self.streams.get(next) {
+                todo.extend(
+                    stream
+                        .config
+                        .mirror
+                        .iter()
+                        .chain(&stream.config.sources)
+                        .map(|s| s.name.as_str()),
+                );
+            }
+        }
+        false
     }
 
     /// Syncs every stream and waits for the disk
@@ -607,6 +673,9 @@ impl Engine {
         config.normalize();
         config.check_storage()?;
         config.validate(None)?;
+        if self.has_cycle(name, &config) {
+            return Err(ApiError::detected_cycle());
+        }
         if let Some(existing) = self.streams.get_mut(name) {
             let same =
                 serde_json::to_value(&existing.config).ok() == serde_json::to_value(&config).ok();
@@ -623,6 +692,8 @@ impl Engine {
         self.check_overlap(name, &config.subjects)?;
         let stream = Stream::create(self.dir.join(name), config)?;
         self.add_stream(stream);
+        // A new mirror or source catches up before its info is sent.
+        self.sync_sources();
         self.stream(name)?.info()
     }
 
@@ -638,6 +709,9 @@ impl Engine {
         config.normalize();
         config.check_storage()?;
         config.validate(Some(&self.stream(name)?.config))?;
+        if self.has_cycle(name, &config) {
+            return Err(ApiError::detected_cycle());
+        }
         self.check_overlap(name, &config.subjects)?;
         let subjects = config.subjects.clone();
         self.stream(name)?.update(config)?;

@@ -10,6 +10,8 @@ use super::api::subject_matches;
 use super::api::ApiError;
 use super::api::ConsumerConfig;
 use super::api::PurgeRequest;
+use super::api::SourceConfig;
+use super::api::SubjectMapping;
 use super::consumer::Consumer;
 use super::consumer::SavedConsumer;
 use super::Router;
@@ -59,6 +61,80 @@ pub(super) struct Stream {
     /// `Nats-Msg-Id` of the last message, for `Nats-Expected-Last-Msg-Id`
     last_msg_id: Option<String>,
     pub consumers: BTreeMap<String, Consumer>,
+    /// The mirror (alone) or the sources this stream takes messages from
+    pub sources: Vec<Source>,
+    /// Source positions changed since `sources.json` was written
+    sources_dirty: bool,
+}
+
+/// Messages taken from one origin per call, so the engine stays responsive
+const SOURCE_BATCH: usize = 1024;
+/// Gaps in a mirror up to this long are filled with one record per
+/// sequence; longer ones start a new segment
+const SMALL_GAP: u64 = 64;
+
+/// Where a mirror or a source has got to in its origin stream
+pub(super) struct Source {
+    pub config: SourceConfig,
+    key: String,
+    mappings: Vec<SubjectMapping>,
+    /// Last origin sequence handled, 0 before the first
+    seq: u64,
+    /// Identity of the origin stream, to notice that it was recreated
+    ident: Option<String>,
+    last_active: Option<Instant>,
+    lag: u64,
+    pub error: Option<ApiError>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedSource {
+    seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ident: Option<String>,
+}
+
+impl Source {
+    fn new(config: &SourceConfig, saved: Option<&SavedSource>) -> Result<Self, ApiError> {
+        Ok(Source {
+            key: config.key(),
+            mappings: config.mappings()?,
+            config: config.clone(),
+            seq: saved.map_or(0, |s| s.seq),
+            ident: saved.and_then(|s| s.ident.clone()),
+            last_active: None,
+            lag: 0,
+            error: None,
+        })
+    }
+
+    /// The subject a message of the origin is stored on, if it is taken
+    fn map(&self, subject: &[u8]) -> Option<Bytes> {
+        self.mappings.iter().find_map(|m| m.apply(subject))
+    }
+
+    fn info(&self, mirror: bool) -> Value {
+        let mut info = json!({
+            "name": self.config.name,
+            "lag": self.lag,
+            "active": self
+                .last_active
+                .map_or(-1, |t| t.elapsed().as_nanos().min(i64::MAX as u128) as i64),
+        });
+        if !mirror && self.seq > 0 {
+            info["seq"] = json!(self.seq);
+        }
+        if let Some(filter) = &self.config.filter_subject {
+            info["filter_subject"] = json!(filter);
+        }
+        if !self.config.subject_transforms.is_empty() {
+            info["subject_transforms"] = json!(self.config.subject_transforms);
+        }
+        if let Some(e) = &self.error {
+            info["error"] = e.error_json();
+        }
+        info
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +161,7 @@ impl Stream {
             },
         )?;
         let store = StreamStore::open(&dir.join("msgs"), store_config(&config))?;
-        Ok(Stream {
+        Stream {
             json_name: json_string(&config.name),
             name: config.name.clone(),
             config,
@@ -98,7 +174,248 @@ impl Stream {
             dedupe_order: VecDeque::new(),
             last_msg_id: None,
             consumers: BTreeMap::new(),
-        })
+            sources: Vec::new(),
+            sources_dirty: false,
+        }
+        .with_sources(HashMap::new())
+    }
+
+    /// Sets up the mirror or sources of the configuration, keeping the
+    /// position of those it had before
+    fn with_sources(mut self, mut saved: HashMap<String, SavedSource>) -> Result<Self, ApiError> {
+        self.set_sources(&mut saved)?;
+        Ok(self)
+    }
+
+    fn set_sources(&mut self, saved: &mut HashMap<String, SavedSource>) -> Result<(), ApiError> {
+        for old in self.sources.drain(..) {
+            saved.entry(old.key).or_insert(SavedSource {
+                seq: old.seq,
+                ident: old.ident,
+            });
+        }
+        let configs: Vec<SourceConfig> = self
+            .config
+            .mirror
+            .iter()
+            .chain(&self.config.sources)
+            .cloned()
+            .collect();
+        for config in &configs {
+            self.sources
+                .push(Source::new(config, saved.get(&config.key()))?);
+        }
+        if self.config.mirror.is_some() {
+            // A mirror holds the origin sequences, so it knows where it got to.
+            let last = self.store.state().last_seq;
+            if let Some(mirror) = self.sources.first_mut() {
+                mirror.seq = mirror.seq.max(last);
+            }
+        }
+        self.sources_dirty = true;
+        Ok(())
+    }
+
+    /// Takes new messages of `origin` for source `index`
+    pub fn take_from(
+        &mut self,
+        index: usize,
+        origin: &mut Stream,
+        router: &dyn Router,
+    ) -> Result<(), ApiError> {
+        let ident = origin.identity();
+        let mirror = self.config.mirror.is_some();
+        let source = &mut self.sources[index];
+        source.last_active = Some(Instant::now());
+        if source.ident.as_deref() != Some(ident.as_str()) {
+            if source.ident.is_some() {
+                warn!(
+                    "Stream {} was recreated: {} takes its messages from the start",
+                    origin.name, self.name
+                );
+                source.seq = 0;
+            }
+            source.ident = Some(ident);
+            self.sources_dirty = true;
+        }
+        let source = &mut self.sources[index];
+        let origin_last = origin.store.state().last_seq;
+        if source.seq == 0 {
+            let start = if source.config.opt_start_seq > 0 {
+                source.config.opt_start_seq
+            } else if let Some(time) = source.config.opt_start_time.as_deref() {
+                let time = super::api::parse_rfc3339(time).unwrap_or(i64::MIN);
+                origin.store.seq_at_time(time)?.unwrap_or(origin_last + 1)
+            } else {
+                1
+            };
+            source.seq = start.saturating_sub(1);
+            if mirror && start > 1 && self.store.state().last_seq < start - 1 {
+                // The mirror starts at the origin's numbering.
+                self.store.skip_to(start)?;
+            }
+        }
+        let mut taken = 0;
+        while taken < SOURCE_BATCH {
+            let source = &self.sources[index];
+            let Some(msg) = origin.store.next_from(source.seq + 1)? else {
+                break;
+            };
+            taken += 1;
+            let seq = msg.seq;
+            if let Some(subject) = source.map(&msg.subject) {
+                let stored = if mirror {
+                    self.mirror_message(&subject, msg, router)
+                } else {
+                    let header = source_header(source, seq, &msg.subject);
+                    self.source_message(&subject, msg, &header, router)
+                };
+                if let Err(e) = stored {
+                    // Tried again later, as nats-server retries.
+                    let source = &mut self.sources[index];
+                    if source.error.as_ref().map(|e| &e.description) != Some(&e.description) {
+                        warn!(
+                            "Stream {} cannot take message {seq} of {}: {}",
+                            self.name, source.config.name, e.description
+                        );
+                    }
+                    source.error = Some(e);
+                    break;
+                }
+            }
+            let source = &mut self.sources[index];
+            source.seq = seq;
+            source.error = None;
+            self.sources_dirty = true;
+        }
+        let source = &mut self.sources[index];
+        source.lag = origin_last.saturating_sub(source.seq);
+        if taken == 0 && source.error.as_ref().is_some_and(|e| e.code == 404) {
+            source.error = None;
+        }
+        Ok(())
+    }
+
+    /// Whether `origin` holds messages source `index` has not looked at
+    pub fn behind(&self, index: usize, origin: &Stream) -> bool {
+        let source = &self.sources[index];
+        source.ident.as_deref() != Some(origin.identity().as_str())
+            || origin.store.state().last_seq > source.seq
+    }
+
+    /// Notes that the origin of source `index` does not exist
+    pub fn origin_missing(&mut self, index: usize) {
+        let source = &mut self.sources[index];
+        source.last_active = None;
+        source.error = Some(ApiError::stream_not_found());
+    }
+
+    /// A mirror keeps the sequence and time of the origin
+    fn mirror_message(
+        &mut self,
+        subject: &Bytes,
+        msg: StoredMessage,
+        router: &dyn Router,
+    ) -> Result<(), ApiError> {
+        let state = self.store.state();
+        if msg.seq <= state.last_seq {
+            return Ok(());
+        }
+        let gap = msg.seq - state.last_seq - 1;
+        if gap > 0 {
+            if state.msgs > 0 && gap <= SMALL_GAP {
+                for _ in 0..gap {
+                    self.store.skip_msg(msg.timestamp)?;
+                }
+            } else {
+                self.store.skip_to(msg.seq)?;
+            }
+        }
+        let rollup = self.rollup_of(msg.headers.as_deref()).unwrap_or(None);
+        self.store_message(
+            subject,
+            msg.headers.as_deref(),
+            &msg.payload,
+            msg.timestamp,
+            rollup,
+            router,
+        )?;
+        Ok(())
+    }
+
+    /// A source adds the message as if published, naming where it came from
+    fn source_message(
+        &mut self,
+        subject: &Bytes,
+        msg: StoredMessage,
+        source_header: &str,
+        router: &dyn Router,
+    ) -> Result<(), ApiError> {
+        let headers = with_source_header(msg.headers.as_deref(), source_header);
+        let msg_id = header(&headers, "Nats-Msg-Id").map(str::to_string);
+        if let Some(id) = &msg_id {
+            self.expire_dedupe();
+            if self.dedupe.contains_key(id) {
+                return Ok(());
+            }
+        }
+        let rollup = self.rollup_of(Some(&headers)).unwrap_or(None);
+        let ack = self.store_message(
+            subject,
+            Some(&headers),
+            &msg.payload,
+            now_nanos(),
+            rollup,
+            router,
+        )?;
+        if let Some(id) = msg_id {
+            self.dedupe.insert(id.clone(), ack.seq);
+            self.dedupe_order.push_back((Instant::now(), id.clone()));
+            self.last_msg_id = Some(id);
+        }
+        Ok(())
+    }
+
+    /// Identifies this incarnation of the stream, as `Nats-Stream-Source`
+    /// ends with
+    pub fn identity(&self) -> String {
+        // FNV-1a: stable across builds, unlike the std hasher.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.name.bytes().chain(self.created.to_le_bytes()) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        (0..8)
+            .map(|_| {
+                let d = DIGITS[(hash % 62) as usize] as char;
+                hash /= 62;
+                d
+            })
+            .collect()
+    }
+
+    /// Writes where the sources got to, if that changed
+    pub fn save_sources(&mut self) -> Result<(), ApiError> {
+        if !self.sources_dirty {
+            return Ok(());
+        }
+        let saved: BTreeMap<&str, SavedSource> = self
+            .sources
+            .iter()
+            .map(|s| {
+                (
+                    s.key.as_str(),
+                    SavedSource {
+                        seq: s.seq,
+                        ident: s.ident.clone(),
+                    },
+                )
+            })
+            .collect();
+        save_json(&self.dir.join("sources.json"), &saved)?;
+        self.sources_dirty = false;
+        Ok(())
     }
 
     pub fn open(dir: Utf8PathBuf) -> Result<Self, ApiError> {
@@ -119,9 +436,22 @@ impl Stream {
         let tracks_subjects =
             saved.config.max_msgs_per_subject > 0 || saved.config.allow_rollup_hdrs;
         let mut last_msg_id = None;
+        let mut saved_sources: HashMap<String, SavedSource> =
+            read_json(&dir.join("sources.json")).unwrap_or_default();
         let mut seq = 0;
         while let Some(msg) = store.next_from(seq + 1)? {
             seq = msg.seq;
+            // Messages taken from a source say how far it got, which may be
+            // further than the last save.
+            if let Some((key, origin_seq)) = msg
+                .headers
+                .as_deref()
+                .and_then(|h| header(h, "Nats-Stream-Source"))
+                .and_then(parse_source_header)
+            {
+                let saved = saved_sources.entry(key).or_default();
+                saved.seq = saved.seq.max(origin_seq);
+            }
             last_msg_id = msg
                 .headers
                 .as_deref()
@@ -171,7 +501,7 @@ impl Stream {
             }
         }
 
-        Ok(Stream {
+        Stream {
             json_name: json_string(&saved.config.name),
             name: saved.config.name.clone(),
             config: saved.config,
@@ -184,7 +514,10 @@ impl Stream {
             dedupe_order,
             last_msg_id,
             consumers,
-        })
+            sources: Vec::new(),
+            sources_dirty: false,
+        }
+        .with_sources(saved_sources)
     }
 
     pub fn update(&mut self, config: StreamConfig) -> Result<(), ApiError> {
@@ -197,10 +530,15 @@ impl Stream {
         )?;
         self.store.reconfigure(store_config(&config))?;
         let tracked = self.tracks_subjects();
+        let sources_changed = config.sources != self.config.sources;
         let lowered = config.max_msgs_per_subject > 0
             && (self.config.max_msgs_per_subject <= 0
                 || config.max_msgs_per_subject < self.config.max_msgs_per_subject);
         self.config = config;
+        if sources_changed {
+            self.set_sources(&mut HashMap::new())?;
+            self.save_sources()?;
+        }
         if !self.tracks_subjects() {
             self.per_subject.clear();
         } else if !tracked {
@@ -298,21 +636,7 @@ impl Stream {
                 ));
             }
         }
-        let rollup = match header(headers, "Nats-Rollup") {
-            None => None,
-            Some(_) if !self.config.allow_rollup_hdrs => {
-                return Err(ApiError::new(500, 10111, "rollup not permitted"))
-            }
-            Some(value) if value.eq_ignore_ascii_case("sub") => Some(Rollup::Subject),
-            Some(value) if value.eq_ignore_ascii_case("all") => Some(Rollup::All),
-            Some(value) => {
-                return Err(ApiError::new(
-                    500,
-                    10111,
-                    format!("rollup value invalid: {value:?}"),
-                ))
-            }
-        };
+        let rollup = self.rollup_of(Some(headers))?;
         let ack = self.store_message(
             &msg.subject,
             msg.headers.as_deref(),
@@ -415,6 +739,23 @@ impl Stream {
             seq,
             duplicate: false,
         })
+    }
+
+    /// The rollup a `Nats-Rollup` header asks for
+    fn rollup_of(&self, headers: Option<&[u8]>) -> Result<Option<Rollup>, ApiError> {
+        match headers.and_then(|h| header(h, "Nats-Rollup")) {
+            None => Ok(None),
+            Some(_) if !self.config.allow_rollup_hdrs => {
+                Err(ApiError::new(500, 10111, "rollup not permitted"))
+            }
+            Some(value) if value.eq_ignore_ascii_case("sub") => Ok(Some(Rollup::Subject)),
+            Some(value) if value.eq_ignore_ascii_case("all") => Ok(Some(Rollup::All)),
+            Some(value) => Err(ApiError::new(
+                500,
+                10111,
+                format!("rollup value invalid: {value:?}"),
+            )),
+        }
     }
 
     /// Whether sequences are kept per subject, for per-subject limits and rollups
@@ -823,6 +1164,7 @@ impl Stream {
         if self.config.max_age > 0 {
             self.store.expire(now_nanos())?;
         }
+        self.save_sources()?;
         let consumer_dir = self.dir.join("consumers");
         for c in self.consumers.values_mut() {
             c.tick(&self.name, &mut self.store, router)?;
@@ -845,6 +1187,7 @@ impl Stream {
     /// Writes everything to disk, for a clean shutdown
     pub fn flush(&mut self) -> Result<(), ApiError> {
         self.store.sync()?;
+        self.save_sources()?;
         let consumer_dir = self.dir.join("consumers");
         for c in self.consumers.values_mut() {
             c.save(&consumer_dir)?;
@@ -871,7 +1214,7 @@ impl Stream {
         let state = self.store.state();
         let first_ts = self.store.next_from(state.first_seq)?.map(|m| m.timestamp);
         let last_ts = self.store.get(state.last_seq)?.map(|m| m.timestamp);
-        Ok(json!({
+        let mut info = json!({
             "config": self.config,
             "created": rfc3339(self.created),
             "state": {
@@ -886,8 +1229,67 @@ impl Stream {
                 "consumer_count": self.consumers.len(),
             },
             "ts": rfc3339(now_nanos()),
-        }))
+        });
+        if self.config.mirror.is_some() {
+            if let Some(mirror) = self.sources.first() {
+                info["mirror"] = mirror.info(true);
+            }
+        } else if !self.sources.is_empty() {
+            info["sources"] = self.sources.iter().map(|s| s.info(false)).collect();
+        }
+        Ok(info)
     }
+}
+
+/// `Nats-Stream-Source: <stream> <seq> <filter> <dest> <subject> <ident>`
+fn source_header(source: &Source, seq: u64, subject: &[u8]) -> String {
+    let (filter, dest) = source.config.filter_and_dest();
+    let mut value = format!(
+        "{} {seq} {filter} {dest} {}",
+        source.config.name,
+        String::from_utf8_lossy(subject)
+    );
+    if let Some(ident) = &source.ident {
+        value.push(' ');
+        value.push_str(ident);
+    }
+    value
+}
+
+/// The source key and origin sequence of a `Nats-Stream-Source` value
+fn parse_source_header(value: &str) -> Option<(String, u64)> {
+    let fields: Vec<&str> = value.split(' ').collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let seq = fields[1].parse().ok()?;
+    Some((format!("{} {} {}", fields[0], fields[2], fields[3]), seq))
+}
+
+/// The headers of a sourced message: those of the origin, without the
+/// ones that only meant something there, and `Nats-Stream-Source`
+fn with_source_header(headers: Option<&[u8]>, source: &str) -> Vec<u8> {
+    let mut out = b"NATS/1.0\r\n".to_vec();
+    if let Some(h) = headers {
+        for line in super::api::header_lines(h).split(|b| *b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            let drop = name.eq_ignore_ascii_case(b"Nats-Stream-Source")
+                || name.len() >= 14 && name[..14].eq_ignore_ascii_case(b"Nats-Expected-")
+                || name.len() >= 11 && name[..11].eq_ignore_ascii_case(b"Nats-Batch-");
+            if !drop {
+                out.extend_from_slice(line);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    out.extend_from_slice(b"Nats-Stream-Source: ");
+    out.extend_from_slice(source.as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
+    out
 }
 
 fn json_string(s: &str) -> String {
