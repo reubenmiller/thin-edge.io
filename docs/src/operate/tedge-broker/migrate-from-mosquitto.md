@@ -33,7 +33,7 @@ The settings that %%te%% itself gives mosquitto carry over; anything added to mo
   Extra listeners, TLS on the local listener, `allow_anonymous`, ACL files and plugins have to be configured again in a
   [configuration file](configuration.md#config-file), where the feature exists.
   Access control lists become `permissions` of users, on NATS subjects.
-- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) does not apply. `tedge-broker` queues up to 10,000 messages per session (see [operations](operations.md#limits)).
+- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)).
 - **`$SYS` topics.** They are not published (see [known limitations](limitations.md)).
 
 ## Passwords {#passwords}

@@ -85,7 +85,7 @@ tedge nats stream info TEDGE
 | Limit | Value |
 |---|---|
 | MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`; see `max_payload` for a [configuration file](configuration.md#config-file)) |
-| Messages queued per MQTT session | 10,000 |
+| Messages queued per MQTT session | 10,000, set with `broker.mqtt.max_queued_messages` (`max_queued_messages` in the `mqtt` block of a configuration file) |
 | QoS 1 and 2 messages in flight per MQTT client | 20, or fewer if an MQTT 5 client asks for fewer |
 | MQTT 5 topic aliases | 10 per client, in each direction |
 | Open files (systemd and other init definitions) | 65,536, one per client connection |
@@ -93,7 +93,10 @@ tedge nats stream info TEDGE
 When the queue of a connected client is full, the broker stops reading from the publishers that send it messages,
 so they slow down instead of losing messages. A client that makes no room for 5 seconds is marked as lagging,
 and messages for it are dropped until its queue empties, so that one stuck client cannot hold up the others.
-The queue of an offline session is not drained, so new messages for it are dropped once it holds 10,000.
+The queue of an offline session is not drained, so new messages for it are dropped once it is full.
+The broker logs a warning when a client's queue starts dropping messages, and when it has room again.
+Size the limit for the longest time a client may be offline: for example, a client that receives 10 messages a second
+and may be offline for an hour needs 36,000. Each queued message takes its size in memory, and on disk with persistence.
 
 ## Troubleshooting
 
