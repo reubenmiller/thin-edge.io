@@ -86,8 +86,8 @@ use tracing::info;
 use tracing::warn;
 
 /// Messages queued for a session (online or offline) before new ones are
-/// dropped. mosquitto's default is 1000.
-const SESSION_QUEUE: usize = 10_000;
+/// dropped, unless `max_queued_messages` is set. mosquitto's default is 1000.
+pub(crate) const SESSION_QUEUE: usize = 10_000;
 
 /// QoS 1 and 2 messages sent to a client and not yet acknowledged, as
 /// mosquitto's `max_inflight_messages`; an MQTT 5 client can ask for fewer
@@ -126,6 +126,8 @@ pub(crate) struct Mqtt {
     max_packet: usize,
     /// The longest keep alive a client may ask for (mosquitto's `max_keepalive`)
     max_keepalive: Option<u16>,
+    /// Messages queued for a session before new ones are dropped
+    session_queue: usize,
     state_file: Option<Utf8PathBuf>,
     autosave: Duration,
     /// Set when the saved state is out of date
@@ -539,6 +541,12 @@ impl Mqtt {
     ) -> Arc<Self> {
         let max_packet = broker.config.max_payload + 65_536 + 16;
         let max_keepalive = broker.config.mqtt.as_ref().and_then(|m| m.max_keepalive);
+        let session_queue = broker
+            .config
+            .mqtt
+            .as_ref()
+            .and_then(|m| m.max_queued_messages)
+            .unwrap_or(SESSION_QUEUE);
         let state_file = persistence.as_ref().map(|p| p.dir.join("mqtt.dat"));
         let (journal, owed) = match &persistence {
             Some(p) => {
@@ -583,6 +591,7 @@ impl Mqtt {
             persistent: Mutex::new(HashMap::new()),
             max_packet,
             max_keepalive,
+            session_queue,
             state_file,
             autosave,
             dirty: AtomicBool::new(false),
@@ -687,7 +696,7 @@ impl Mqtt {
 
     fn new_session(&self, client_id: String, persistent: bool) -> Session {
         let journal = self.journal.clone().filter(|_| persistent);
-        let (tx, rx) = mpsc::channel(SESSION_QUEUE);
+        let (tx, rx) = mpsc::channel(self.session_queue);
         Session {
             client_id,
             level: codec::MQTT_3_1_1,
@@ -2340,6 +2349,7 @@ mod tests {
                 external: None,
                 websocket: None,
                 max_keepalive: None,
+                max_queued_messages: None,
                 message_log: Some(log_dir.clone()),
             }),
             ..BrokerConfig::default()
@@ -2450,6 +2460,54 @@ mod tests {
             observer.read().await,
             Packet::Publish("status/main".into(), "up".into(), 0, true)
         );
+    }
+
+    #[tokio::test]
+    async fn an_offline_session_keeps_max_queued_messages_and_drops_the_rest() {
+        let config = BrokerConfig {
+            mqtt: Some(crate::config::MqttConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                tls: None,
+                auth: None,
+                external: None,
+                websocket: None,
+                max_keepalive: None,
+                max_queued_messages: Some(3),
+                message_log: None,
+            }),
+            ..BrokerConfig::default()
+        };
+        let mqtt = Mqtt::new(
+            Broker::new(config),
+            None,
+            Duration::from_secs(1),
+            None,
+            Authenticator::open(),
+        );
+        let mut device = TestClient::connect(&mqtt, "device", false).await;
+        device.read().await;
+        device.subscribe(1, "cmd/+", 1).await;
+        assert_eq!(device.read().await, Packet::SubAck(1, vec![1]));
+        device.disconnect().await;
+
+        let mut service = TestClient::connect(&mqtt, "service", true).await;
+        service.read().await;
+        for pid in 1..=5 {
+            service
+                .publish("cmd/x", &pid.to_string(), 1, false, pid)
+                .await;
+            assert_eq!(service.read().await, Packet::PubAck(pid));
+        }
+
+        let mut device = TestClient::connect(&mqtt, "device", false).await;
+        assert_eq!(device.read().await, Packet::ConnAck(true, 0));
+        for i in 1..=3 {
+            assert_eq!(
+                device.read().await,
+                Packet::Publish("cmd/x".into(), i.to_string(), 1, false)
+            );
+        }
+        assert!(device.nothing_for(Duration::from_millis(200)).await);
     }
 
     #[tokio::test]

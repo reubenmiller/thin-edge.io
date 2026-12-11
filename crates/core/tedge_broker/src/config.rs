@@ -4,7 +4,7 @@
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
-//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, and a `websocket` block
+//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, and a `websocket` block
 //! as the top-level one). Other keys are reported back so the caller can warn
 //! that they are ignored.
 
@@ -161,6 +161,9 @@ pub(crate) struct MqttConfig {
     /// `max_keepalive`: MQTT 5 clients are told to use it instead,
     /// MQTT 3.1.1 clients asking for more (or for none) are refused
     pub max_keepalive: Option<u16>,
+    /// Messages queued for a session, online or offline, before new ones are
+    /// dropped, as mosquitto's `max_queued_messages`
+    pub max_queued_messages: Option<usize>,
     /// A directory to write a record of each received message to, in the format
     /// of mosquitto's message logger plugin (`broker.mqtt.message_log.path`)
     pub message_log: Option<Utf8PathBuf>,
@@ -343,6 +346,7 @@ fn read_mqtt(
     let mut auth = None;
     let mut websocket = None;
     let mut max_keepalive = None;
+    let mut max_queued_messages = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -359,6 +363,10 @@ fn read_mqtt(
                 0 => return Err(invalid(key, value)),
                 max => max_keepalive = Some(max),
             },
+            "max_queued_messages" => match parse(key, value)? {
+                0 => return Err(invalid(key, value)),
+                max => max_queued_messages = Some(max),
+            },
             _ => ignored.push(format!("mqtt.{key}")),
         }
     }
@@ -374,6 +382,7 @@ fn read_mqtt(
         external: None,
         websocket,
         max_keepalive,
+        max_queued_messages,
         message_log: None,
     })
 }
@@ -790,6 +799,17 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn reads_max_queued_messages() {
+        let config: BrokerConfig = "mqtt { listen: 127.0.0.1:1883, max_queued_messages: 500 }"
+            .parse()
+            .unwrap();
+        assert_eq!(config.mqtt.unwrap().max_queued_messages, Some(500));
+        assert!("mqtt { max_queued_messages: 0 }"
+            .parse::<BrokerConfig>()
+            .is_err());
     }
 
     #[test]

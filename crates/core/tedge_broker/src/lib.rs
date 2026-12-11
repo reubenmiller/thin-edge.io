@@ -138,6 +138,9 @@ pub async fn start_with_tedge_config(
         });
     }
     if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
+        if local {
+            mqtt.max_queued_messages = Some(config.broker.mqtt.max_queued_messages as usize);
+        }
         mqtt.message_log = config
             .broker
             .mqtt
@@ -445,6 +448,7 @@ impl Config {
                     external: None,
                     websocket: None,
                     max_keepalive: None,
+                    max_queued_messages: None,
                     message_log: None,
                 }),
                 ..BrokerConfig::default()
@@ -986,6 +990,32 @@ mod tests {
         tokio::net::TcpStream::connect(("127.0.0.1", mqtt))
             .await
             .unwrap();
+        broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_queued_messages_is_set_in_tedge_toml() {
+        let state = tempfile::tempdir().unwrap();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = false\n\
+             broker.mqtt.max_queued_messages = 42\n\
+             mqtt.bind.port = {}\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+        ));
+        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        assert_eq!(
+            broker
+                .broker
+                .config
+                .mqtt
+                .as_ref()
+                .and_then(|m| m.max_queued_messages),
+            Some(42)
+        );
         broker.stop().await.unwrap();
     }
 

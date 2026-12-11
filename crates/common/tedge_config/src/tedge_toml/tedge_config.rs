@@ -1527,6 +1527,11 @@ define_tedge_config! {
                 allowed_origins: TemplatesSet,
             },
 
+            /// Messages queued for an MQTT session, online or offline, before new messages for it are
+            /// dropped (as mosquitto's max_queued_messages, whose default is 1000)
+            #[tedge_config(example = "10000", default(value = 10000u32))]
+            max_queued_messages: u32,
+
             message_log: {
                 /// A directory where tedge-broker records every MQTT message it receives, one JSON line each,
                 /// in the files and format of mosquitto's message logger plugin (mqtt-messages-YYYYMMDD.log),

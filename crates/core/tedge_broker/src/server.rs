@@ -234,6 +234,9 @@ pub(crate) struct ClientHandle {
     backpressure: AtomicBool,
     /// Did not make room within [BACKPRESSURE_TIMEOUT]; set until it catches up
     lagging: AtomicBool,
+    /// Dropping messages for a full queue; set from the first drop until a
+    /// message fits again, so that each episode is logged once
+    dropping: AtomicBool,
 }
 
 impl ClientHandle {
@@ -246,6 +249,7 @@ impl ClientHandle {
             drop_when_full,
             backpressure: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
+            dropping: AtomicBool::new(false),
         })
     }
 
@@ -1031,6 +1035,13 @@ impl Broker {
         };
         match sub.client.tx.try_send(out) {
             Ok(()) => {
+                if sub.client.dropping.load(Ordering::Relaxed) {
+                    sub.client.dropping.store(false, Ordering::Relaxed);
+                    info!(
+                        "Queue of client {} has room again; no longer dropping messages",
+                        sub.client.id
+                    );
+                }
                 // Not for itself: a client reading its own messages would wait on itself
                 if let Some(blocked) = blocked.filter(|_| client.id != from) {
                     if stall && should_stall(client) {
@@ -1040,10 +1051,14 @@ impl Broker {
                 true
             }
             Err(mpsc::error::TrySendError::Full(_)) if sub.client.drop_when_full => {
-                debug!(
-                    "Queue of client {} is full; dropping a message",
-                    sub.client.id
-                );
+                if !sub.client.dropping.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "Queue of client {} is full ({} messages); dropping new messages for it \
+                         until it has room (see max_queued_messages)",
+                        sub.client.id,
+                        sub.client.tx.max_capacity()
+                    );
+                }
                 forget();
                 false
             }
