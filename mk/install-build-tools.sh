@@ -304,7 +304,12 @@ linux*)
   fi
   ;;
 darwin*)
-  brew list llvm >/dev/null 2>&1 || brew install llvm
+  # Xcode, or its Command Line Tools, ship clang, which builds both Apple targets.
+  # Only fall back to Homebrew's llvm without them: Homebrew has no llvm bottle for
+  # every macOS (on Intel it builds llvm from source, which takes hours)
+  if ! xcrun --find clang >/dev/null 2>&1; then
+    brew list llvm >/dev/null 2>&1 || brew install llvm
+  fi
   ;;
 esac
 
