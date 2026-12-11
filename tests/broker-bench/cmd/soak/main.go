@@ -20,8 +20,12 @@
 //
 //   - every command reached its device, including those queued while the
 //     device was offline;
-//   - after the warm-up (the first fifth), the broker's anonymous memory,
-//     open files, threads and store do not keep growing.
+//   - after the warm-up (the first fifth, by which the stream is full), the
+//     broker's live heap (tedge-broker, read from TEDGE_HEAP_STATS_FILE), open
+//     files, threads and store do not keep growing. The process's anonymous
+//     memory is only checked for runaway growth: musl's allocator keeps some
+//     of the memory freed under this load, so it creeps up while the heap
+//     stays flat.
 //
 // It writes soak.md (the summary) and soak.csv (the samples) to -out.
 package main
@@ -58,6 +62,7 @@ type options struct {
 	offline        time.Duration
 	measureEvery   time.Duration
 	streamBytes    int64
+	jetstream      string
 }
 
 func main() {
@@ -70,7 +75,8 @@ func main() {
 	flag.IntVar(&o.churn, "churn", 5, "devices taken offline every 20 s")
 	flag.DurationVar(&o.offline, "offline", 15*time.Second, "how long a device stays offline")
 	flag.DurationVar(&o.measureEvery, "measure-every", 200*time.Millisecond, "measurement interval per device")
-	flag.Int64Var(&o.streamBytes, "stream-bytes", 32<<20, "size limit of the stream (tedge-broker)")
+	flag.Int64Var(&o.streamBytes, "stream-bytes", 4<<20, "size limit of the stream (tedge-broker); small enough to fill during the warm-up")
+	flag.StringVar(&o.jetstream, "jetstream", "consumer", "tedge-broker: a stream read by a durable consumer (consumer), the stream alone (stream), or neither (off)")
 	flag.Parse()
 	if o.bin == "" {
 		flag.Usage()
@@ -96,6 +102,8 @@ type broker struct {
 	mqttURL  string
 	natsURL  string
 	storeDir string
+	// tedge-broker writes its live heap size here
+	heapFile string
 }
 
 func startBroker(o options, dir string) (*broker, error) {
@@ -125,6 +133,8 @@ func startBroker(o options, dir string) (*broker, error) {
 			return nil, err
 		}
 		b.cmd = exec.Command(link, "-c", conf, "--config-dir", dir)
+		b.heapFile = filepath.Join(dir, "heap")
+		b.cmd.Env = append(os.Environ(), "TEDGE_HEAP_STATS_FILE="+b.heapFile)
 		b.natsURL = fmt.Sprintf("nats://127.0.0.1:%d", natsPort)
 	case "mosquitto":
 		conf := filepath.Join(dir, "mosquitto.conf")
@@ -212,6 +222,7 @@ type sample struct {
 	rssKiB, anonKiB            int64
 	fds, threads               int
 	storeBytes                 int64
+	heapKiB                    int64
 	mqttSent, jsRead, retained int64
 }
 
@@ -244,7 +255,7 @@ func run(o options) error {
 	}
 
 	// NATS: a size-limited stream on te.> and a durable consumer reading it
-	if b.natsURL != "" {
+	if b.natsURL != "" && o.jetstream != "off" {
 		nc, err := nats.Connect(b.natsURL, nats.MaxReconnects(-1))
 		if err != nil {
 			return err
@@ -260,26 +271,28 @@ func run(o options) error {
 		if err != nil {
 			return fmt.Errorf("stream: %w", err)
 		}
-		cons, err := s.CreateOrUpdateConsumer(context.Background(), jetstream.ConsumerConfig{
-			Durable: "reader", AckPolicy: jetstream.AckExplicitPolicy,
-		})
-		if err != nil {
-			return fmt.Errorf("consumer: %w", err)
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ctx.Err() == nil {
-				batch, err := cons.Fetch(500, jetstream.FetchMaxWait(time.Second))
-				if err != nil {
-					continue
-				}
-				for m := range batch.Messages() {
-					m.Ack()
-					jsRead.Add(1)
-				}
+		if o.jetstream == "consumer" {
+			cons, err := s.CreateOrUpdateConsumer(context.Background(), jetstream.ConsumerConfig{
+				Durable: "reader", AckPolicy: jetstream.AckExplicitPolicy,
+			})
+			if err != nil {
+				return fmt.Errorf("consumer: %w", err)
 			}
-		}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ctx.Err() == nil {
+					batch, err := cons.Fetch(500, jetstream.FetchMaxWait(time.Second))
+					if err != nil {
+						continue
+					}
+					for m := range batch.Messages() {
+						m.Ack()
+						jsRead.Add(1)
+					}
+				}
+			}()
+		}
 	}
 
 	// The devices
@@ -402,6 +415,14 @@ func run(o options) error {
 			s.fds = openFiles(pid)
 			s.storeBytes = dirSize(b.storeDir)
 			s.retained = countRetained(b.mqttURL)
+			s.heapKiB = -1
+			if b.heapFile != "" {
+				if text, err := os.ReadFile(b.heapFile); err == nil {
+					if n, err := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64); err == nil {
+						s.heapKiB = n >> 10
+					}
+				}
+			}
 			samples = append(samples, s)
 			fmt.Printf("%6s rss %6d KiB anon %6d KiB fds %4d threads %3d store %6d KiB sent %d js read %d retained %d\n",
 				s.at.Truncate(time.Second), s.rssKiB, s.anonKiB, s.fds, s.threads, s.storeBytes>>10, s.mqttSent, s.jsRead, s.retained)
@@ -488,8 +509,16 @@ func growth(samples []sample, o options) []string {
 			problems = append(problems, fmt.Sprintf("%s grew from %d to %d after the warm-up (allowed: +%d)", name, a, b, slack))
 		}
 	}
-	anon := med(early, func(s sample) int64 { return s.anonKiB })
-	check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon/10, 2048))
+	if med(early, func(s sample) int64 { return s.heapKiB }) >= 0 {
+		heap := med(early, func(s sample) int64 { return s.heapKiB })
+		check("live heap (KiB)", func(s sample) int64 { return s.heapKiB }, max(heap/4, 1024))
+		// Only runaway growth: the allocator keeps some freed memory
+		anon := med(early, func(s sample) int64 { return s.anonKiB })
+		check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon, 16384))
+	} else {
+		anon := med(early, func(s sample) int64 { return s.anonKiB })
+		check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon/10, 2048))
+	}
 	check("open files", func(s sample) int64 { return int64(s.fds) }, 5)
 	check("threads", func(s sample) int64 { return int64(s.threads) }, 2)
 	// The store: the stream's limit plus sessions, retained messages and a
@@ -509,10 +538,10 @@ func writeResults(o options, samples []sample, sent, missing int, problems []str
 		return err
 	}
 	w := csv.NewWriter(f)
-	w.Write([]string{"seconds", "rss_kib", "anon_kib", "fds", "threads", "store_bytes", "mqtt_sent", "js_read", "retained"})
+	w.Write([]string{"seconds", "rss_kib", "anon_kib", "heap_kib", "fds", "threads", "store_bytes", "mqtt_sent", "js_read", "retained"})
 	for _, s := range samples {
 		w.Write([]string{
-			strconv.Itoa(int(s.at.Seconds())), strconv.FormatInt(s.rssKiB, 10), strconv.FormatInt(s.anonKiB, 10),
+			strconv.Itoa(int(s.at.Seconds())), strconv.FormatInt(s.rssKiB, 10), strconv.FormatInt(s.anonKiB, 10), strconv.FormatInt(s.heapKiB, 10),
 			strconv.Itoa(s.fds), strconv.Itoa(s.threads), strconv.FormatInt(s.storeBytes, 10),
 			strconv.FormatInt(s.mqttSent, 10), strconv.FormatInt(s.jsRead, 10), strconv.FormatInt(s.retained, 10),
 		})
@@ -536,6 +565,13 @@ func writeResults(o options, samples []sample, sent, missing int, problems []str
 		fmt.Fprintln(&md, "|---|---|---|---|")
 		fmt.Fprintf(&md, "| RSS (KiB) | %d | %d | |\n", first.rssKiB, last.rssKiB)
 		fmt.Fprintf(&md, "| Anonymous memory (KiB) | %d | %d | %d |\n", first.anonKiB, last.anonKiB, peak.anonKiB)
+		if last.heapKiB >= 0 {
+			peakHeap := int64(0)
+			for _, s := range samples {
+				peakHeap = max(peakHeap, s.heapKiB)
+			}
+			fmt.Fprintf(&md, "| Live heap (KiB) | %d | %d | %d |\n", first.heapKiB, last.heapKiB, peakHeap)
+		}
 		fmt.Fprintf(&md, "| Open files | %d | %d | |\n", first.fds, last.fds)
 		fmt.Fprintf(&md, "| Threads | %d | %d | |\n", first.threads, last.threads)
 		fmt.Fprintf(&md, "| Store (KiB) | %d | %d | |\n", first.storeBytes>>10, last.storeBytes>>10)
