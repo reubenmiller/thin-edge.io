@@ -23,7 +23,7 @@ Test Tags           theme:monitoring    theme:troubleshooting    theme:mqtt    t
 
 *** Variables ***
 ${HEALTH_TOPIC}     te/device/main/service/tedge-broker/status/health
-${DIAG_PLUGINS}     /tmp/tedge-broker-diag-plugins
+${DIAG_PLUGINS}     /setup/tedge-broker-diag-plugins
 
 
 *** Test Cases ***

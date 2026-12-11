@@ -27,3 +27,7 @@ tests.cumulocity.smartrest_one.smartrest_one :: Supports SmartREST 1.0 Templates
 # Check that a child device connected in mosquitto's log file (/var/log/mosquitto/mosquitto.log)
 tests.tedge_agent.tedge_agent :: File transfer service are not running on a child device
 tests.tedge_agent.tedge_agent :: Tedge-agent restarts cleanly without timeout
+
+# Switch from mosquitto to tedge-broker and back with tedge broker use: they start
+# from mosquitto, which this setup has already replaced (the default setup runs them)
+tests.tedge_broker.broker_switch
