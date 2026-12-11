@@ -90,6 +90,9 @@ EOF
                 # Started as root (for device-mapper), tedge-broker switches to the
                 # user of system.toml; root keeps root, as this test is about storage
                 printf 'user = "root"\ngroup = "root"\n' > "$work/system.toml"
+                # Keep every message of a cycle (10,000 by default, which a fast
+                # cycle can pass): the test is about storage, not the queue limit
+                sed -i 's/^  listen: 127.0.0.1:'"$mqtt_port"'$/&\n  max_queued_messages: 1000000/' "$work/broker.conf"
                 "$work/tedge-broker" -c "$work/broker.conf" --config-dir "$work" >> "$work/broker.log" 2>&1 &
             else
                 "$bin" -c "$work/broker.conf" >> "$work/broker.log" 2>&1 &
