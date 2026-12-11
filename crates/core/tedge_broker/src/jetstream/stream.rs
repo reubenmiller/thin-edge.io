@@ -56,6 +56,8 @@ pub(super) struct Stream {
     last_by_subject: HashMap<Bytes, u64>,
     /// Sequences per subject, kept only when `max_msgs_per_subject` is set
     per_subject: HashMap<Bytes, VecDeque<u64>>,
+    /// Entries in `last_by_subject` and `per_subject` after their last pruning
+    subjects_pruned_at: usize,
     dedupe: HashMap<String, u64>,
     dedupe_order: VecDeque<(Instant, String)>,
     /// `Nats-Msg-Id` of the last message, for `Nats-Expected-Last-Msg-Id`
@@ -173,6 +175,7 @@ impl Stream {
             store,
             last_by_subject: HashMap::new(),
             per_subject: HashMap::new(),
+            subjects_pruned_at: 0,
             dedupe: HashMap::new(),
             dedupe_order: VecDeque::new(),
             last_msg_id: None,
@@ -545,6 +548,7 @@ impl Stream {
             store,
             last_by_subject,
             per_subject,
+            subjects_pruned_at: 0,
             dedupe,
             dedupe_order,
             last_msg_id,
@@ -771,10 +775,41 @@ impl Stream {
             consumer.pump(&self.name, &mut self.store, router)?;
         }
         self.apply_retention()?;
+        self.prune_subjects();
         Ok(PubAck {
             seq,
             duplicate: false,
         })
+    }
+
+    /// Subjects held in memory, including those of removed messages not yet pruned
+    #[cfg(test)]
+    pub(super) fn tracked_subjects(&self) -> usize {
+        self.last_by_subject.len() + self.per_subject.len()
+    }
+
+    /// Forgets the subjects whose messages the limits removed from the store.
+    /// Done once the entries have doubled since the last time, so the cost per
+    /// message stays constant, and a stream of ever new subjects (a command id
+    /// in the topic) does not grow these maps without bound.
+    fn prune_subjects(&mut self) {
+        let entries = self.last_by_subject.len() + self.per_subject.len();
+        if entries <= 2 * self.subjects_pruned_at + 1024 {
+            return;
+        }
+        let store = &self.store;
+        self.last_by_subject.retain(|_, seq| store.contains(*seq));
+        self.per_subject.retain(|_, seqs| {
+            seqs.retain(|s| store.contains(*s));
+            !seqs.is_empty()
+        });
+        if self.last_by_subject.capacity() > 4 * self.last_by_subject.len() {
+            self.last_by_subject.shrink_to_fit();
+        }
+        if self.per_subject.capacity() > 4 * self.per_subject.len() {
+            self.per_subject.shrink_to_fit();
+        }
+        self.subjects_pruned_at = self.last_by_subject.len() + self.per_subject.len();
     }
 
     /// The rollup a `Nats-Rollup` header asks for
@@ -1314,6 +1349,12 @@ impl Stream {
         let state = self.store.state();
         let first_ts = self.store.next_from(state.first_seq)?.map(|m| m.timestamp);
         let last_ts = self.store.get(state.last_seq)?.map(|m| m.timestamp);
+        let store = &self.store;
+        let num_subjects = self
+            .last_by_subject
+            .values()
+            .filter(|seq| store.contains(**seq))
+            .count();
         let mut info = json!({
             "config": self.config,
             "created": rfc3339(self.created),
@@ -1324,7 +1365,7 @@ impl Stream {
                 "first_ts": rfc3339(first_ts.unwrap_or(i64::MIN)),
                 "last_seq": state.last_seq,
                 "last_ts": rfc3339(last_ts.unwrap_or(i64::MIN)),
-                "num_subjects": self.last_by_subject.len(),
+                "num_subjects": num_subjects,
                 "num_deleted": self.store.num_deleted(),
                 "consumer_count": self.consumers.len(),
             },

@@ -1547,3 +1547,20 @@ fn source_positions_are_saved_only_once_their_messages_are_synced() {
     }
     assert_eq!(position(), 2);
 }
+
+#[test]
+fn subjects_of_messages_removed_by_limits_are_forgotten() {
+    // Every message on a subject of its own (a command id in the topic), in a
+    // stream that keeps only the last 10
+    let mut t = TestEngine::new();
+    create_stream(
+        &mut t,
+        json!({"name": "S", "subjects": ["cmd.>"], "max_msgs": 10}),
+    );
+    for i in 0..1_500 {
+        t.publish(&format!("cmd.{i}"), None, "x");
+    }
+    assert_eq!(info(&mut t, "S")["state"]["num_subjects"], 10);
+    let tracked = t.engine.streams["S"].tracked_subjects();
+    assert!(tracked < 1_100, "{tracked} subjects kept in memory");
+}
