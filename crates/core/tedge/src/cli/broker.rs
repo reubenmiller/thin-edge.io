@@ -7,6 +7,8 @@
 //! them. `tedge broker use` reads them from the current broker, saves them to a
 //! file, switches the services, and publishes them again on the new broker.
 
+mod listener;
+
 use crate::cli::common::is_run_all_active;
 use crate::cli::common::is_service_in_use;
 use crate::cli::common::mqtt_broker_service;
@@ -278,6 +280,12 @@ impl BrokerUseCmd {
             return Ok(());
         }
 
+        // 0. tedge-broker serves the port the clients connect to, taking over
+        //    mosquitto's TLS listener for them if needed. Before anything stops.
+        if target == BrokerName::TedgeBroker {
+            take_over_client_port(config).await?;
+        }
+
         // 1. The retained messages of the current broker
         let retained = match read_retained(&self.mqtt, self.timeout).await {
             Ok(retained) => retained,
@@ -295,8 +303,25 @@ impl BrokerUseCmd {
             self.backup
         );
 
-        // 2. The services
+        // 2. The services, switched back if the clients cannot reach the new broker
         switch_services(manager, previous, target).await?;
+        if let Err(err) = wait_until_reachable(&self.mqtt, BROKER_START_TIMEOUT).await {
+            eprintln!(
+                "{} does not accept connections from thin-edge.io's clients ({}:{}); \
+                switching back to {}",
+                target.service(),
+                self.mqtt.host,
+                self.mqtt.port,
+                previous.service()
+            );
+            let _ = switch_services(manager, target, previous).await;
+            return Err(err.context(format!(
+                "{} is still the MQTT broker. See the logs of {}: journalctl -u {}",
+                previous.service(),
+                target.service(),
+                target.service()
+            )));
+        }
         eprintln!("{} is now the MQTT broker", target.service());
 
         // 3. The retained messages, on the new broker
@@ -321,6 +346,76 @@ impl BrokerUseCmd {
         restart_clients(manager, config).await;
         Ok(())
     }
+}
+
+/// The longest time a broker may take to accept connections after it was started
+const BROKER_START_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Makes tedge-broker serve the port thin-edge.io's clients connect to: as it is,
+/// or by taking over mosquitto's TLS listener on that port, from a copy of its
+/// certificate and key that the user of system.toml can read. Fails, with what to
+/// set, if neither works.
+async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<()> {
+    let config_dir = config.root_dir().to_owned();
+    let mosquitto = listener::read_mosquitto_listeners(&config_dir);
+    let listener = match listener::check_client_port(config, &mosquitto).context(
+        "tedge-broker would not serve thin-edge.io's MQTT clients, so mosquitto stays the broker",
+    )? {
+        listener::ClientPort::Served => return Ok(()),
+        listener::ClientPort::Import(listener) => listener,
+    };
+    let dir = config_dir.join("device-local-certs").join("tedge-broker");
+    let plan = listener::import_plan(&listener, &dir);
+    eprintln!(
+        "Serving mosquitto's TLS listener on port {} ({}) from tedge.toml, with copies of its files in {dir}",
+        listener.port, listener.file
+    );
+    let system = tedge_config::SystemConfig::try_new(&config_dir)
+        .with_context(|| format!("reading the user and group in {config_dir}/system.toml"))?;
+    let owner = match (
+        nix::unistd::User::from_name(&system.user)?,
+        nix::unistd::Group::from_name(&system.group)?,
+    ) {
+        (Some(user), Some(group)) => Some((user.uid, group.gid)),
+        _ => bail!(
+            "the user {:?} or group {:?} of system.toml does not exist",
+            system.user,
+            system.group
+        ),
+    };
+    listener::copy_listener_files(&plan, &dir, owner)
+        .context("copying the TLS files of mosquitto's listener (run as root)")?;
+    let settings = plan
+        .settings
+        .iter()
+        .map(|(key, value)| {
+            let key: tedge_config::tedge_toml::WritableKey = key.parse()?;
+            anyhow::Ok((key, value.clone()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    TEdgeConfig::load(&config_dir)
+        .await?
+        .update_toml(&|dto, _| {
+            for (key, value) in &settings {
+                dto.try_update_str(key, value)?;
+            }
+            Ok(())
+        })
+        .await?;
+    for (key, value) in &plan.settings {
+        eprintln!("  {key} = {value}");
+    }
+    Ok(())
+}
+
+/// Waits until the broker accepts a connection, as thin-edge.io's clients connect
+async fn wait_until_reachable(mqtt: &MqttTarget, timeout: Duration) -> anyhow::Result<()> {
+    let config = mqtt.config("check")?.with_connection_timeout(Some(timeout));
+    let connection = mqtt_channel::Connection::new(&config)
+        .await
+        .with_context(|| format!("connecting to {}:{}", mqtt.host, mqtt.port))?;
+    connection.close().await;
+    Ok(())
 }
 
 async fn check_can_use(
