@@ -126,6 +126,7 @@ pub async fn start_with_tedge_config(
         }
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
             mqtt.external = external_mqtt(config);
+            mqtt.local_tls = local_tls_mqtt(config);
             mqtt.websocket = mqtt_websocket(config);
         }
         broker_config.0.websocket = nats_websocket(config);
@@ -196,6 +197,15 @@ no messages are forwarded to or from the cloud. Set mqtt.bridge.built_in to true
         warn!(
             "mqtt.external.bind.port is set to {port}, but tedge-broker takes its listeners from broker.config_file \
 ({file}): add the external listener there if clients such as child devices need it"
+        );
+    }
+    if let (Some(port), Some(file)) = (
+        config.broker.mqtt.tls.bind.port.or_none(),
+        config.broker.config_file.or_none(),
+    ) {
+        warn!(
+            "broker.mqtt.tls.bind.port is set to {port}, but tedge-broker takes its listeners from broker.config_file \
+({file}): add a tls block to the mqtt block there"
         );
     }
     if let Some(file) = config.broker.config_file.or_none() {
@@ -271,6 +281,35 @@ mqtt.external.cert_file and mqtt.external.key_file, and mqtt.external.ca_path ne
         }
     };
     Some(config::ExternalMqttConfig { listen, tls })
+}
+
+/// The TLS listener for clients on the device, of `broker.mqtt.tls.*`: over TLS
+/// with `cert_file` and `key_file`, and only for clients with a certificate
+/// signed by a CA in `ca_path` when it is set. `None`, with a warning, for
+/// incomplete settings, rather than a listener without TLS
+fn local_tls_mqtt(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
+    let tls = &config.broker.mqtt.tls;
+    let port = tls.bind.port.or_none()?.get();
+    let (Some(cert_file), Some(key_file)) = (tls.cert_file.or_none(), tls.key_file.or_none())
+    else {
+        warn!(
+            "Not listening for MQTT clients over TLS on port {port}: broker.mqtt.tls.bind.port needs \
+broker.mqtt.tls.cert_file and broker.mqtt.tls.key_file"
+        );
+        return None;
+    };
+    let ca_file = tls.ca_path.or_none().map(|p| Utf8PathBuf::from(p.clone()));
+    Some(config::ExternalMqttConfig {
+        listen: SocketAddr::new(tls.bind.address, port),
+        tls: Some(config::TlsConfig {
+            cert_file: cert_file.clone().into(),
+            key_file: key_file.clone().into(),
+            verify: ca_file.is_some(),
+            ca_file,
+            verify_and_map: false,
+            timeout: config::DEFAULT_TLS_TIMEOUT,
+        }),
+    })
 }
 
 /// The NATS websocket listener of `broker.nats.websocket.*`
@@ -446,6 +485,7 @@ impl Config {
                     tls: None,
                     auth: None,
                     external: None,
+                    local_tls: None,
                     websocket: None,
                     max_keepalive: None,
                     max_queued_messages: None,
@@ -536,15 +576,28 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         ),
         None => None,
     };
-    let external_listener = match config.mqtt.as_ref().and_then(|m| m.external.as_ref()) {
-        Some(external) => Some(TcpListener::bind(external.listen).await.with_context(|| {
-            format!(
-                "Failed to listen for external MQTT clients on {}",
-                external.listen
-            )
-        })?),
-        None => None,
-    };
+    // As mosquitto's extra listeners: no credentials, only a client certificate
+    // when a CA is configured. They share the sessions and retained messages of
+    // the main listener
+    let mut extra_listeners = Vec::new();
+    if let Some(mqtt) = config.mqtt.as_ref() {
+        for (listener, what) in [
+            (&mqtt.external, "external MQTT clients (mqtt.external.*)"),
+            (&mqtt.local_tls, "MQTT clients over TLS (broker.mqtt.tls.*)"),
+        ] {
+            let Some(listener) = listener else { continue };
+            let tls = listener
+                .tls
+                .as_ref()
+                .map(security::Tls::load)
+                .transpose()
+                .with_context(|| format!("Invalid TLS configuration for {what}"))?;
+            let bound = TcpListener::bind(listener.listen)
+                .await
+                .with_context(|| format!("Failed to listen for {what} on {}", listener.listen))?;
+            extra_listeners.push((bound, tls));
+        }
+    }
     let bind_websocket = |ws: Option<&config::WebsocketConfig>, what: &'static str| {
         let ws = ws.cloned();
         async move {
@@ -616,16 +669,6 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         }
         None => None,
     };
-    // As mosquitto's external listener: no credentials, only a client
-    // certificate when a CA is configured
-    let external_tls = config
-        .mqtt
-        .as_ref()
-        .and_then(|m| m.external.as_ref())
-        .and_then(|external| external.tls.as_ref())
-        .map(security::Tls::load)
-        .transpose()
-        .context("Invalid TLS configuration for external MQTT clients (mqtt.external.*)")?;
     let local_js = js_config.is_some();
     if leaf_config.domain.is_some() && !local_js {
         warn!("A JetStream domain is set, but JetStream is not enabled: the domain has no effect");
@@ -681,7 +724,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         .map(|(listener, (tls, auth))| {
             let mqtt = mqtt::Mqtt::new(broker.clone(), mqtt_state, mqtt_autosave, tls, auth);
             let mut tasks = vec![tokio::spawn(mqtt.clone().serve(listener, shutdown.clone()))];
-            if let Some(listener) = external_listener {
+            for (listener, tls) in extra_listeners {
                 let auth = security::Authenticator::new(
                     None,
                     None,
@@ -692,7 +735,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
                 .expect("no users to check");
                 tasks.push(tokio::spawn(mqtt.clone().serve_external(
                     listener,
-                    external_tls,
+                    tls,
                     auth,
                     shutdown.clone(),
                 )));
@@ -1082,6 +1125,85 @@ mod tests {
         child.read_exact(&mut connack).await.unwrap();
         assert_eq!(connack, [0x20, 2, 0, 0]);
         broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients_on_the_device_can_connect_over_tls() {
+        let state = tempfile::tempdir().unwrap();
+        let dir = camino::Utf8Path::from_path(state.path()).unwrap();
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(dir.join("server.pem"), server.cert.pem()).unwrap();
+        std::fs::write(dir.join("server.key"), server.signing_key.serialize_pem()).unwrap();
+        let tls_port = free_port();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{dir}/state\"\n\
+             broker.stream.enable = false\n\
+             mqtt.bind.port = {}\n\
+             broker.mqtt.tls.bind.port = {tls_port}\n\
+             broker.mqtt.tls.cert_file = \"{dir}/server.pem\"\n\
+             broker.mqtt.tls.key_file = \"{dir}/server.key\"\n",
+            free_port(),
+            free_port(),
+        ));
+
+        let broker = start_with_tedge_config(&config, None).await.unwrap();
+
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+            .await
+            .unwrap();
+        let mut client = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect("localhost".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        // CONNECT, MQTT 3.1.1, clean session, client id "c"
+        client
+            .write_all(&[
+                0x10, 13, 0, 4, b'M', b'Q', b'T', b'T', 4, 2, 0, 60, 0, 1, b'c',
+            ])
+            .await
+            .unwrap();
+        let mut connack = [0; 4];
+        client.read_exact(&mut connack).await.unwrap();
+        assert_eq!(connack, [0x20, 2, 0, 0]);
+        broker.stop().await.unwrap();
+    }
+
+    #[test]
+    fn the_tls_listener_for_clients_on_the_device_needs_a_certificate() {
+        let config = TEdgeConfig::load_toml_str("broker.mqtt.tls.bind.port = 8883");
+        assert_eq!(local_tls_mqtt(&config), None);
+
+        let config = TEdgeConfig::load_toml_str(
+            "broker.mqtt.tls.bind.port = 8883\n\
+             broker.mqtt.tls.cert_file = \"/etc/tedge/a.pem\"\n\
+             broker.mqtt.tls.key_file = \"/etc/tedge/a.key\"\n\
+             broker.mqtt.tls.ca_path = \"/etc/tedge/ca.pem\"\n",
+        );
+        assert_eq!(
+            local_tls_mqtt(&config),
+            Some(config::ExternalMqttConfig {
+                listen: "127.0.0.1:8883".parse().unwrap(),
+                tls: Some(config::TlsConfig {
+                    cert_file: "/etc/tedge/a.pem".into(),
+                    key_file: "/etc/tedge/a.key".into(),
+                    ca_file: Some("/etc/tedge/ca.pem".into()),
+                    verify: true,
+                    verify_and_map: false,
+                    timeout: config::DEFAULT_TLS_TIMEOUT,
+                }),
+            })
+        );
     }
 
     #[test]

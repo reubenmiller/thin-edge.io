@@ -1495,6 +1495,36 @@ define_tedge_config! {
         },
 
         mqtt: {
+            tls: {
+                bind: {
+                    /// The address of tedge-broker's TLS listener for MQTT clients on the device, as a mosquitto
+                    /// `listener` with `certfile` and `keyfile`
+                    #[tedge_config(example = "127.0.0.1", default(from_key = "mqtt.bind.address"))]
+                    address: IpAddr,
+
+                    /// The port of tedge-broker's TLS listener for MQTT clients on the device, which they reach
+                    /// with mqtt.client.port and mqtt.client.auth.*; not set means no such listener
+                    #[tedge_config(example = "8883")]
+                    #[doku(as = "u16")]
+                    port: NonZeroU16,
+                },
+
+                /// Certificate of the TLS listener for MQTT clients on the device
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.pem")]
+                cert_file: AbsolutePath,
+
+                /// Private key of the TLS listener's certificate. tedge-broker reads it as the user of
+                /// system.toml (tedge by default)
+                #[tedge_config(example = "/etc/tedge/device-local-certs/server.key")]
+                key_file: AbsolutePath,
+
+                /// CA certificates (a file or a directory) that clients of the TLS listener must present a
+                /// certificate signed by, as mosquitto's `require_certificate true` with `cafile`. Not set
+                /// means clients need no certificate
+                #[tedge_config(example = "/etc/tedge/device-local-certs/ca.pem")]
+                ca_path: AbsolutePath,
+            },
+
             websocket: {
                 bind: {
                     /// The address tedge-broker listens on for MQTT clients over websockets, as a mosquitto

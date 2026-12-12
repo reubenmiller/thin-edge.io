@@ -154,6 +154,9 @@ pub(crate) struct MqttConfig {
     pub auth: Option<AuthConfig>,
     /// A second listener, as mosquitto's for `mqtt.external.*` in tedge.toml
     pub external: Option<ExternalMqttConfig>,
+    /// A TLS listener for clients on the device, as a mosquitto `listener` with
+    /// `certfile` and `keyfile` (`broker.mqtt.tls.*` in tedge.toml)
+    pub local_tls: Option<ExternalMqttConfig>,
     /// MQTT clients over websockets on any path, as a mosquitto listener with
     /// `protocol websockets`
     pub websocket: Option<WebsocketConfig>,
@@ -380,6 +383,7 @@ fn read_mqtt(
         tls,
         auth,
         external: None,
+        local_tls: None,
         websocket,
         max_keepalive,
         max_queued_messages,
