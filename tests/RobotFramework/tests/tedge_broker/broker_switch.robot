@@ -24,7 +24,13 @@ Switch from mosquitto to tedge-broker
     Execute Command    tedge mqtt pub --retain 'te/device/${CHILD_SN}///twin/location' '{"room":"1"}'
     Cumulocity.Device Should Exist    ${CHILD_SN}
 
-    Execute Command    tedge broker use tedge-broker
+    ${output}=    Execute Command    tedge broker use tedge-broker    stdout=${False}    stderr=${True}
+    # Clients that connect over TLS (as the test images set up) keep doing so
+    ${client_port}=    Execute Command    tedge config get mqtt.client.port    strip=${True}
+    IF    "${client_port}" == "8883"
+        Should Contain    ${output}    Serving mosquitto's TLS listener on port 8883
+        Execute Command    tedge config get broker.mqtt.tls.key_file
+    END
 
     Service Should Be Running    tedge-broker
     Service Should Be Stopped    mosquitto
@@ -61,6 +67,21 @@ Switch back from tedge-broker to mosquitto
     Execute Command    tedge mqtt pub 'te/device/${CHILD_SN}///m/environment2' '{"temperature":22}'
     Cumulocity.Set Device    ${CHILD_SN}
     Cumulocity.Device Should Have Measurements    type=environment2    minimum=1
+
+Switching to tedge-broker is refused when it would not serve the clients
+    # The clients connect to a port that neither broker serves
+    ${port}=    Execute Command    tedge config get mqtt.client.port    strip=${True}
+    Execute Command    tedge config set mqtt.client.port 18884
+    ${output}=    Execute Command
+    ...    tedge broker use tedge-broker
+    ...    exp_exit_code=!0
+    ...    stdout=${False}
+    ...    stderr=${True}
+    Should Contain    ${output}    tedge-broker would not serve thin-edge.io's MQTT clients
+    Should Contain    ${output}    broker.mqtt.tls.bind.port
+    Service Should Be Running    mosquitto
+    Service Should Be Stopped    tedge-broker
+    [Teardown]    Execute Command    tedge config set mqtt.client.port ${port}
 
 Switching to tedge-broker needs the built-in bridge
     Execute Command    tedge config set mqtt.bridge.built_in false

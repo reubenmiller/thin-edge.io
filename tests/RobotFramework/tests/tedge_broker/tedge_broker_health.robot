@@ -111,33 +111,13 @@ Custom Setup
     ${DEVICE_SN}=    Setup    connect=${False}
     Set Suite Variable    ${DEVICE_SN}
     Use tedge-broker
-    Execute Command    tedge connect c8y
-    Service Should Be Running    tedge-broker
-    Wait Until Keyword Succeeds    30s    2s    Service Health Status Should Be Up    tedge-broker
-    # Only the plugin of this suite, so that the other plugins do not decide the outcome
-    Execute Command
-    ...    mkdir -p ${DIAG_PLUGINS} && cp /usr/share/tedge/diag-plugins/09_tedge_broker.sh ${DIAG_PLUGINS}/
-    Execute Command    mkdir -p /results
-
-Use tedge-broker
-    [Documentation]    Replace mosquitto with the tedge-broker service, on the same port,
-    ...    as bootstrap-tedge-broker-dropin.sh does, unless tedge-broker already runs
+    [Documentation]    Replace mosquitto with the tedge-broker service with `tedge broker use`,
+    ...    unless tedge-broker already runs (as in the drop-in setup)
     ${active}=    Execute Command    systemctl is-active tedge-broker    ignore_exit_code=${True}    strip=${True}
     IF    "${active}" == "active"    RETURN
-    # tedge-broker serves only the plain listener: point the local clients at it
-    Execute Command
-    ...    for key in mqtt.client.port mqtt.client.auth.ca_file mqtt.client.auth.cert_file mqtt.client.auth.key_file; do tedge config unset "$key"; done
     # tedge-broker has no mosquitto bridge
     Execute Command    tedge config set mqtt.bridge.built_in true
-    Execute Command    systemctl disable --now mosquitto
-    Execute Command    systemctl enable --now tedge-broker
-    Wait Until Keyword Succeeds
-    ...    30s
-    ...    1s
-    ...    Execute Command
-    ...    nc -z 127.0.0.1 "$(tedge config get mqtt.bind.port)"
-    # Retained messages were mosquitto's: let the running components publish theirs again
-    Execute Command    systemctl try-restart tedge-agent
+    Execute Command    tedge broker use tedge-broker
 
 Collect Diagnostics
     [Arguments]    ${name}

@@ -180,6 +180,13 @@ certificate and the private key, so that the private key can be read by
 Now you will need to manually restart all the affected services so that they can
 pick up the configuration change.
 
+## With tedge-broker
+
+`tedge-broker` does not read mosquitto's configuration. It serves the TLS listener of the steps above from `tedge.toml`,
+with `broker.mqtt.tls.bind.port`, `cert_file`, `key_file` and `ca_path` (to require client certificates).
+`tedge broker use tedge-broker` sets these from mosquitto's listener.
+See [tedge-broker configuration](../tedge-broker/configuration.md#tls-listener).
+
 ## Generating certificates
 
 You can use the following script to generate all required certificates:

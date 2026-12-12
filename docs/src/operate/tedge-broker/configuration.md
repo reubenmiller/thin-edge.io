@@ -11,7 +11,7 @@ description: The tedge.toml settings of tedge-broker, and its optional nats-serv
   The `tedge-broker` service and `tedge run all` with `broker.enable true` read the same settings.
 - **By a configuration file** in the format of [nats-server](https://docs.nats.io/running-a-nats-service/configuration),
   when `broker.config_file` is set (or with `tedge-broker -c <file>`).
-  This gives access to authentication, permissions and TLS on every listener, which `tedge.toml` does not cover.
+  This gives access to authentication and permissions, which `tedge.toml` does not cover.
 
 Run `tedge config list --doc broker` for the description of every `broker.*` setting.
 After changing a setting, restart the broker: `sudo systemctl restart tedge-broker`, or `sudo systemctl restart tedge` for `tedge run all`.
@@ -32,6 +32,32 @@ anyone who can reach it can read and publish any message, and change or delete s
 Keep it on the loopback interface, or use a [configuration file](#config-file) with users and permissions.
 
 The MQTT listener has no authentication either, as with the default mosquitto configuration of %%te%%.
+
+### TLS listener for clients on the device {#tls-listener}
+
+With mosquitto, local clients that connect over TLS (see [MQTT TLS configuration](../security/mqtt-tls-configuration.md))
+use a `listener` block added to mosquitto's configuration.
+`tedge-broker` serves the same listener from `tedge.toml`, when `broker.mqtt.tls.bind.port` is set:
+
+| Setting | Description |
+|---|---|
+| `broker.mqtt.tls.bind.port` | Port of the TLS listener, usually 8883; not set means no TLS listener |
+| `broker.mqtt.tls.bind.address` | Address to listen on; `mqtt.bind.address` (`127.0.0.1`) when not set. A mosquitto `listener 8883` without an address listens on all interfaces, as `0.0.0.0` does |
+| `broker.mqtt.tls.cert_file`, `broker.mqtt.tls.key_file` | Server certificate and private key. Both are required |
+| `broker.mqtt.tls.ca_path` | CA certificates (a file or a directory): only clients with a certificate signed by one of them can connect, as mosquitto's `require_certificate true` with `cafile` |
+
+```sh
+sudo tedge config set broker.mqtt.tls.bind.port 8883
+sudo tedge config set broker.mqtt.tls.cert_file /etc/tedge/device-local-certs/tedge-broker/server.crt
+sudo tedge config set broker.mqtt.tls.key_file /etc/tedge/device-local-certs/tedge-broker/server.key
+```
+
+`tedge-broker` reads the certificate and key as the user of `system.toml` (`tedge` by default), as mosquitto reads them as `mosquitto`.
+The private key has to be readable by that user.
+The TLS listener shares sessions and retained messages with the local one, and the %%te%% clients reach it with
+`mqtt.client.port` and `mqtt.client.auth.*`, as with mosquitto.
+
+`tedge broker use tedge-broker` sets this up when the %%te%% clients connect to a TLS listener of mosquitto (see [migrating from mosquitto](migrate-from-mosquitto.md#tls-listener)).
 
 ### External MQTT listener for child devices {#external-listener}
 
