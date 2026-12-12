@@ -260,6 +260,8 @@ Custom Setup
     ${DEVICE_SN}=    Setup
     Set Test Variable    $DEVICE_SN
     Device Should Exist    ${DEVICE_SN}
+    # The mapper ignores a c8y_Command operation that arrives before the agent has declared the command
+    Should Contain Supported Operations    c8y_Command
 
 Stop tedge-agent While Collecting A Command Outcome
     [Documentation]    The command leaves a process holding the lock of its job files,
