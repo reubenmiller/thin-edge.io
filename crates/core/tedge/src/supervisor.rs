@@ -101,7 +101,7 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     // The broker starts before the units run, so the agent and mappers can connect to it,
     // but after their locks are taken, so that no error leaves it running without stop().
     let broker = if tedge_config.broker.enable {
-        match tedge_broker::start_with_tedge_config(&tedge_config, None).await {
+        match tedge_broker::start_with_tedge_config(&tedge_config, &Default::default()).await {
             Ok(broker) => Some(broker),
             Err(err) => {
                 // Release the locks before exiting

@@ -80,6 +80,32 @@ tedge nats stream info TEDGE
 | MQTT over websockets | `broker.mqtt.websocket.bind.*` | off |
 | NATS over websockets | `broker.nats.websocket.bind.*` | off |
 
+### A second broker to try things out {#one-off}
+
+The command line can move a broker away from the device's ports and state, to run a throwaway instance next to the device's broker,
+or on a laptop where mosquitto already uses 1883:
+
+```sh
+tedge run tedge-broker --mqtt 31883 --nats 34222 --state-dir /tmp/tedge-broker
+```
+
+| Option | Over | Value |
+|---|---|---|
+| `--mqtt` | `mqtt.bind.*` | An address such as `0.0.0.0:31883`, or a port on `127.0.0.1` |
+| `--nats` (or `--listen`) | `broker.nats.bind.*` | An address, or a port on `127.0.0.1` |
+| `--state-dir` | `broker.state.path` | Directory for the streams, MQTT sessions and retained messages |
+
+They apply to a [configuration file](configuration.md#config-file) (`-c`) too.
+The other settings still come from `tedge.toml`: listeners it sets up (`mqtt.external.*`, `broker.mqtt.tls.*`, websockets) are opened as well,
+and a leaf node connection in `broker.leaf.*` is made. Use `--config-dir` with an empty directory for a broker with the defaults only.
+
+Point the clients at it with environment variables:
+
+```sh
+TEDGE_MQTT_CLIENT_PORT=31883 tedge mqtt sub '#'
+NATS_URL=nats://127.0.0.1:34222 tedge nats stream ls
+```
+
 ## Limits {#limits}
 
 | Limit | Value |
@@ -116,7 +142,8 @@ and moves its retained messages (see [installation](install.md#systemd)):
 sudo tedge broker use tedge-broker
 ```
 
-Or move the broker to free ports with `mqtt.bind.port` and `broker.nats.bind.port`.
+Or move the broker to free ports with `mqtt.bind.port` and `broker.nats.bind.port`
+(or, to try something out, with [command line options](#one-off)).
 `systemctl status tedge-broker` shows the error.
 
 ### No messages reach the cloud

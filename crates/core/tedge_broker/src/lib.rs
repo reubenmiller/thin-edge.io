@@ -52,12 +52,71 @@ pub struct BrokerOpt {
     #[clap(short = 'c', long = "config")]
     pub config: Option<Utf8PathBuf>,
 
-    /// Address to listen on for NATS clients, overriding the configuration file
-    #[clap(long)]
+    /// Address (or port, on 127.0.0.1) for NATS clients, over broker.nats.bind.* or the
+    /// configuration file
+    #[clap(long, visible_alias = "nats", value_name = "ADDR", value_parser = parse_listen)]
     pub listen: Option<SocketAddr>,
+
+    /// Address (or port, on 127.0.0.1) for MQTT clients, over mqtt.bind.* or the
+    /// configuration file
+    #[clap(long, value_name = "ADDR", value_parser = parse_listen)]
+    pub mqtt: Option<SocketAddr>,
+
+    /// Directory for the streams, MQTT sessions and retained messages, over
+    /// broker.state.path or the configuration file's jetstream store_dir
+    #[clap(long, value_name = "DIR")]
+    pub state_dir: Option<Utf8PathBuf>,
 
     #[command(flatten)]
     pub common: CommonArgs,
+}
+
+/// Settings given on the command line, over those of tedge.toml or the
+/// configuration file: to run a second broker next to the device's, for example
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    pub nats: Option<SocketAddr>,
+    pub mqtt: Option<SocketAddr>,
+    pub state_dir: Option<Utf8PathBuf>,
+}
+
+impl Overrides {
+    fn is_empty(&self) -> bool {
+        self.nats.is_none() && self.mqtt.is_none() && self.state_dir.is_none()
+    }
+
+    fn apply(&self, config: &mut Config) -> anyhow::Result<()> {
+        if let Some(nats) = self.nats {
+            config.0.listen = nats;
+        }
+        if let Some(mqtt) = self.mqtt {
+            match config.0.mqtt.as_mut() {
+                Some(m) => m.listen = mqtt,
+                None => anyhow::bail!(
+                    "--mqtt: the configuration file has no mqtt block, so MQTT is off"
+                ),
+            }
+        }
+        if let Some(dir) = &self.state_dir {
+            match config.0.jetstream.as_mut() {
+                Some(js) => js.store_dir = dir.clone(),
+                None => anyhow::bail!(
+                    "--state-dir: the configuration file has no jetstream block, so nothing is stored"
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An address to listen on, or a port on 127.0.0.1
+fn parse_listen(value: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = value.parse::<u16>() {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    value
+        .parse()
+        .map_err(|_| format!("{value:?} is neither an address such as 127.0.0.1:1883 nor a port"))
 }
 
 /// The exit status when a port the broker needs is in use: systemd does not
@@ -81,18 +140,23 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         );
     }
 
+    let overrides = Overrides {
+        nats: opt.listen,
+        mqtt: opt.mqtt,
+        state_dir: opt.state_dir.clone(),
+    };
     let broker = match &opt.config {
         Some(path) => {
             let mut config = Config::from_file(path).await?;
-            if let Some(listen) = opt.listen {
-                config.0.listen = listen;
-            }
-            start(config).await
+            overrides.apply(&mut config)?;
+            start(config)
+                .await
+                .map_err(|err| port_in_use_hint(err, &overrides))
         }
         // Without a configuration file, the broker is configured by tedge.toml, as in `tedge run all`
         None => {
             let tedge_config = TEdgeConfig::load(&opt.common.config_dir).await?;
-            start_with_tedge_config(&tedge_config, opt.listen).await
+            start_with_tedge_config(&tedge_config, &overrides).await
         }
     }
     .map_err(exit_if_port_in_use)?;
@@ -102,10 +166,10 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
 
 /// Starts the broker as configured in tedge.toml: by `broker.config_file`, or
 /// else by the `broker.*` and `mqtt.bind.*` settings, creating the TEDGE stream.
-/// `listen` overrides the address for NATS clients.
+/// `overrides` are the settings given on the command line.
 pub async fn start_with_tedge_config(
     config: &TEdgeConfig,
-    listen: Option<SocketAddr>,
+    overrides: &Overrides,
 ) -> anyhow::Result<RunningBroker> {
     warn_about_unsupported_settings(config);
     let local = config.broker.config_file.or_none().is_none();
@@ -150,15 +214,16 @@ pub async fn start_with_tedge_config(
             .or_none()
             .map(|path| path.clone().into());
     }
-    if let Some(listen) = listen {
-        broker_config.0.listen = listen;
-    }
+    overrides.apply(&mut broker_config)?;
     let nats_address = broker_config.0.listen;
     tracing::info!("Starting tedge-broker");
     let mut broker = start(broker_config).await.map_err(|err| {
         let in_use = is_port_in_use(&err);
         let err = err.context("starting tedge-broker");
-        if in_use {
+        if !in_use {
+            err
+        } else if overrides.is_empty() && config.broker.enable {
+            // Inside `tedge run all`
             err.context(format!(
                 "Another broker, such as mosquitto, is using the port. Stop it, or move tedge-broker \
 to free ports with mqtt.bind.port (MQTT, now {}) and broker.nats.bind.port (NATS, now {}), \
@@ -166,7 +231,7 @@ or set broker.enable to false to use the other broker",
                 config.mqtt.bind.port, config.broker.nats.bind.port
             ))
         } else {
-            err
+            port_in_use_hint(err, overrides)
         }
     })?;
     // With a configuration file, its owner manages the streams.
@@ -400,6 +465,21 @@ pub fn is_port_in_use(err: &anyhow::Error) -> bool {
 
 /// Exits the process with [EXIT_PORT_IN_USE] if a port the broker needs is in use;
 /// returns the error otherwise
+/// For a port in use when tedge-broker runs on its own: how to move it
+fn port_in_use_hint(err: anyhow::Error, overrides: &Overrides) -> anyhow::Error {
+    if !is_port_in_use(&err) {
+        return err;
+    }
+    let hint = if overrides.is_empty() {
+        "Another broker, such as mosquitto, is using the port. Stop it, or run tedge-broker on free ports, \
+for example: tedge-broker --mqtt 31883 --nats 34222 --state-dir /tmp/tedge-broker"
+    } else {
+        "A port is in use. Choose free ones with --mqtt and --nats; listeners set up by tedge.toml \
+(mqtt.external.*, broker.mqtt.tls.*, websockets) are opened too"
+    };
+    err.context(hint)
+}
+
 pub fn exit_if_port_in_use(err: anyhow::Error) -> anyhow::Error {
     if is_port_in_use(&err) {
         // As main would print it
@@ -997,7 +1077,9 @@ mod tests {
         let config = tedge_config(state.path(), nats, mqtt);
         let health = "te/device/main/service/tedge-broker/status/health";
 
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
         let registration = first_message(mqtt, "te/device/main/service/tedge-broker")
             .await
             .expect("the service is registered");
@@ -1025,7 +1107,9 @@ mod tests {
         let (nats, mqtt) = (free_port(), free_port());
         let config = tedge_config(state.path(), nats, mqtt);
 
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
 
         tokio::net::TcpStream::connect(("127.0.0.1", nats))
             .await
@@ -1049,7 +1133,9 @@ mod tests {
             state.path().display(),
             free_port(),
         ));
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
         assert_eq!(
             broker
                 .broker
@@ -1080,7 +1166,7 @@ mod tests {
         let mqtt = taken.local_addr().unwrap().port();
         let config = tedge_config(state.path(), free_port(), mqtt);
 
-        let Err(err) = start_with_tedge_config(&config, None).await else {
+        let Err(err) = start_with_tedge_config(&config, &Overrides::default()).await else {
             panic!("the broker started on a port in use");
         };
 
@@ -1107,7 +1193,9 @@ mod tests {
             free_port(),
         ));
 
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
 
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
@@ -1125,6 +1213,79 @@ mod tests {
         child.read_exact(&mut connack).await.unwrap();
         assert_eq!(connack, [0x20, 2, 0, 0]);
         broker.stop().await.unwrap();
+    }
+
+    #[test]
+    fn a_listen_address_can_be_a_port_on_the_loopback_interface() {
+        assert_eq!(
+            parse_listen("30100"),
+            Ok("127.0.0.1:30100".parse().unwrap())
+        );
+        assert_eq!(
+            parse_listen("0.0.0.0:1883"),
+            Ok("0.0.0.0:1883".parse().unwrap())
+        );
+        assert_eq!(
+            parse_listen("[::1]:1883"),
+            Ok("[::1]:1883".parse().unwrap())
+        );
+        assert!(parse_listen("localhost:1883").is_err());
+    }
+
+    #[tokio::test]
+    async fn the_command_line_moves_a_broker_away_from_the_devices_ports() {
+        // The ports and state of tedge.toml are taken, as by the device's own broker
+        let devices = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = devices.local_addr().unwrap().port();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {taken}\n\
+             mqtt.bind.port = {taken}\n\
+             broker.state.path = \"/nonexistent/tedge-broker\"\n"
+        ));
+        let state = tempfile::tempdir().unwrap();
+        let (nats, mqtt) = (free_port(), free_port());
+        let overrides = Overrides {
+            nats: Some(SocketAddr::from(([127, 0, 0, 1], nats))),
+            mqtt: Some(SocketAddr::from(([127, 0, 0, 1], mqtt))),
+            state_dir: Some(Utf8PathBuf::from_path_buf(state.path().to_owned()).unwrap()),
+        };
+
+        let broker = start_with_tedge_config(&config, &overrides).await.unwrap();
+
+        tokio::net::TcpStream::connect(("127.0.0.1", mqtt))
+            .await
+            .unwrap();
+        tokio::net::TcpStream::connect(("127.0.0.1", nats))
+            .await
+            .unwrap();
+        broker.stop().await.unwrap();
+        assert!(
+            state.path().read_dir().unwrap().next().is_some(),
+            "nothing stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_in_use_names_the_command_line_options() {
+        let devices = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = devices.local_addr().unwrap().port();
+        let state = tempfile::tempdir().unwrap();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             mqtt.bind.port = {taken}\n\
+             broker.state.path = \"{}\"\n",
+            free_port(),
+            state.path().display(),
+        ));
+
+        let Err(err) = start_with_tedge_config(&config, &Overrides::default()).await else {
+            panic!("started on a port in use");
+        };
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("--mqtt") && err.contains("--state-dir"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1147,7 +1308,9 @@ mod tests {
             free_port(),
         ));
 
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
 
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
@@ -1260,7 +1423,9 @@ mod tests {
             free_port(),
         ));
 
-        let broker = start_with_tedge_config(&config, None).await.unwrap();
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
 
         // MQTT, as with mosquitto: any path, subprotocol mqtt
         let mut request = format!("ws://127.0.0.1:{mqtt_ws}/")
