@@ -102,7 +102,10 @@ func TestJWT_UserCredentials(t *testing.T) {
 	akp, ac := newAccount(t)
 	revokedKP, _ := nkeys.CreateUser()
 	revokedPub, _ := revokedKP.PublicKey()
-	ac.Revoke(revokedPub)
+	// Every JWT of the user issued before an hour from now. Encode sets a JWT's
+	// issue time to the current second, so revoking "now" would let a JWT encoded
+	// in the next second through, as it should.
+	ac.RevokeAt(revokedPub, time.Now().Add(time.Hour))
 	o.addAccount(t, ac)
 	b := startBroker(t, o.config(), "")
 
@@ -126,9 +129,7 @@ func TestJWT_UserCredentials(t *testing.T) {
 	if _, err := tryNATS(b, expired); err == nil {
 		t.Fatal("expired user JWT accepted")
 	}
-	revokedUC := jwt.NewUserClaims(revokedPub)
-	revokedUC.IssuedAt = time.Now().Add(-time.Hour).Unix()
-	revokedJWT, _ := revokedUC.Encode(akp)
+	revokedJWT, _ := jwt.NewUserClaims(revokedPub).Encode(akp)
 	seed, _ := revokedKP.Seed()
 	if _, err := tryNATS(b, nats.UserJWTAndSeed(revokedJWT, string(seed))); err == nil {
 		t.Fatal("revoked user accepted")
