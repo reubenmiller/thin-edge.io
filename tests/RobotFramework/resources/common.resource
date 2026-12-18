@@ -32,3 +32,37 @@ ${DEVICE_ADAPTER}       %{DEVICE_ADAPTER=docker}
 ...                     access_key_id=%{AWS_ACCESS_KEY_ID= }
 ...                     access_key=%{AWS_SECRET_ACCESS_KEY= }
 ...                     region=%{AWS_REGION= }
+
+
+*** Keywords ***
+MQTT Broker Is tedge-broker
+    [Documentation]    Whether tedge-broker serves MQTT on the current device, in place of mosquitto
+    ${state}=    Execute Command    systemctl is-active tedge-broker    ignore_exit_code=${True}    strip=${True}
+    RETURN    ${{ "${state}" == "active" }}
+
+Apply MQTT Broker Configuration
+    [Documentation]    After a change to mosquitto's configuration and the MQTT client settings in tedge.toml:
+    ...    restart mosquitto, or, where tedge-broker replaces it, make tedge-broker serve the
+    ...    listener the clients use, as a user would (tedge broker use tedge-broker)
+    ${tedge_broker}=    MQTT Broker Is tedge-broker
+    IF    ${tedge_broker}
+        Execute Command    tedge broker use tedge-broker
+    ELSE
+        Restart Service    mosquitto
+    END
+
+Get MQTT Broker Log
+    [Documentation]    The log of the MQTT broker (mosquitto or tedge-broker) since a Unix timestamp
+    [Arguments]    ${since}
+    ${log}=    Execute Command    journalctl -u mosquitto -u tedge-broker --since "@${since}" --no-pager
+    RETURN    ${log}
+
+MQTT Broker Should Have Accepted Client
+    [Documentation]    The MQTT broker accepted a connection from the client with this id
+    [Arguments]    ${client_id}
+    ${tedge_broker}=    MQTT Broker Is tedge-broker
+    IF    ${tedge_broker}
+        Execute Command    journalctl -u tedge-broker --no-pager | grep -qF " as ${client_id} ("
+    ELSE
+        Execute Command    grep -q "Sending CONNACK to ${client_id}" /var/log/mosquitto/mosquitto.log
+    END

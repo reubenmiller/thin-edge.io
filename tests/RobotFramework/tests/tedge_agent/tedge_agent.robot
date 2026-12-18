@@ -82,4 +82,4 @@ Custom Setup
 
     Set Device Context    ${PARENT_SN}
     # we check that tedge-agent on child device was able to connect
-    Execute Command    grep -q "Sending CONNACK to tedge-agent#te/device/child1//" /var/log/mosquitto/mosquitto.log
+    MQTT Broker Should Have Accepted Client    tedge-agent#te/device/child1//

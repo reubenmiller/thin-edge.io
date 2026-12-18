@@ -15,15 +15,15 @@ Publish on a local insecure broker
 
 Publish on a local secure broker
     Set up broker server authentication
-    Restart Service    mosquitto
     tedge configure MQTT server authentication
+    Apply MQTT Broker Configuration
     Execute Command    tedge mqtt pub topic message
 
 Publish on a local secure broker with client authentication
     Set up broker with server and client authentication
-    Restart Service    mosquitto
     tedge configure MQTT server authentication
     tedge configure MQTT client authentication
+    Apply MQTT Broker Configuration
     Execute Command    tedge mqtt pub topic message
 
 

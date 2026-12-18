@@ -15,7 +15,7 @@ Publish Connection Closed after publish
     [Setup]    Setup
     ${log_start}    ThinEdgeIO.Get Unix Timestamp
     Execute Command    tedge mqtt pub test/topic Hello
-    ${MQTT_PUB}    Execute Command    journalctl -u mosquitto --since "@${log_start}" --no-pager
+    ${MQTT_PUB}    Get MQTT Broker Log    ${log_start}
     Should Contain    ${MQTT_PUB}    Received DISCONNECT from tedge-pub
 
 Publish Connection Closed after publish and no error message with TLS
@@ -24,9 +24,10 @@ Publish Connection Closed after publish and no error message with TLS
     Set up broker with server and client authentication
     tedge configure MQTT server authentication
     tedge configure MQTT client authentication
+    Apply MQTT Broker Configuration
     ${log_start}    ThinEdgeIO.Get Unix Timestamp
     Execute Command    tedge mqtt pub test/topic Hello
-    ${MQTT_PUB}    Execute Command    journalctl -u mosquitto --since "@${log_start}" --no-pager
+    ${MQTT_PUB}    Get MQTT Broker Log    ${log_start}
     Should Contain    ${MQTT_PUB}    Received DISCONNECT from tedge-pub
 
 Subscribe Connection Closed On Interruption
@@ -34,7 +35,7 @@ Subscribe Connection Closed On Interruption
     [Setup]    Setup
     ${log_start}    ThinEdgeIO.Get Unix Timestamp
     Execute Command    timeout 2 tedge mqtt sub test/topic    ignore_exit_code=True
-    ${MQTT_SUB}    Execute Command    journalctl -u mosquitto --since "@${log_start}" --no-pager
+    ${MQTT_SUB}    Get MQTT Broker Log    ${log_start}
     Should Contain    ${MQTT_SUB}    Received DISCONNECT from tedge-sub
 
 Stop subscription on SIGINT even when broker is not available

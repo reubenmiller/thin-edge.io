@@ -85,6 +85,7 @@ No TLS Setup
 
     Transfer To Device    ${CURDIR}/unencrypted-listener.conf    /etc/mosquitto/conf.d/
     Configure MQTT client    host=127.0.0.1    port=1884
+    Apply MQTT Broker Configuration
 
     Connect Mapper    c8y
 
@@ -113,6 +114,7 @@ TLS Setup
     # Remove the certificate based authentication settings
     Execute Command    sudo tedge config unset mqtt.client.auth.cert_file
     Execute Command    sudo tedge config unset mqtt.client.auth.key_file
+    Apply MQTT Broker Configuration
 
     # Copy CA from the parent to child
     ${ca}=    Execute Command    cat "$(tedge config get mqtt.client.auth.ca_file)"
@@ -143,6 +145,7 @@ TLS and Client Cert Setup
 
     Transfer To Device    ${CURDIR}/cert-pass-listener.conf    /etc/mosquitto/conf.d/
     Configure MQTT client    host=127.0.0.1    port=8885
+    Apply MQTT Broker Configuration
 
     # Copy CA, certificate and key from the parent to child
     ${ca}=    Execute Command    cat "$(tedge config get mqtt.client.auth.ca_file)"

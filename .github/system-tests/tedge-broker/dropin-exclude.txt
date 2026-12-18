@@ -1,33 +1,26 @@
 # Tests left out of the tedge-broker-dropin setup (tedge-broker in place of
-# mosquitto), as they test mosquitto itself rather than thin-edge.io. One entry
-# per line: a full suite name, optionally followed by " :: " and a test name.
-# Case, spaces and underscores in names are ignored. Each entry says why.
+# mosquitto). One entry per line: a full suite name, optionally followed by
+# " :: " and a test name. Case, spaces and underscores in names are ignored.
+#
+# Every other test runs against tedge-broker, including those that add
+# listeners and password files to mosquitto's configuration or read its log:
+# they apply the configuration as a user would (tedge broker use tedge-broker)
+# and read the broker's log, through keywords of resources/common.resource.
 
-# Configure mosquitto's password file and listeners (conf.d) for local authentication
-tests.mqtt.local_broker_authentication.local_broker_authentication
-
-# The local_cleansession option of the mosquitto bridge
+# The mosquitto bridge (mqtt.bridge.built_in false) and its configuration
+# files. tedge-broker has no mosquitto bridge: it uses the built-in bridge,
+# which every Cumulocity, Azure and AWS test exercises, including the
+# built-in bridge variant of each test below.
+tests.mqtt.local_broker_authentication.local_broker_authentication :: Username/password authentication to local broker without TLS - mosquitto bridge
+tests.mqtt.local_broker_authentication.local_broker_authentication :: Username/password authentication to local broker with TLS - mosquitto bridge
+tests.mqtt.local_broker_authentication.local_broker_authentication :: Username/password + certificate authentication to local broker - mosquitto bridge
 tests.cumulocity.bridge_config.local_cleansession
-
-# Assert on mosquitto's own log (journalctl -u mosquitto: "Received DISCONNECT from ...")
-tests.mqtt.disconnect_from_broker :: Publish Connection Closed after publish
-tests.mqtt.disconnect_from_broker :: Publish Connection Closed after publish and no error message with TLS
-tests.mqtt.disconnect_from_broker :: Subscribe Connection Closed On Interruption
-
-# Add a TLS listener to mosquitto with a configuration file of their own
-tests.mqtt.basic_pub_sub :: Publish on a local secure broker
-tests.mqtt.basic_pub_sub :: Publish on a local secure broker with client authentication
-
-# Use the mosquitto bridge (mqtt.bridge.built_in false) or its configuration files
 tests.tedge_connect.tedge_connect_mqtt_service :: Connect to Cumulocity MQTT Service endpoint mosquitto bridge
 tests.tedge_connect.tedge_connect_test :: Non-root users should be able to read the mosquitto configuration files #2154
 tests.tedge_connect.tedge_connect_test :: tedge connect --test fails if c8y-bridge.conf is missing and mosquitto bridge is used
 tests.cumulocity.smartrest_one.smartrest_one :: Supports SmartREST 1.0 Templates - mosquitto
 
-# Check that a child device connected in mosquitto's log file (/var/log/mosquitto/mosquitto.log)
-tests.tedge_agent.tedge_agent :: File transfer service are not running on a child device
-tests.tedge_agent.tedge_agent :: Tedge-agent restarts cleanly without timeout
-
-# Switch from mosquitto to tedge-broker and back with tedge broker use: they start
-# from mosquitto, which this setup has already replaced (the default setup runs them)
+# Switching from mosquitto to tedge-broker and back with tedge broker use: they
+# start from mosquitto, which this setup has already replaced. The default
+# setup runs them, on a device that starts with mosquitto.
 tests.tedge_broker.broker_switch
