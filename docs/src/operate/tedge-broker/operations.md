@@ -96,7 +96,7 @@ tedge run tedge-broker --mqtt 31883 --nats 34222 --state-dir /tmp/tedge-broker
 | `--state-dir` | `broker.state.path` | Directory for the streams, MQTT sessions and retained messages |
 
 They apply to a [configuration file](configuration.md#config-file) (`-c`) too.
-The other settings still come from `tedge.toml`: listeners it sets up (`mqtt.external.*`, `broker.mqtt.tls.*`, websockets) are opened as well,
+The other settings still come from `tedge.toml`: listeners it sets up (`mqtt.external.*`, `broker.mqtt.listener.*`, websockets) are opened as well,
 and a leaf node connection in `broker.leaf.*` is made. Use `--config-dir` with an empty directory for a broker with the defaults only.
 
 Point the clients at it with environment variables:

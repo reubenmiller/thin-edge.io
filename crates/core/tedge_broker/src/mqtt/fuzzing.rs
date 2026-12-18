@@ -163,6 +163,6 @@ where
 {
     let security = mqtt.security.clone();
     let _ = mqtt
-        .serve_connection(stream, vec!["CN=fuzz".to_string()], &security.auth)
+        .serve_connection(stream, None, vec!["CN=fuzz".to_string()], &security.auth)
         .await;
 }

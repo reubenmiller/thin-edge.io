@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_MQTT_PORT: u16 = 1883;
 pub(crate) const DEFAULT_TLS_TIMEOUT: Duration = Duration::from_secs(2);
 /// nats-server's default for a websocket client to complete the HTTP upgrade
 pub(crate) const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BrokerConfig {
@@ -154,9 +154,9 @@ pub(crate) struct MqttConfig {
     pub auth: Option<AuthConfig>,
     /// A second listener, as mosquitto's for `mqtt.external.*` in tedge.toml
     pub external: Option<ExternalMqttConfig>,
-    /// A TLS listener for clients on the device, as a mosquitto `listener` with
-    /// `certfile` and `keyfile` (`broker.mqtt.tls.*` in tedge.toml)
-    pub local_tls: Option<ExternalMqttConfig>,
+    /// An extra listener for clients on the device, as a mosquitto `listener`
+    /// block in conf.d (`broker.mqtt.listener.*` in tedge.toml)
+    pub local_listener: Option<ExternalMqttConfig>,
     /// MQTT clients over websockets on any path, as a mosquitto listener with
     /// `protocol websockets`
     pub websocket: Option<WebsocketConfig>,
@@ -207,6 +207,8 @@ impl WebsocketConfig {
 pub(crate) struct ExternalMqttConfig {
     pub listen: SocketAddr,
     pub tls: Option<TlsConfig>,
+    /// Users that clients must log in as; any client without
+    pub auth: Option<AuthConfig>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -383,7 +385,7 @@ fn read_mqtt(
         tls,
         auth,
         external: None,
-        local_tls: None,
+        local_listener: None,
         websocket,
         max_keepalive,
         max_queued_messages,

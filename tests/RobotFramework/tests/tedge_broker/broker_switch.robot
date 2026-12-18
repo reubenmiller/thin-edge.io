@@ -29,7 +29,7 @@ Switch from mosquitto to tedge-broker
     ${client_port}=    Execute Command    tedge config get mqtt.client.port    strip=${True}
     IF    "${client_port}" == "8883"
         Should Contain    ${output}    Serving mosquitto's TLS listener on port 8883
-        Execute Command    tedge config get broker.mqtt.tls.key_file
+        Execute Command    tedge config get broker.mqtt.listener.key_file
     END
 
     Service Should Be Running    tedge-broker
@@ -78,7 +78,7 @@ Switching to tedge-broker is refused when it would not serve the clients
     ...    stdout=${False}
     ...    stderr=${True}
     Should Contain    ${output}    tedge-broker would not serve thin-edge.io's MQTT clients
-    Should Contain    ${output}    broker.mqtt.tls.bind.port
+    Should Contain    ${output}    broker.mqtt.listener.bind.port
     Service Should Be Running    mosquitto
     Service Should Be Stopped    tedge-broker
     [Teardown]    Execute Command    tedge config set mqtt.client.port ${port}

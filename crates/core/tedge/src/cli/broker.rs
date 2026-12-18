@@ -270,18 +270,41 @@ impl BrokerUseCmd {
 
         let target_service = SystemService::new(target.service());
         if current == target.service() {
-            if manager.is_service_running(target_service).await? {
-                eprintln!("{} is already the MQTT broker", target.service());
-                return Ok(());
+            // mosquitto's configuration may have changed since the switch, as on a
+            // device where tedge-broker replaced mosquitto under its name
+            let changed = match target {
+                BrokerName::TedgeBroker => take_over_client_port(config).await?,
+                BrokerName::Mosquitto => false,
+            };
+            let running = manager.is_service_running(target_service).await?;
+            match (running, changed) {
+                (true, false) => {
+                    eprintln!("{} is already the MQTT broker", target.service());
+                    return Ok(());
+                }
+                (true, true) => {
+                    eprintln!("Restarting {}", target.service());
+                    manager.restart_service(target_service).await?;
+                }
+                (false, _) => {
+                    eprintln!("Starting {}", target.service());
+                    manager.enable_service(target_service).await?;
+                    manager.start_service(target_service).await?;
+                }
             }
-            eprintln!("Starting {}", target.service());
-            manager.enable_service(target_service).await?;
-            manager.start_service(target_service).await?;
-            return Ok(());
+            return wait_until_reachable(&self.mqtt, BROKER_START_TIMEOUT)
+                .await
+                .with_context(|| {
+                    format!(
+                        "{} does not accept connections from thin-edge.io's clients. See its logs: journalctl -u {}",
+                        target.service(),
+                        target.service()
+                    )
+                });
         }
 
         // 0. tedge-broker serves the port the clients connect to, taking over
-        //    mosquitto's TLS listener for them if needed. Before anything stops.
+        //    mosquitto's listener for them if needed. Before anything stops.
         if target == BrokerName::TedgeBroker {
             take_over_client_port(config).await?;
         }
@@ -352,22 +375,22 @@ impl BrokerUseCmd {
 const BROKER_START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Makes tedge-broker serve the port thin-edge.io's clients connect to: as it is,
-/// or by taking over mosquitto's TLS listener on that port, from a copy of its
-/// certificate and key that the user of system.toml can read. Fails, with what to
-/// set, if neither works.
-async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<()> {
+/// or by taking over mosquitto's listener on that port, from copies of its
+/// certificate, key and password file that the user of system.toml can read.
+/// Fails, with what to set, if neither works. Whether tedge.toml was changed.
+async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<bool> {
     let config_dir = config.root_dir().to_owned();
+    let dir = config_dir.join("device-local-certs").join("tedge-broker");
     let mosquitto = listener::read_mosquitto_listeners(&config_dir);
-    let listener = match listener::check_client_port(config, &mosquitto).context(
-        "tedge-broker would not serve thin-edge.io's MQTT clients, so mosquitto stays the broker",
-    )? {
-        listener::ClientPort::Served => return Ok(()),
+    let listener = match listener::check_client_port(config, &mosquitto, &dir)
+        .context("tedge-broker would not serve thin-edge.io's MQTT clients")?
+    {
+        listener::ClientPort::Served => return Ok(false),
         listener::ClientPort::Import(listener) => listener,
     };
-    let dir = config_dir.join("device-local-certs").join("tedge-broker");
     let plan = listener::import_plan(&listener, &dir);
     eprintln!(
-        "Serving mosquitto's TLS listener on port {} ({}) from tedge.toml, with copies of its files in {dir}",
+        "Serving mosquitto's listener on port {} ({}) from tedge.toml, with copies of its files in {dir}",
         listener.port, listener.file
     );
     let system = tedge_config::SystemConfig::try_new(&config_dir)
@@ -384,7 +407,7 @@ async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<()> {
         ),
     };
     listener::copy_listener_files(&plan, &dir, owner)
-        .context("copying the TLS files of mosquitto's listener (run as root)")?;
+        .context("copying the files of mosquitto's listener (run as root)")?;
     let settings = plan
         .settings
         .iter()
@@ -397,15 +420,20 @@ async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<()> {
         .await?
         .update_toml(&|dto, _| {
             for (key, value) in &settings {
-                dto.try_update_str(key, value)?;
+                match value {
+                    Some(value) => dto.try_update_str(key, value)?,
+                    None => dto.try_unset_key(key)?,
+                }
             }
             Ok(())
         })
         .await?;
     for (key, value) in &plan.settings {
-        eprintln!("  {key} = {value}");
+        if let Some(value) = value {
+            eprintln!("  {key} = {value}");
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Waits until the broker accepts a connection, as thin-edge.io's clients connect

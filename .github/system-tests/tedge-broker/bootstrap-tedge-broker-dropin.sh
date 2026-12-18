@@ -6,7 +6,7 @@
 # - tedge-broker.service runs in place of mosquitto, on its port (1883), and
 #   serves the secure listener that bootstrap.sh adds to mosquitto
 #   (conf.d/secure-listener.conf, port 8883, which the local clients use) from
-#   broker.mqtt.tls.*, with copies of its certificate and key that the user of
+#   broker.mqtt.listener.*, with copies of its certificate and key that the user of
 #   system.toml can read, as `tedge broker use tedge-broker` sets it up
 # - it runs as the user of /etc/tedge/system.toml, as the components do (it
 #   switches to it itself, so a custom user needs no override)
@@ -46,10 +46,10 @@ if [ -f "$SECURE_LISTENER" ]; then
     mkdir -p "$CERTS"
     install -m 644 -o "$TEDGE_USER" -g "$TEDGE_GROUP" "$(listener_value certfile)" "$CERTS/server.crt"
     install -m 600 -o "$TEDGE_USER" -g "$TEDGE_GROUP" "$(listener_value keyfile)" "$CERTS/server.key"
-    tedge config set broker.mqtt.tls.bind.address 0.0.0.0
-    tedge config set broker.mqtt.tls.bind.port "$(listener_value listener)"
-    tedge config set broker.mqtt.tls.cert_file "$CERTS/server.crt"
-    tedge config set broker.mqtt.tls.key_file "$CERTS/server.key"
+    tedge config set broker.mqtt.listener.bind.address 0.0.0.0
+    tedge config set broker.mqtt.listener.bind.port "$(listener_value listener)"
+    tedge config set broker.mqtt.listener.cert_file "$CERTS/server.crt"
+    tedge config set broker.mqtt.listener.key_file "$CERTS/server.key"
 fi
 
 tedge config set mqtt.bridge.built_in true

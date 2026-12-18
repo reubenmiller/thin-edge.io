@@ -935,9 +935,10 @@ impl Mqtt {
         stream: tokio::net::TcpStream,
         security: &Security,
     ) -> Result<(), MqttError> {
+        let peer = stream.peer_addr().ok();
         let Some(tls) = &security.tls else {
             return self
-                .serve_connection(stream, Vec::new(), &security.auth)
+                .serve_connection(stream, peer, Vec::new(), &security.auth)
                 .await;
         };
         let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
@@ -950,7 +951,7 @@ impl Mqtt {
             .and_then(|certs| certs.first())
             .map(|cert| certificate_identities(cert))
             .unwrap_or_default();
-        self.serve_connection(stream, identities, &security.auth)
+        self.serve_connection(stream, peer, identities, &security.auth)
             .await
     }
 
@@ -971,6 +972,7 @@ impl Mqtt {
     pub(crate) async fn serve_connection<S>(
         self: Arc<Self>,
         stream: S,
+        peer: Option<std::net::SocketAddr>,
         certificate: Vec<String>,
         auth: &Authenticator,
     ) -> Result<(), MqttError>
@@ -1094,8 +1096,24 @@ impl Mqtt {
                 .min(TOPIC_ALIAS_MAXIMUM),
         );
         self.set_persistent_filters(&session);
+        // In the words of mosquitto's connection messages, which scripts look for
+        info!(
+            "New client connected from {} as {} (p{}, c{}, k{keep_alive}{}).",
+            peer.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
+            connect.client_id,
+            match level {
+                3 => 1,
+                4 => 2,
+                other => other,
+            },
+            u8::from(connect.clean_start),
+            connect
+                .username
+                .as_ref()
+                .map_or(String::new(), |u| format!(", u'{u}'")),
+        );
         debug!(
-            "MQTT client {:?} connected (protocol level {level}, session expiry {expiry}, resumed: {present})",
+            "MQTT client {:?}: session expiry {expiry}, resumed: {present}",
             connect.client_id
         );
         if v5 {
@@ -1155,6 +1173,22 @@ impl Mqtt {
             .await;
         }
 
+        let id = &connect.client_id;
+        match &result {
+            Ok(Closed::Normal | Closed::WithWill) => {
+                info!("Received DISCONNECT from {id}");
+                info!("Client {id} disconnected.");
+            }
+            Ok(Closed::Shutdown) => {}
+            Err(MqttError::Io(_) | MqttError::NotConnected) => {
+                info!("Client {id} closed its connection.")
+            }
+            Err(MqttError::KeepAlive) => info!("Client {id} has exceeded timeout, disconnecting."),
+            Err(MqttError::TakenOver) => {
+                info!("Client {id} already connected, closing old connection.")
+            }
+            Err(e) => info!("Client {id} disconnected: {e}."),
+        }
         let will = match result {
             Ok(Closed::Normal | Closed::Shutdown) => None,
             Ok(Closed::WithWill) | Err(_) => will,
@@ -2347,7 +2381,7 @@ mod tests {
                 tls: None,
                 auth: None,
                 external: None,
-                local_tls: None,
+                local_listener: None,
                 websocket: None,
                 max_keepalive: None,
                 max_queued_messages: None,
@@ -2471,7 +2505,7 @@ mod tests {
                 tls: None,
                 auth: None,
                 external: None,
-                local_tls: None,
+                local_listener: None,
                 websocket: None,
                 max_keepalive: None,
                 max_queued_messages: Some(3),
@@ -2857,7 +2891,7 @@ mod tests {
             tokio::spawn(async move {
                 let security = mqtt.security.clone();
                 let _ = mqtt
-                    .serve_connection(server, Vec::new(), &security.auth)
+                    .serve_connection(server, None, Vec::new(), &security.auth)
                     .await;
             });
             TestClient {

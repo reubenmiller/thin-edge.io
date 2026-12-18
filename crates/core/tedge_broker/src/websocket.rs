@@ -237,7 +237,7 @@ impl Listener {
                     .expect("set whenever the listener serves MQTT");
                 if let Err(e) = mqtt
                     .clone()
-                    .serve_connection(&mut io, Vec::new(), auth)
+                    .serve_connection(&mut io, Some(peer), Vec::new(), auth)
                     .await
                 {
                     debug!("MQTT websocket client {peer} closed: {e}");
