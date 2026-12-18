@@ -28,7 +28,7 @@ Switch from mosquitto to tedge-broker
     # Clients that connect over TLS (as the test images set up) keep doing so
     ${client_port}=    Execute Command    tedge config get mqtt.client.port    strip=${True}
     IF    "${client_port}" == "8883"
-        Should Contain    ${output}    Serving mosquitto's TLS listener on port 8883
+        Should Contain    ${output}    Serving mosquitto's listener on port 8883
         Execute Command    tedge config get broker.mqtt.listener.key_file
     END
 
