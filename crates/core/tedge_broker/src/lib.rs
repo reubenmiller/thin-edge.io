@@ -17,6 +17,8 @@ mod interface;
 mod jetstream;
 mod leaf;
 mod mqtt;
+mod pages;
+pub use pages::release_startup_pages;
 mod privileges;
 mod protocol;
 mod security;
@@ -160,6 +162,14 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         }
     }
     .map_err(exit_if_port_in_use)?;
+    // Started: from now on, only the code the broker runs is mapped again
+    if let Ok(Some((before, after))) =
+        tokio::task::spawn_blocking(pages::release_startup_pages).await
+    {
+        tracing::debug!(
+            "Released the pages of the binary that starting used: {before} KiB mapped, {after} KiB now"
+        );
+    }
     TerminationSignals::listen()?.wait(log_reload).await;
     broker.stop().await
 }

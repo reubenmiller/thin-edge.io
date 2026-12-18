@@ -30,6 +30,10 @@ pub struct RunAllOpt {
 }
 
 /// Entry point for `tedge run all`: assembles the units and runs the supervisor.
+/// When the pages of the binary that only starting the components used are
+/// released; by then, the agent and mappers have usually started
+const RELEASE_STARTUP_PAGES_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
     let config_dir = opt.common.config_dir.clone();
     let tedge_config = TEdgeConfig::load(&config_dir).await?;
@@ -113,6 +117,18 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         None
     };
 
+    // Once the components have started, only the code they run is mapped again
+    let release_pages = tokio::spawn(async {
+        tokio::time::sleep(RELEASE_STARTUP_PAGES_AFTER).await;
+        if let Ok(Some((before, after))) =
+            tokio::task::spawn_blocking(tedge_broker::release_startup_pages).await
+        {
+            tracing::debug!(
+                "Released the pages of the binary that starting used: {before} KiB mapped, {after} KiB now"
+            );
+        }
+    });
+
     // With WatchdogSec in the service unit, systemd restarts the process when a component is stuck
     let watchdog = tedge_watchdog::SystemdWatchdog::from_env().map(|watchdog| {
         let config_dir = config_dir.clone();
@@ -133,6 +149,7 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         .with_log_reload(log_reload)
         .run()
         .await;
+    release_pages.abort();
     if let Some(watchdog) = watchdog {
         watchdog.abort();
     }
