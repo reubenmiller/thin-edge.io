@@ -47,6 +47,13 @@ fn write_heap_stats() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // On the heap: the future of `tedge` and every component together is tens of
+    // KiB, which `block_on` would copy through several stack frames of the main
+    // thread, whose pages a long-running service then keeps
+    Box::pin(tedge_main()).await
+}
+
+async fn tedge_main() -> anyhow::Result<()> {
     write_heap_stats();
     let opt = tracing::subscriber::with_default(unconfigured_logger(), || {
         clap_complete::CompleteEnv::with_factory(TEdgeCli::command).complete();
@@ -188,6 +195,18 @@ where
     Args: IntoIterator<Item = Arg>,
     Arg: Into<OsString> + Clone,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(component) = parse_component(executable_name, &args) {
+        return Ok(TEdgeOptMulticall::Component(component));
+    }
+    parse_all(executable_name, args)
+}
+
+/// Parses the command line with the command tree of the whole `tedge` CLI
+fn parse_all(
+    executable_name: &Option<String>,
+    args: Vec<OsString>,
+) -> Result<TEdgeOptMulticall, i32> {
     let cmd = TEdgeOptMulticall::command();
 
     let is_known_subcommand = executable_name
@@ -220,6 +239,23 @@ where
     }
 }
 
+/// Parses the command line of a component named on it, as `tedge-broker ...` or
+/// `tedge run tedge-broker ...`, building the clap command of that component only.
+///
+/// The command tree of the whole `tedge` CLI takes over 1 MiB of heap and touches
+/// MiBs of the binary to build, which a long-running service keeps. Anything this
+/// does not parse, including `--help` and errors, is left to the full parser, so
+/// that the output and exit codes stay the same.
+fn parse_component(executable_name: &Option<String>, args: &[OsString]) -> Option<Component> {
+    match executable_name.as_deref() {
+        Some("tedge") => match args.get(1) {
+            Some(run) if run == "run" => Component::parse_named(&args[2..]),
+            _ => None,
+        },
+        _ => Component::parse_named(args),
+    }
+}
+
 // Transform `tedge mapper|agent|write` commands into multicall commands
 //
 // This method has to be kept in sync with TEdgeOpt::build_command
@@ -236,6 +272,41 @@ mod tests {
     use crate::Component;
     use crate::TEdgeOptMulticall;
     use test_case::test_case;
+
+    #[test]
+    fn every_component_is_parsed_on_its_own() {
+        use clap::CommandFactory;
+        for component in crate::Component::command().get_subcommands() {
+            for name in std::iter::once(component.get_name()).chain(component.get_all_aliases()) {
+                assert!(
+                    crate::Component::parser(name).is_some(),
+                    "{name} is not parsed on its own: add it to Component::parser"
+                );
+            }
+        }
+    }
+
+    #[test_case("tedge-broker --mqtt 31883 --state-dir /tmp/b")]
+    #[test_case("tedge run tedge-broker --config-dir /some/dir")]
+    #[test_case("tedge run tedge-mapper c8y --config-dir /some/dir")]
+    #[test_case("tedge-agent --config-dir /some/dir")]
+    #[test_case("tedge run all --config-dir /some/dir")]
+    fn a_component_parses_as_with_the_full_parser(cmd_line: &'static str) {
+        let args: Vec<std::ffi::OsString> = cmd_line.split(' ').map(Into::into).collect();
+        let exec = Some(cmd_line.split(' ').next().unwrap().to_string());
+        let fast = crate::parse_component(&exec, &args).expect("parsed on its own");
+        let full = match crate::parse_all(&exec, args).unwrap() {
+            TEdgeOptMulticall::Component(component) => component,
+            other => panic!("not a component: {other:?}"),
+        };
+        assert_eq!(format!("{fast:?}"), format!("{full:?}"));
+    }
+
+    #[test]
+    fn the_component_parser_leaves_help_to_the_full_one() {
+        let args: Vec<std::ffi::OsString> = vec!["tedge-broker".into(), "--help".into()];
+        assert!(crate::Component::parse_named(&args).is_none());
+    }
 
     #[test]
     fn launching_a_mapper() {

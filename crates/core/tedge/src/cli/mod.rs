@@ -103,6 +103,90 @@ pub enum Component {
     TedgeWrite(TedgeWriteOpt),
 }
 
+impl Component {
+    /// Parses the command line of the component named by its first argument
+    /// (its name, or an alias, as with `tedge run <name>`), building the clap
+    /// command of that component only, as the subcommand of [Component] would.
+    ///
+    /// Building the commands of every component, let alone of the whole `tedge`
+    /// CLI, takes MiBs of heap and binary pages, which a long-running service
+    /// keeps. `None` when the arguments are not those of a component or do not
+    /// parse (including `--help`), for the full parser to handle.
+    pub fn parse_named(args: &[std::ffi::OsString]) -> Option<Self> {
+        let name = std::path::Path::new(args.first()?).file_name()?.to_str()?;
+        Self::parser(name)?(args)
+    }
+
+    /// The parser of the component with this name or alias
+    pub fn parser(name: &str) -> Option<ComponentParser> {
+        let parse: ComponentParser = match name {
+            "all" => |a| Some(Component::All(parse_args("all", a)?)),
+            "c8y-firmware-plugin" => |a| {
+                Some(Component::C8yFirmwarePlugin(parse_args(
+                    "c8y-firmware-plugin",
+                    a,
+                )?))
+            },
+            "c8y-remote-access-plugin" => |a| {
+                Some(Component::C8yRemoteAccessPlugin(parse_args(
+                    "c8y-remote-access-plugin",
+                    a,
+                )?))
+            },
+            "tedge-agent" => |a| Some(Component::TedgeAgent(parse_args("tedge-agent", a)?)),
+            "tedge-apt-plugin" | "apt" => |a| {
+                Some(Component::TedgeAptPlugin(parse_args(
+                    "tedge-apt-plugin",
+                    a,
+                )?))
+            },
+            "tedge-broker" => |a| Some(Component::TedgeBroker(parse_args("tedge-broker", a)?)),
+            "tedge-flows-plugin" | "flow" => |a| {
+                Some(Component::TedgeFlowsPlugin(parse_args(
+                    "tedge-flows-plugin",
+                    a,
+                )?))
+            },
+            "tedge-file-config-plugin" => |a| {
+                Some(Component::TedgeFileConfigPlugin(parse_args(
+                    "tedge-file-config-plugin",
+                    a,
+                )?))
+            },
+            "tedge-file-log-plugin" => |a| {
+                Some(Component::TedgeFileLogPlugin(parse_args(
+                    "tedge-file-log-plugin",
+                    a,
+                )?))
+            },
+            "tedge-mapper" => |a| Some(Component::TedgeMapper(parse_args("tedge-mapper", a)?)),
+            "tedge-shell-plugin" => |a| {
+                Some(Component::TedgeShellPlugin(parse_args(
+                    "tedge-shell-plugin",
+                    a,
+                )?))
+            },
+            "tedge-watchdog" => {
+                |a| Some(Component::TedgeWatchdog(parse_args("tedge-watchdog", a)?))
+            }
+            "tedge-write" => |a| Some(Component::TedgeWrite(parse_args("tedge-write", a)?)),
+            _ => return None,
+        };
+        Some(parse)
+    }
+}
+
+/// Parses the command line of one component
+pub type ComponentParser = fn(&[std::ffi::OsString]) -> Option<Component>;
+
+/// Parses `args` with the command of `T` alone, named `name`
+fn parse_args<T: clap::Args>(name: &'static str, args: &[std::ffi::OsString]) -> Option<T> {
+    let matches = T::augment_args(clap::Command::new(name))
+        .try_get_matches_from(args)
+        .ok()?;
+    <T as clap::FromArgMatches>::from_arg_matches(&matches).ok()
+}
+
 #[derive(clap::Parser, Debug)]
 #[clap(
     name = clap::crate_name!(),
