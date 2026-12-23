@@ -74,7 +74,7 @@ Expected results:
 |---|---|---|
 | tedge-broker | `sync_interval: always` | no loss |
 | nats-server | `sync_interval: always` | no loss |
-| tedge-broker or nats-server | default (`1s`, nats-server `2m`) | loss of up to the last interval: acknowledged means written to the OS, not to the disk |
+| tedge-broker or nats-server | default (tedge-broker `1m`, nats-server `2m`) | loss of up to the last interval: acknowledged means written to the OS, not to the disk |
 | mosquitto | any | loss: it saves its state only every `autosave_interval` and at exit |
 
 ### Finer-grained: dm-log-writes

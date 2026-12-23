@@ -80,6 +80,29 @@ jobs:
       - name: Harness self-tests (no broker)
         run: go test -count=1 ./...
 
+  windows:
+    # thin-edge.io does not support Windows yet, but the broker on its own does
+    name: Unit tests on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: broker-windows
+      - name: Unit tests, without the parts that need the rest of thin-edge.io
+        run: cargo test --locked -p tedge_broker --no-default-features
+      - name: Smoke test
+        shell: bash
+        run: |
+          cargo build --locked -p tedge_broker --no-default-features --example broker
+          (cd tests/broker-bench && go build -o ../../flashload.exe ./cmd/smoke)
+          printf 'listen: 127.0.0.1:24222\njetstream { store_dir: "broker-store" }\nmqtt { listen: 127.0.0.1:21883 }\n' > broker.conf
+          target/debug/examples/broker.exe -c broker.conf > broker.log 2>&1 &
+          sleep 3
+          ./flashload.exe -mqtt 127.0.0.1:21883 || { cat broker.log; exit 1; }
+
   build-tedge:
     name: Build tedge
     runs-on: ubuntu-24.04

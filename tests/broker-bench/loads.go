@@ -213,29 +213,44 @@ func jsPublishReplay(url string, n, size int) (pub, replay float64, err error) {
 	return pub, float64(n) / time.Since(start).Seconds(), nil
 }
 
+// captureMQTT stores what is published on subject in a stream, until the
+// returned function is called. It does nothing without a NATS URL.
+func captureMQTT(url, subject string) (func(), error) {
+	if url == "" {
+		return func() {}, nil
+	}
+	nc, err := nats.Connect(url)
+	if err != nil {
+		return nil, err
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = js.DeleteStream(ctx, "BENCHMQTT")
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "BENCHMQTT", Subjects: []string{subject}}); err != nil {
+		nc.Close()
+		return nil, fmt.Errorf("create stream: %w", err)
+	}
+	return func() {
+		_ = js.DeleteStream(context.Background(), "BENCHMQTT")
+		nc.Close()
+	}, nil
+}
+
 // mqttPubSub publishes n messages at qos from one MQTT client to another and
 // returns the receive rate. With capture set (a NATS URL), a stream stores
 // the topic, so every QoS 1 PUBACK waits for the store.
 // It also returns how many messages the broker dropped.
 func mqttPubSub(url string, n, size int, qos byte, capture string) (float64, int64, error) {
-	if capture != "" {
-		nc, err := nats.Connect(capture)
-		if err != nil {
-			return 0, 0, err
-		}
-		defer nc.Close()
-		js, err := jetstream.New(nc)
-		if err != nil {
-			return 0, 0, err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = js.DeleteStream(ctx, "BENCHMQTT")
-		if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "BENCHMQTT", Subjects: []string{"bench.mqtt"}}); err != nil {
-			return 0, 0, fmt.Errorf("create stream: %w", err)
-		}
-		defer func() { _ = js.DeleteStream(context.Background(), "BENCHMQTT") }()
+	release, err := captureMQTT(capture, "bench.mqtt")
+	if err != nil {
+		return 0, 0, err
 	}
+	defer release()
 	connect := func(id string) (mqtt.Client, error) {
 		o := mqtt.NewClientOptions().AddBroker(url).SetClientID(id).SetProtocolVersion(4).
 			SetAutoReconnect(false).SetMaxResumePubInFlight(0)

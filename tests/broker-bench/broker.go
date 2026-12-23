@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -27,6 +28,7 @@ type broker struct {
 	kind     string
 	bin      string
 	dir      string
+	runDir   string // in RAM; removed by stop
 	natsPort int
 	mqttPort int
 	cmd      *exec.Cmd
@@ -59,8 +61,17 @@ func startBroker(kind, bin, parent string) (*broker, error) {
 	switch kind {
 	case KindNATS, KindTedgeBroker:
 		// The same file for both: what the conformance suite gives them
-		conf := fmt.Sprintf("server_name: bench\nlisten: 127.0.0.1:%d\njetstream {\n  store_dir: %q\n}\nmqtt {\n  listen: 127.0.0.1:%d\n}\n",
-			b.natsPort, store, b.mqttPort)
+		extra := ""
+		if kind == KindTedgeBroker && runtime.GOOS == "linux" {
+			// As on a device, where it is in /run
+			run, err := os.MkdirTemp("/dev/shm", "broker-bench-")
+			if err == nil {
+				b.runDir = run
+				extra = fmt.Sprintf("  runtime_dir: %q\n", run)
+			}
+		}
+		conf := fmt.Sprintf("server_name: bench\nlisten: 127.0.0.1:%d\njetstream {\n  store_dir: %q\n%s}\nmqtt {\n  listen: 127.0.0.1:%d\n}\n",
+			b.natsPort, store, extra, b.mqttPort)
 		path := filepath.Join(dir, "broker.conf")
 		if err := os.WriteFile(path, []byte(conf), 0o644); err != nil {
 			return nil, err
@@ -189,6 +200,9 @@ func (b *broker) stop() {
 	}
 	b.cmd = nil
 	b.log.Close()
+	if b.runDir != "" {
+		_ = os.RemoveAll(b.runDir)
+	}
 }
 
 func waitPort(port int, timeout time.Duration) error {

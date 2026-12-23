@@ -18,6 +18,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/thin-edge/thin-edge.io/tests/broker-bench/mqttraw"
 )
 
 type brokerFlag []string
@@ -29,6 +31,7 @@ type options struct {
 	conns, subs                int
 	natsMsgs, jsMsgs, mqttMsgs int
 	qos1Msgs, requests, size   int
+	rawMsgs, rawPubs           int
 	runs                       int
 	settle                     time.Duration
 	only                       map[string]bool
@@ -50,11 +53,13 @@ func main() {
 	flag.IntVar(&o.jsMsgs, "js-msgs", 100_000, "messages per JetStream run")
 	flag.IntVar(&o.mqttMsgs, "mqtt-msgs", 200_000, "messages per MQTT QoS 0 run")
 	flag.IntVar(&o.qos1Msgs, "qos1-msgs", 50_000, "messages per MQTT QoS 1 run")
+	flag.IntVar(&o.rawMsgs, "raw-msgs", 1_000_000, "messages per raw MQTT run (mqttraw)")
+	flag.IntVar(&o.rawPubs, "raw-pubs", 10, "publishers in the raw MQTT runs with many")
 	flag.IntVar(&o.requests, "requests", 20_000, "request/reply round trips")
 	flag.IntVar(&o.size, "size", 128, "payload size in bytes")
 	flag.IntVar(&o.runs, "runs", 3, "runs per throughput figure; the median is reported")
 	flag.DurationVar(&o.settle, "settle", 3*time.Second, "wait after start before measuring idle memory")
-	only := flag.String("only", "", "comma-separated metric groups to run: idle, conns, nats, js, mqtt (default all), or single throughput metrics such as nats_pubsub")
+	only := flag.String("only", "", "comma-separated metric groups to run: idle, conns, nats, js, mqtt, raw (default all), or single throughput metrics such as nats_pubsub")
 	flag.Parse()
 	if len(brokers) == 0 {
 		flag.Usage()
@@ -183,8 +188,28 @@ func measure(kind, bin string, o options) (result, error) {
 		run{"mqtt", "mqtt_qos0", mqttRun(r, "mqtt_qos0", b.mqttURL(), o.mqttMsgs, o.size, 0, ""), o.mqttMsgs},
 		run{"mqtt", "mqtt_qos1", mqttRun(r, "mqtt_qos1", b.mqttURL(), o.qos1Msgs, o.size, 1, ""), o.qos1Msgs},
 	)
+	raw := func(key string, qos byte, pubs int, persistent bool, capture string) run {
+		return run{"raw", key, func() (float64, error) {
+			release, err := captureMQTT(capture, "raw.>")
+			if err != nil {
+				return 0, err
+			}
+			defer release()
+			addr := strings.TrimPrefix(b.mqttURL(), "tcp://")
+			rate, lost, err := mqttraw.Run(addr, o.rawMsgs, o.size, qos, pubs, 1, 1000, persistent)
+			if lost > 0 {
+				r[key+"_lost"] += float64(lost)
+				logf("%s: %d messages did not arrive", key, lost)
+			}
+			return rate, err
+		}, o.rawMsgs}
+	}
+	runs = append(runs,
+		raw("raw_qos0", 0, 1, false, ""), raw("raw_qos0_many", 0, o.rawPubs, false, ""),
+		raw("raw_qos1", 1, 1, false, ""), raw("raw_qos1_many", 1, o.rawPubs, false, ""),
+		raw("raw_qos1_persistent", 1, o.rawPubs, true, ""))
 	if hasNATS(kind) {
-		runs = append(runs,
+		runs = append(runs, raw("raw_qos1_stored", 1, o.rawPubs, false, b.natsURL()),
 			run{"mqtt", "mqtt_qos1_stored", mqttRun(r, "mqtt_qos1_stored", b.mqttURL(), o.qos1Msgs, o.size, 1, b.natsURL()), o.qos1Msgs})
 	}
 	for _, rn := range runs {
@@ -291,6 +316,18 @@ var rows = []struct{ key, title, unit string }{
 	{"mqtt_qos0", "MQTT QoS 0, 1 publisher, 1 subscriber", "msgs/s"},
 	{"mqtt_qos1", "MQTT QoS 1, 1 publisher, 1 subscriber", "msgs/s"},
 	{"mqtt_qos1_stored", "MQTT QoS 1, stored in a stream", "msgs/s"},
+	{"raw_qos0", "MQTT QoS 0, raw client, 1 publisher, 1 subscriber", "msgs/s"},
+	{"raw_qos0_many", "MQTT QoS 0, raw client, 10 publishers, 1 subscriber", "msgs/s"},
+	{"raw_qos1", "MQTT QoS 1, raw client, 1 publisher, 1 subscriber", "msgs/s"},
+	{"raw_qos1_many", "MQTT QoS 1, raw client, 10 publishers, 1 subscriber", "msgs/s"},
+	{"raw_qos1_persistent", "MQTT QoS 1, raw client, 10 publishers, persistent session", "msgs/s"},
+	{"raw_qos1_stored", "MQTT QoS 1, raw client, 10 publishers, stored in a stream", "msgs/s"},
+	{"raw_qos0_lost", "MQTT QoS 0, raw client, 1 publisher: messages dropped (all runs)", ""},
+	{"raw_qos0_many_lost", "MQTT QoS 0, raw client, 10 publishers: messages dropped (all runs)", ""},
+	{"raw_qos1_lost", "MQTT QoS 1, raw client, 1 publisher: messages dropped (all runs)", ""},
+	{"raw_qos1_many_lost", "MQTT QoS 1, raw client, 10 publishers: messages dropped (all runs)", ""},
+	{"raw_qos1_persistent_lost", "MQTT QoS 1, raw client, persistent session: messages dropped (all runs)", ""},
+	{"raw_qos1_stored_lost", "MQTT QoS 1, raw client, stored: messages dropped (all runs)", ""},
 	{"mqtt_qos0_lost", "MQTT QoS 0 messages dropped by the broker (all runs)", ""},
 	{"mqtt_qos1_lost", "MQTT QoS 1 messages dropped by the broker (all runs)", ""},
 	{"nats_pub_cpu", "Broker CPU per message: NATS publish, no subscriber", "µs"},
@@ -299,6 +336,12 @@ var rows = []struct{ key, title, unit string }{
 	{"mqtt_qos0_cpu", "Broker CPU per message: MQTT QoS 0", "µs"},
 	{"mqtt_qos1_cpu", "Broker CPU per message: MQTT QoS 1", "µs"},
 	{"mqtt_qos1_stored_cpu", "Broker CPU per message: MQTT QoS 1, stored", "µs"},
+	{"raw_qos0_cpu", "Broker CPU per message: MQTT QoS 0, raw client", "µs"},
+	{"raw_qos0_many_cpu", "Broker CPU per message: MQTT QoS 0, raw client, 10 publishers", "µs"},
+	{"raw_qos1_cpu", "Broker CPU per message: MQTT QoS 1, raw client", "µs"},
+	{"raw_qos1_many_cpu", "Broker CPU per message: MQTT QoS 1, raw client, 10 publishers", "µs"},
+	{"raw_qos1_persistent_cpu", "Broker CPU per message: MQTT QoS 1, raw client, persistent session", "µs"},
+	{"raw_qos1_stored_cpu", "Broker CPU per message: MQTT QoS 1, raw client, stored", "µs"},
 	{"peak_rss_kib", "Peak RSS during the throughput runs", "MiB"},
 }
 

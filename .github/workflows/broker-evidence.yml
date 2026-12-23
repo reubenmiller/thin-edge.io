@@ -16,6 +16,10 @@ name: broker-evidence
 #   growing (tests/broker-bench/cmd/soak). mosquitto runs it too, as the
 #   reference for memory.
 #
+# - flash wear: what reaches the disk under the steady load of a gateway
+#   (tests/broker-bench/flashwear.sh), which has to stay next to nothing;
+#   mosquitto, which saves every 30 minutes, is the reference.
+#
 # Runs on demand, weekly, and on pushes to spike/** branches (fork runs, as a
 # workflow can only be started by hand once it is on the default branch).
 
@@ -253,6 +257,46 @@ jobs:
           name: bench-${{ matrix.arch }}
           path: ${{ runner.temp }}/bench
           retention-days: 14
+
+  flashwear:
+    name: Flash wear
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: tedge-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/tedge
+      - name: Mosquitto and the load
+        run: |
+          chmod +x "$RUNNER_TEMP/tedge/tedge"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mosquitto
+          sudo systemctl disable --now mosquitto || true
+          # Its AppArmor profile only allows /var/lib/mosquitto
+          sudo aa-teardown 2>/dev/null || true
+          go build -o flashwear ./cmd/flashwear
+      - name: tedge-broker, defaults
+        run: |
+          sudo MAX_KIB_PER_MIN=50 ./flashwear.sh tedge-broker "$RUNNER_TEMP/tedge/tedge" 3m \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: tedge-broker, with the TEDGE stream
+        run: |
+          sudo ./flashwear.sh tedge-broker "$RUNNER_TEMP/tedge/tedge" 3m "broker.stream.enable = true" \
+            | tail -n 1 | sed 's/tedge-broker/tedge-broker, TEDGE stream/' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: mosquitto (reference)
+        run: |
+          sudo ./flashwear.sh mosquitto "$(command -v mosquitto || echo /usr/sbin/mosquitto)" 3m \
+            | tail -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   soak:
     name: Soak (${{ matrix.kind }})

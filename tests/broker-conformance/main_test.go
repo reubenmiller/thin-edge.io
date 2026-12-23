@@ -69,6 +69,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	broker.Stop()
+	os.RemoveAll(runtimeRoot)
 	if code == 0 {
 		os.RemoveAll(dir)
 	} else {

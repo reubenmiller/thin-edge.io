@@ -59,8 +59,26 @@ reports the median.
 | Peak RSS | sampled every 50 ms during the throughput runs |
 | `tedge-run-all` column | `tedge run all` with `broker.enable`: the broker in one process with the agent (no cloud configured), idle |
 
-JetStream stores use each broker's default sync interval (tedge-broker `1s`,
+| MQTT QoS 0 / QoS 1, raw client | 1,000,000 messages with a minimal MQTT client (`mqttraw`), from 1 and from 10 publishers. The Paho client is the limit in the rows above; here it is the broker |
+| ..., persistent session / stored in a stream | as QoS 1 with 10 publishers, for a subscriber with a persistent session, and with a stream capturing the topic |
+
+JetStream stores use each broker's default sync interval (tedge-broker `1m`,
 nats-server `2m`); MQTT on nats-server needs JetStream, so it is on for both.
+
+## Flash wear
+
+`flashwear.sh` runs a broker with its state on a file system of its own, under
+the steady load of a gateway (`cmd/flashwear`: devices publishing QoS 1 to a
+mapper and a bridge with persistent sessions), and reads what reached the block
+device from `/sys/block`. It needs root, as it mounts a loop device:
+
+```sh
+go build -o flashwear ./cmd/flashwear
+sudo ./flashwear.sh tedge-broker /path/to/tedge 2m
+sudo ./flashwear.sh mosquitto /usr/sbin/mosquitto 2m
+```
+
+With `MAX_KIB_PER_MIN` set, it fails if the broker writes more than that.
 
 ## Power cuts
 

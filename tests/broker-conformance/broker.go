@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -197,12 +198,25 @@ persistence_location %s/
 `, mqttPort, strings.TrimSuffix(storeDir, "/"))
 }
 
+// runtimeDir is in RAM and stays the same when the broker is restarted, so that
+// the tests that kill the broker find what it left there
+func (b *Broker) runtimeDir() string {
+	return filepath.Join(runtimeRoot, strings.ReplaceAll(b.Dir, "/", "_"))
+}
+
+// runtimeRoot has the runtimeDir of every broker of this run; TestMain removes it
+var runtimeRoot = fmt.Sprintf("/dev/shm/broker-conformance-%d", os.Getpid())
+
 func (b *Broker) args() ([]string, error) {
 	store := filepath.Join(b.Dir, "store")
 	var conf string
 	switch b.Kind {
 	case KindNATS, KindTedgeBroker:
 		conf = NATSConfig(b.Port, b.MQTTPort, store, b.MQTTExtra) + b.Extra
+		if b.Kind == KindTedgeBroker && runtime.GOOS == "linux" {
+			// As on a device, where it is in /run. nats-server has no such setting.
+			conf = strings.Replace(conf, "jetstream {\n", fmt.Sprintf("jetstream {\n  runtime_dir: %q\n", b.runtimeDir()), 1)
+		}
 	case KindMosquitto:
 		conf = MosquittoConfig(b.MQTTPort, store)
 	case KindMQTTCmd:
