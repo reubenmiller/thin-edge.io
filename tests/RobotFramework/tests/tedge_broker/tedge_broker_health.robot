@@ -64,6 +64,10 @@ tedge-broker is shown as a service of the device in Cumulocity
     Cumulocity.Managed Object Should Have Fragment Values    status\=up    timeout=90
 
 The diag plugin collects the state of a running tedge-broker
+    # The TEDGE stream is off by default: turn it on, so that the plugin has one to list
+    Execute Command    tedge config set broker.stream.enable true
+    Restart Service    tedge-broker
+    Wait Until Keyword Succeeds    30s    2s    Service Health Status Should Be Up    tedge-broker
     # A secret in a setting, which the plugin must not collect
     Execute Command    tedge config set broker.leaf.url nats://leafuser:leafsecret@hub.example.com:7422
     Collect Diagnostics    running
@@ -76,7 +80,7 @@ The diag plugin collects the state of a running tedge-broker
     Diag File Should Contain    running    tedge-broker-health.log    "status":"up"
     Diag File Should Contain    running    tedge-nats-stream-ls.log    TEDGE
     Execute Command    grep -r leafsecret /results/running/09_tedge_broker    exp_exit_code=1
-    [Teardown]    Execute Command    tedge config unset broker.leaf.url
+    [Teardown]    Reset Broker Settings
 
 tedge-broker publishes down when it is stopped
     ${pid}=    Service Should Be Running    tedge-broker
@@ -127,6 +131,12 @@ Use tedge-broker
     # tedge-broker has no mosquitto bridge
     Execute Command    tedge config set mqtt.bridge.built_in true
     Execute Command    tedge broker use tedge-broker
+
+Reset Broker Settings
+    Execute Command    tedge config unset broker.leaf.url
+    Execute Command    tedge config unset broker.stream.enable
+    Restart Service    tedge-broker
+    Wait Until Keyword Succeeds    30s    2s    Service Health Status Should Be Up    tedge-broker
 
 Collect Diagnostics
     [Arguments]    ${name}
