@@ -34,8 +34,10 @@ use std::time::Instant;
 /// Pull requests a consumer queues unless its `max_waiting` says otherwise
 const DEFAULT_MAX_WAITING: usize = super::api::DEFAULT_MAX_WAITING as usize;
 
-/// How often unsaved ack progress of a durable consumer is written
-const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often unsaved ack progress of a durable consumer is written. A crash
+/// delivers the messages acknowledged since again; saving more often would
+/// write to the flash all the time while a consumer is busy.
+const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What is saved of a durable consumer
 #[derive(Serialize, Deserialize)]
@@ -212,11 +214,8 @@ impl Consumer {
         }
         std::fs::create_dir_all(dir).map_err(ApiError::internal)?;
         let json = serde_json::to_vec(&self.saved()).map_err(ApiError::internal)?;
-        tedge_utils::fs::atomically_write_file_sync(
-            dir.join(format!("{}.json", self.name)),
-            json.as_slice(),
-        )
-        .map_err(ApiError::internal)?;
+        crate::files::write_atomically(&dir.join(format!("{}.json", self.name)), &json)
+            .map_err(ApiError::internal)?;
         self.unsaved = false;
         self.last_save = Instant::now();
         Ok(())

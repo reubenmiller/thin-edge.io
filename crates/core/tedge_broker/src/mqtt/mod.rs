@@ -39,6 +39,7 @@ use crate::server::Broker;
 use crate::server::ClientHandle;
 use crate::server::DeliveryLog;
 use crate::server::Outbound;
+use crate::server::ReadSize;
 use crate::server::Subscription;
 use bytes::BufMut;
 use bytes::Bytes;
@@ -89,9 +90,10 @@ use tracing::warn;
 /// dropped, unless `max_queued_messages` is set. mosquitto's default is 1000.
 pub(crate) const SESSION_QUEUE: usize = 10_000;
 
-/// QoS 1 and 2 messages sent to a client and not yet acknowledged, as
-/// mosquitto's `max_inflight_messages`; an MQTT 5 client can ask for fewer
-const MAX_INFLIGHT: usize = 20;
+/// QoS 1 and 2 messages sent to a client and not yet acknowledged; an MQTT 5
+/// client can ask for fewer. mosquitto's `max_inflight_messages` is 20, which
+/// makes a busy subscriber wait for its own acknowledgements.
+const MAX_INFLIGHT: usize = 100;
 
 /// Topic aliases a client may set, and the most the broker sets for a
 /// client, as mosquitto's `max_topic_alias`
@@ -105,12 +107,17 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
+/// Largest packet read from a client before it is let in. A CONNECT has a few
+/// strings and a will payload, of at most 64 KiB each.
+const MAX_CONNECT: usize = 1024 * 1024;
 /// Publish acks from JetStream waiting to be read, per connection
 const STORE_ACK_QUEUE: usize = 65_536;
 
 /// Where retained messages, sessions and the queues of persistent sessions are kept
 pub(crate) struct Persistence {
     pub dir: Utf8PathBuf,
+    /// A directory in RAM where new records stay until the next sync; see [journal]
+    pub recent: Option<Utf8PathBuf>,
     /// `fsync` before acknowledging a publish, as JetStream's `sync_interval: always`
     pub sync_always: bool,
 }
@@ -128,6 +135,8 @@ pub(crate) struct Mqtt {
     max_keepalive: Option<u16>,
     /// Messages queued for a session before new ones are dropped
     session_queue: usize,
+    /// Bytes queued for a session before new messages are dropped
+    session_queue_bytes: usize,
     state_file: Option<Utf8PathBuf>,
     autosave: Duration,
     /// Set when the saved state is out of date
@@ -547,10 +556,25 @@ impl Mqtt {
             .as_ref()
             .and_then(|m| m.max_queued_messages)
             .unwrap_or(SESSION_QUEUE);
+        let session_queue_bytes = broker
+            .config
+            .mqtt
+            .as_ref()
+            .and_then(|m| m.max_queued_bytes)
+            .unwrap_or(usize::MAX);
+        let recent = |name: &str| {
+            persistence
+                .as_ref()
+                .and_then(|p| Some(p.recent.as_ref()?.join(name)))
+        };
         let state_file = persistence.as_ref().map(|p| p.dir.join("mqtt.dat"));
         let (journal, owed) = match &persistence {
             Some(p) => {
-                match Journal::open(&p.dir.join("mqtt-queue"), p.sync_always) {
+                match Journal::open(
+                    &p.dir.join("mqtt-queue"),
+                    recent("mqtt-queue").as_deref(),
+                    p.sync_always,
+                ) {
                     Ok((journal, owed)) => (Some(Arc::new(journal)), owed),
                     Err(e) => {
                         error!("Cannot open the MQTT session queue; queues are kept in memory only: {e}");
@@ -561,11 +585,17 @@ impl Mqtt {
             None => (None, HashMap::new()),
         };
         let retained = match &persistence {
-            Some(p) => RetainedStore::open(&p.dir.join("mqtt-retained"), p.sync_always)
-                .unwrap_or_else(|e| {
-                    error!("Cannot open the retained MQTT messages; saving them periodically instead: {e}");
-                    RetainedStore::default()
-                }),
+            Some(p) => RetainedStore::open(
+                &p.dir.join("mqtt-retained"),
+                recent("mqtt-retained").as_deref(),
+                p.sync_always,
+            )
+            .unwrap_or_else(|e| {
+                error!(
+                    "Cannot open the retained MQTT messages; saving them periodically instead: {e}"
+                );
+                RetainedStore::default()
+            }),
             None => RetainedStore::default(),
         };
         let logs = journal.iter().chain(retained.log()).cloned().collect();
@@ -592,6 +622,7 @@ impl Mqtt {
             max_packet,
             max_keepalive,
             session_queue,
+            session_queue_bytes,
             state_file,
             autosave,
             dirty: AtomicBool::new(false),
@@ -704,7 +735,12 @@ impl Mqtt {
             deny: None,
             expiry: 0,
             persistent,
-            handle: ClientHandle::new(self.broker.next_client_id(), tx, true),
+            handle: ClientHandle::limited(
+                self.broker.next_client_id(),
+                tx,
+                true,
+                self.session_queue_bytes,
+            ),
             rx,
             filters: BTreeMap::new(),
             inflight: BTreeMap::new(),
@@ -740,7 +776,7 @@ impl Mqtt {
                 .collect(),
         };
         let persistent = self.persistent.lock().unwrap();
-        let saved = persistent
+        let mut saved: Vec<SavedSession> = persistent
             .iter()
             .map(|(client_id, (expiry, filters))| SavedSession {
                 client_id: client_id.clone(),
@@ -749,6 +785,8 @@ impl Mqtt {
                 queued: Vec::new(),
             })
             .collect();
+        // The same state is always the same file, which is then not written again
+        saved.sort_by(|a, b| a.client_id.cmp(&b.client_id));
         Snapshot {
             retained,
             sessions: saved,
@@ -760,10 +798,10 @@ impl Mqtt {
         self.dirty.load(Ordering::Relaxed)
     }
 
-    /// Syncs the journals on a timer, off the async runtime
-    async fn sync_journal(&self) {
+    /// Syncs what is at least `age` old in the journals, off the async runtime
+    async fn sync_journal(&self, age: Duration) {
         for log in &self.logs {
-            log.clone().sync().await;
+            log.clone().sync(age).await;
         }
     }
 
@@ -818,7 +856,7 @@ impl Mqtt {
         if self.state_file.is_some() {
             self.save().await;
         }
-        self.sync_journal().await;
+        self.sync_journal(Duration::ZERO).await;
     }
 
     fn mark_dirty(&self) {
@@ -895,7 +933,11 @@ impl Mqtt {
             listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string()),
             if security.tls.is_some() { " (TLS)" } else { "" }
         );
-        let mut autosave = tokio::time::interval(self.autosave);
+        // Records younger than half the interval wait for the next tick, half
+        // an interval later: messages in delivery just now stay off the disk,
+        // and no record waits longer than the interval.
+        let age = self.autosave / 2;
+        let mut autosave = tokio::time::interval(age.max(Duration::from_millis(1)));
         loop {
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
@@ -903,7 +945,7 @@ impl Mqtt {
                     if self.needs_saving() {
                         self.save().await;
                     }
-                    self.sync_journal().await;
+                    self.sync_journal(age).await;
                     continue;
                 }
                 _ = shutdown.cancelled() => return,
@@ -985,7 +1027,8 @@ impl Mqtt {
 
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, async {
             loop {
-                if let Some(packet) = codec::decode(&mut rbuf, self.max_packet, 0)? {
+                if let Some(packet) = codec::decode(&mut rbuf, self.max_packet.min(MAX_CONNECT), 0)?
+                {
                     return Ok(packet);
                 }
                 if reader.read_buf(&mut rbuf).await? == 0 {
@@ -1241,6 +1284,7 @@ impl Mqtt {
     /// Publishes a message of the broker itself, as an MQTT client would:
     /// to MQTT and NATS subscribers and streams, and kept if `retain` is set.
     /// `from` is the broker's own client id for these messages.
+    #[cfg(feature = "service")]
     pub(crate) fn publish_own(
         &self,
         topic: &str,
@@ -1265,6 +1309,7 @@ impl Mqtt {
 
     /// Subscribes the broker itself to an MQTT topic filter: the messages
     /// published on it are sent to `client`
+    #[cfg(feature = "service")]
     pub(crate) fn subscribe_own(
         &self,
         filter: &str,
@@ -1282,6 +1327,7 @@ impl Mqtt {
     }
 
     /// Whether a client, MQTT or NATS, is subscribed to an MQTT topic
+    #[cfg(feature = "service")]
     pub(crate) fn has_subscribers(&self, topic: &str) -> bool {
         topic::topic_to_subject(topic.as_bytes())
             .is_ok_and(|subject| self.broker.has_interest(&subject))
@@ -1289,6 +1335,7 @@ impl Mqtt {
 
     /// The payload retained on an MQTT topic
     #[cfg(test)]
+    #[cfg(feature = "service")]
     pub(crate) fn retained_payload(&self, topic: &str) -> Option<Bytes> {
         let subject = topic::topic_to_subject(topic.as_bytes()).ok()?;
         self.retained
@@ -1300,6 +1347,7 @@ impl Mqtt {
     }
 
     /// The broker that routes the messages of the MQTT clients
+    #[cfg(feature = "service")]
     pub(crate) fn broker(&self) -> &Arc<Broker> {
         &self.broker
     }
@@ -1332,17 +1380,20 @@ impl Mqtt {
         tokio::pin!(deadline);
         let mut commit: Option<tokio::task::JoinHandle<()>> = None;
         let mut committing_below = 0;
+        let mut read_size = ReadSize::default();
 
         loop {
-            if rbuf.capacity() - rbuf.len() < READ_BUFFER / 2 {
-                rbuf.reserve(READ_BUFFER.max(rbuf.len()));
+            if rbuf.capacity() - rbuf.len() < read_size.0 / 2 {
+                rbuf.reserve(read_size.0.max(rbuf.len()));
             }
             let room = session.inflight.len() < session.max_inflight && session.queued.is_empty();
             tokio::select! {
                 read = reader.read_buf(&mut rbuf) => {
-                    if read? == 0 {
+                    let read = read?;
+                    if read == 0 {
                         return Err(MqttError::Io(std::io::ErrorKind::UnexpectedEof.into()));
                     }
+                    read_size.after_read(read);
                     if keep_alive > 0 {
                         deadline.as_mut().reset(Instant::now() + keep_alive_timeout);
                     }
@@ -1377,8 +1428,8 @@ impl Mqtt {
                         writer.write_all(&wbuf).await?;
                         return Ok(closed);
                     }
-                    if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE {
-                        rbuf = BytesMut::with_capacity(READ_BUFFER);
+                    if rbuf.is_empty() && rbuf.capacity() > SHRINK_ABOVE.max(read_size.0) {
+                        rbuf = BytesMut::with_capacity(read_size.0);
                     }
                 }
                 _ = async { commit.as_mut().expect("checked").await }, if commit.is_some() => {
@@ -1392,10 +1443,12 @@ impl Mqtt {
                     }
                 }
                 Some(out) = session.rx.recv(), if room => {
+                    session.handle.received(&out);
                     let now = meta::now_ms();
                     session.deliver(out, &mut wbuf, now);
                     while wbuf.len() < 64 * 1024 && session.inflight.len() < session.max_inflight {
                         let Ok(out) = session.rx.try_recv() else { break };
+                        session.handle.received(&out);
                         session.deliver(out, &mut wbuf, now);
                     }
                     if session.rx.is_empty() {
@@ -2385,6 +2438,7 @@ mod tests {
                 websocket: None,
                 max_keepalive: None,
                 max_queued_messages: None,
+                max_queued_bytes: None,
                 message_log: Some(log_dir.clone()),
             }),
             ..BrokerConfig::default()
@@ -2509,6 +2563,7 @@ mod tests {
                 websocket: None,
                 max_keepalive: None,
                 max_queued_messages: Some(3),
+                max_queued_bytes: None,
                 message_log: None,
             }),
             ..BrokerConfig::default()
@@ -2854,6 +2909,7 @@ mod tests {
             Broker::new(BrokerConfig::default()),
             Some(Persistence {
                 dir: state.to_owned(),
+                recent: Some(state.join("recent")),
                 sync_always: false,
             }),
             Duration::from_secs(1),

@@ -1568,6 +1568,18 @@ define_tedge_config! {
             #[tedge_config(example = "10000", default(value = 10000u32))]
             max_queued_messages: u32,
 
+            /// Bytes queued for an MQTT session, online or offline, before new messages for it are
+            /// dropped (as mosquitto's max_queued_bytes): bounds the memory that a client which is slow,
+            /// or offline for long, can take. 0 means no limit
+            #[tedge_config(example = "1048576", default(value = 16777216u64))]
+            max_queued_bytes: u64,
+
+            /// The largest MQTT packet a client may send; a client that sends a larger one is disconnected.
+            /// Set it on devices with little memory: the broker holds a packet in memory while it receives it.
+            /// The default is the largest packet MQTT allows
+            #[tedge_config(example = "1048576", default(value = 268435455u32))]
+            max_packet_size: u32,
+
             message_log: {
                 /// A directory where tedge-broker records every MQTT message it receives, one JSON line each,
                 /// in the files and format of mosquitto's message logger plugin (mqtt-messages-YYYYMMDD.log),
@@ -1615,7 +1627,8 @@ define_tedge_config! {
             /// Keep the messages on the thin-edge.io topics (mqtt.topic_root) in a JetStream stream named TEDGE,
             /// so `tedge nats replay` can read them back. Created or updated each time tedge-broker starts,
             /// as the tedge-broker service or inside `tedge run all`, unless broker.config_file is set
-            #[tedge_config(example = "true", default(value = true))]
+            #[tedge_config(note = "Off by default, as it writes every message to the disk: on a device with flash storage, that wears it out faster. The MQTT sessions, retained messages and undelivered messages are kept either way.")]
+            #[tedge_config(example = "true", default(value = false))]
             enable: bool,
 
             /// Drop stored messages older than this
@@ -1633,9 +1646,9 @@ define_tedge_config! {
             path: AbsolutePath,
 
             /// How often tedge-broker syncs its store to disk: `always`, before every acknowledgement,
-            /// or at an interval such as `1s`
-            #[tedge_config(note = "An acknowledged message (MQTT PUBACK, JetStream publish ack) always survives a crash of the broker. With `always` it also survives a power cut, at a cost in throughput and flash wear; with an interval, messages acknowledged during the last interval can be lost on a power cut.")]
-            #[tedge_config(example = "always", default(from_str = "1s"))]
+            /// or at an interval such as `1m`
+            #[tedge_config(note = "An acknowledged message (MQTT PUBACK, JetStream publish ack) always survives a crash of the broker. With `always` it also survives a power cut, at a cost in throughput and flash wear; with an interval, messages acknowledged during the last interval can be lost on a power cut. Messages delivered within the interval are not written to the disk at all, if run.path is in RAM (tmpfs).")]
+            #[tedge_config(example = "always", default(from_str = "1m"))]
             sync_interval: SyncInterval,
         },
     },

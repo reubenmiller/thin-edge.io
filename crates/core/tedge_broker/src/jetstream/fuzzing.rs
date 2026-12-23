@@ -57,6 +57,7 @@ impl JetStreamHarness {
             store_dir: dir.to_owned(),
             // Synced in the background, so a fuzz run does not wait for the disk
             sync_interval: Some(Duration::from_secs(3600)),
+            runtime_dir: None,
         };
         let engine = Engine::open(config, router.clone(), Arc::new(RwLock::default()))?;
         Ok(JetStreamHarness { engine, router })

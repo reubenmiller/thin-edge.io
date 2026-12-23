@@ -23,6 +23,8 @@ mod record;
 pub use consumer::ConsumerState;
 pub use consumer::ConsumerStateError;
 
+use crate::files::read_at;
+use crate::files::write_atomically;
 use bytes::Bytes;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
@@ -35,7 +37,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -44,9 +45,6 @@ use tracing::warn;
 
 const SEGMENT_SUFFIX: &str = ".seg";
 const HEAD_FILE: &str = "head.json";
-/// Indexes of segments other than the one being written that are kept in
-/// memory; reading past them loads the next one from disk
-const CACHED_SEGMENTS: usize = 2;
 /// Appends are collected in memory up to this size, then written with one call
 const WRITE_BUFFER: usize = 64 * 1024;
 /// Reads fetch at least this much, so replaying consecutive messages takes
@@ -71,6 +69,9 @@ pub struct StoreConfig {
     pub max_bytes: Option<u64>,
     pub max_age: Option<Duration>,
     pub segment_size: u64,
+    /// Indexes of segments other than the one being written that are kept in
+    /// memory; for others, reading or deleting a message reads its segment
+    pub cached_segments: usize,
     pub sync: SyncPolicy,
 }
 
@@ -81,6 +82,7 @@ impl Default for StoreConfig {
             max_bytes: None,
             max_age: None,
             segment_size: 1024 * 1024,
+            cached_segments: 2,
             sync: SyncPolicy::Interval(Duration::from_secs(1)),
         }
     }
@@ -124,9 +126,6 @@ pub enum StoreError {
         dir: Utf8PathBuf,
         source: serde_json::Error,
     },
-
-    #[error(transparent)]
-    AtomicWrite(#[from] tedge_utils::fs::AtomFileError),
 
     #[error("No sequence numbers left in {dir}")]
     SequencesExhausted { dir: Utf8PathBuf },
@@ -384,6 +383,11 @@ impl StreamStore {
         }
     }
 
+    /// Size of the segment files, including the removed messages still in them
+    pub fn file_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.len).sum()
+    }
+
     /// Changes limits and sync policy, removing messages the new limits exclude
     pub fn reconfigure(&mut self, config: StoreConfig) -> Result<(), StoreError> {
         self.config = config;
@@ -592,10 +596,7 @@ impl StreamStore {
         let mut buf = vec![0u8; want];
         let mut filled = 0;
         while filled < want {
-            match index
-                .file
-                .read_at(&mut buf[filled..], start + filled as u64)
-            {
+            match read_at(&index.file, &mut buf[filled..], start + filled as u64) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -829,7 +830,8 @@ impl StreamStore {
 
     fn write_head(&self, first_seq: u64) -> Result<(), StoreError> {
         let json = serde_json::to_vec(&Head { first_seq }).expect("Head serializes");
-        tedge_utils::fs::atomically_write_file_sync(self.dir.join(HEAD_FILE), json.as_slice())?;
+        let path = self.dir.join(HEAD_FILE);
+        write_atomically(&path, &json).ctx("write", &path)?;
         Ok(())
     }
 
@@ -883,13 +885,15 @@ impl StreamStore {
         // for the disk here would hold up every publish.
         self.flush()?;
         if let (Some(previous), Some(writer)) = (self.segments.last_mut(), self.writer.take()) {
-            previous.index = None;
+            // Its latest messages are likely to be read or deleted next
+            self.cached.push_back(previous.first_seq);
             if self.dirty {
                 self.unsynced.push((previous.path.clone(), writer));
             }
         } else if let Some(previous) = self.segments.last_mut() {
             previous.index = None;
         }
+        self.evict_indexes(self.config.cached_segments);
         let path = self.dir.join(format!("{next_seq:020}{SEGMENT_SUFFIX}"));
         let writer = OpenOptions::new()
             .create_new(true)
@@ -1065,22 +1069,26 @@ impl StreamStore {
             })
     }
 
+    /// Drops the indexes loaded first until at most `keep` are left
+    fn evict_indexes(&mut self, keep: usize) {
+        while self.cached.len() > keep {
+            let evict = self.cached.pop_front();
+            if let Some(s) = self
+                .segments
+                .iter_mut()
+                .find(|s| Some(s.first_seq) == evict)
+            {
+                s.index = None;
+            }
+        }
+    }
+
     fn load_index(&mut self, i: usize) -> Result<(), StoreError> {
         if self.segments[i].index.is_some() {
             return Ok(());
         }
         let first_seq = self.segments[i].first_seq;
-        if self.cached.len() >= CACHED_SEGMENTS {
-            if let Some(evict) = self.cached.pop_front() {
-                let last = self.segments.len() - 1;
-                if let Some(s) = self.segments[..last]
-                    .iter_mut()
-                    .find(|s| s.first_seq == evict)
-                {
-                    s.index = None;
-                }
-            }
-        }
+        self.evict_indexes(self.config.cached_segments.saturating_sub(1));
         let path = self.segments[i].path.clone();
         let scan = scan_segment(&path, false)?;
         self.segments[i].index = Some(SegmentIndex {
@@ -1171,7 +1179,7 @@ fn read_head(dir: &Utf8Path) -> Result<Option<Head>, StoreError> {
 
 /// Makes file creations and removals in `dir` durable
 fn sync_dir(dir: &Utf8Path) -> Result<(), StoreError> {
-    File::open(dir).and_then(|d| d.sync_all()).ctx("sync", dir)
+    crate::files::sync_dir(dir).ctx("sync", dir)
 }
 
 pub fn now_nanos() -> i64 {

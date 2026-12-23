@@ -10,6 +10,17 @@ homepage = { workspace = true }
 repository = { workspace = true }
 
 [features]
+default = ["service"]
+# The thin-edge.io service: tedge.toml, the command line, the health status and
+# the system user. Without it, the crate is the broker alone, which builds and
+# runs on Windows too
+service = [
+    "dep:clap",
+    "dep:mqtt_channel",
+    "dep:tedge_api",
+    "dep:tedge_config",
+    "dep:tedge_utils",
+]
 # Entry points for the fuzz targets in fuzz/; never enabled in tedge itself
 fuzzing = ["tokio/test-util"]
 
@@ -19,14 +30,12 @@ base64 = { workspace = true }
 bcrypt = { workspace = true }
 bytes = { workspace = true }
 camino = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, optional = true }
 crc32fast = { workspace = true }
-# getifaddrs, for mqtt.external.bind.interface
-nix = { workspace = true, features = ["mman", "net"] }
 fastrand = { workspace = true }
 futures-util = { workspace = true }
 httparse = { workspace = true }
-mqtt_channel = { workspace = true }
+mqtt_channel = { workspace = true, optional = true }
 # 64-bit atomics on targets without them, such as armv5te
 portable-atomic = { workspace = true }
 ring = { workspace = true }
@@ -35,9 +44,9 @@ rustls-native-certs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
-tedge_api = { workspace = true }
-tedge_config = { workspace = true }
-tedge_utils = { workspace = true, features = ["timestamp"] }
+tedge_api = { workspace = true, optional = true }
+tedge_config = { workspace = true, optional = true }
+tedge_utils = { workspace = true, optional = true, features = ["timestamp"] }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["formatting", "parsing"] }
 tokio = { workspace = true, features = [
@@ -57,10 +66,17 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 x509-parser = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# getifaddrs (mqtt.external.bind.interface), madvise (pages), statfs (the runtime directory)
+nix = { workspace = true, features = ["fs", "mman", "net"] }
+
 [dev-dependencies]
 pretty_assertions = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Only where the `service` feature builds
 tedge_config = { workspace = true, features = ["test"] }
 
 [lints]

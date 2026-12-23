@@ -24,7 +24,7 @@ pub(crate) struct Retained {
     pub qos: u8,
     /// MQTT 5 properties (headers) and response topic (reply subject)
     pub extra: Option<Box<Extra>>,
-    /// Sequence its record is known by in the log, or 0
+    /// Id of its record in the log, or 0
     seq: u64,
 }
 
@@ -37,8 +37,13 @@ pub(crate) struct RetainedStore {
 
 impl RetainedStore {
     /// Opens the log in `dir` and loads the retained messages from it
-    pub fn open(dir: &Utf8Path, sync_always: bool) -> Result<RetainedStore, StoreError> {
-        let (log, records) = Journal::open_records("retained MQTT messages", dir, sync_always)?;
+    pub fn open(
+        dir: &Utf8Path,
+        recent: Option<&Utf8Path>,
+        sync_always: bool,
+    ) -> Result<RetainedStore, StoreError> {
+        let (log, records) =
+            Journal::open_records("retained MQTT messages", dir, recent, sync_always)?;
         let mut store = RetainedStore {
             log: Some(Arc::new(log)),
             ..RetainedStore::default()
@@ -50,8 +55,9 @@ impl RetainedStore {
             };
             // A crash between writing a record and deleting the one it
             // replaces leaves both: the newer one wins.
-            if let Some(old) = store.messages.insert(record.subject, retained) {
-                store.remove_record(old.seq);
+            let new = retained.seq;
+            if let Some(old) = store.messages.insert(copied(&record.subject), retained) {
+                store.supersede(old.seq, new);
             }
         }
         Ok(store)
@@ -62,25 +68,36 @@ impl RetainedStore {
         self.log.as_ref()
     }
 
-    /// Sets the retained message for a subject; an empty payload clears it
+    /// Sets the retained message for a subject; an empty payload clears it.
+    /// Setting it to what it is already, as services do with their status,
+    /// writes nothing.
     pub fn set(&mut self, subject: Bytes, payload: Bytes, qos: u8, extra: Option<Box<Extra>>) {
-        let old = self.messages.remove(&subject);
-        if !payload.is_empty() {
-            let seq = self.append(&subject, qos, &payload, extra.as_deref());
-            self.messages.insert(
-                subject,
-                Retained {
-                    payload,
-                    qos,
-                    extra,
-                    seq,
-                },
-            );
+        if payload.is_empty() {
+            return self.remove(&subject);
+        }
+        let old = self.messages.get(&subject);
+        if old.is_some_and(|old| old.payload == payload && old.qos == qos && old.extra == extra) {
+            return;
+        }
+        let old = old.map(|old| old.seq);
+        let seq = self.append(&subject, qos, &payload, extra.as_deref());
+        // Kept for long: not as a slice of the buffer it was received in
+        let retained = Retained {
+            payload: copied(&payload),
+            qos,
+            extra,
+            seq,
+        };
+        match self.messages.get_mut(&subject) {
+            Some(message) => *message = retained,
+            None => {
+                self.messages.insert(copied(&subject), retained);
+            }
         }
         // Deleted after the new record is written, so a crash in between
         // keeps one of the two.
         if let Some(old) = old {
-            self.remove_record(old.seq);
+            self.supersede(old, seq);
         }
     }
 
@@ -126,6 +143,19 @@ impl RetainedStore {
         }
     }
 
+    fn supersede(&self, old: u64, new: u64) {
+        if let Some(log) = &self.log {
+            // Without a record of the new message, only the old one can go
+            let result = match new {
+                0 => log.remove(old),
+                _ => log.supersede(old, new),
+            };
+            if let Err(e) = result {
+                error!("Failed to delete a retained MQTT message: {e}");
+            }
+        }
+    }
+
     fn remove_record(&self, seq: u64) {
         if let Some(log) = &self.log {
             if let Err(e) = log.remove(seq) {
@@ -133,6 +163,11 @@ impl RetainedStore {
             }
         }
     }
+}
+
+/// The same bytes in an allocation of their own
+fn copied(bytes: &Bytes) -> Bytes {
+    Bytes::copy_from_slice(bytes)
 }
 
 /// Set in the QoS byte of a record that holds headers and a reply subject
@@ -152,7 +187,7 @@ fn decode(seq: u64, mut record: Bytes) -> Option<Retained> {
         })),
     };
     Some(Retained {
-        payload: record,
+        payload: copied(&record),
         qos: qos & !EXTENDED,
         extra,
         seq,
@@ -182,7 +217,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
         {
-            let mut store = RetainedStore::open(path, false).unwrap();
+            let mut store = RetainedStore::open(path, None, false).unwrap();
             store.set("a".into(), "1".into(), 1, None);
             store.set("b".into(), "2".into(), 0, None);
             let extra = Extra {
@@ -196,7 +231,7 @@ mod tests {
             store.log().unwrap().clone().commit().await;
             // Dropped without a shutdown, as in a crash
         }
-        let store = RetainedStore::open(path, false).unwrap();
+        let store = RetainedStore::open(path, None, false).unwrap();
         assert_eq!(
             contents(&store),
             vec![("a".into(), "4".into(), 0), ("c".into(), "3".into(), 1)]
@@ -213,7 +248,7 @@ mod tests {
     async fn a_long_lived_message_does_not_keep_old_segments() {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
-        let mut store = RetainedStore::open(path, false).unwrap();
+        let mut store = RetainedStore::open(path, None, false).unwrap();
         store.set("config".into(), "kept".into(), 1, None);
         // About 40 MiB of updates to another subject
         let payload = Bytes::from(vec![b'x'; 4096]);
@@ -227,8 +262,43 @@ mod tests {
             .sum();
         assert!(size < 8 * 1024 * 1024, "log is {size} bytes");
         drop(store);
-        let store = RetainedStore::open(path, false).unwrap();
+        let store = RetainedStore::open(path, None, false).unwrap();
         assert_eq!(store.len(), 2);
         assert_eq!(&store.messages[&Bytes::from("config")].payload[..], b"kept");
+    }
+
+    #[tokio::test]
+    async fn setting_the_same_message_again_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8Path::from_path(dir.path()).unwrap();
+        let mut store = RetainedStore::open(path, None, false).unwrap();
+        store.set("health".into(), "up".into(), 1, None);
+        let writes = store.log().unwrap().writes();
+        store.set("health".into(), "up".into(), 1, None);
+        assert_eq!(store.log().unwrap().writes(), writes);
+        store.set("health".into(), "up".into(), 0, None);
+        assert!(store.log().unwrap().writes() > writes);
+    }
+
+    #[tokio::test]
+    async fn a_power_cut_brings_back_the_last_synced_value_rather_than_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8Path::from_path(dir.path()).unwrap();
+        let (disk, recent) = (path.join("disk"), path.join("recent"));
+        let mut store = RetainedStore::open(&disk, Some(&recent), false).unwrap();
+        store.set("twin".into(), "1".into(), 1, None);
+        let log = store.log().unwrap().clone();
+        log.clone().sync(std::time::Duration::ZERO).await;
+        store.set("twin".into(), "2".into(), 1, None);
+        log.commit().await;
+        drop(store);
+        // After a crash, the new value; then the power is cut
+        let store = RetainedStore::open(&disk, Some(&recent), false).unwrap();
+        assert_eq!(contents(&store), vec![("twin".into(), "2".into(), 1)]);
+        store.log().unwrap().clone().commit().await;
+        drop(store);
+        std::fs::remove_dir_all(&recent).unwrap();
+        let store = RetainedStore::open(&disk, Some(&recent), false).unwrap();
+        assert_eq!(contents(&store), vec![("twin".into(), "1".into(), 1)]);
     }
 }

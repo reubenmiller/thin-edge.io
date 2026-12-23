@@ -40,8 +40,11 @@ pub enum ConsumerStateError {
         source: serde_json::Error,
     },
 
-    #[error(transparent)]
-    Write(#[from] tedge_utils::fs::AtomFileError),
+    #[error("Failed to write consumer state {path}: {source}")]
+    Write {
+        path: Utf8PathBuf,
+        source: std::io::Error,
+    },
 }
 
 impl ConsumerState {
@@ -62,8 +65,10 @@ impl ConsumerState {
 
     pub fn save(&self, path: &Utf8Path) -> Result<(), ConsumerStateError> {
         let json = serde_json::to_vec(self).expect("ConsumerState serializes");
-        tedge_utils::fs::atomically_write_file_sync(path, json.as_slice())?;
-        Ok(())
+        crate::files::write_atomically(path, &json).map_err(|source| ConsumerStateError::Write {
+            path: path.to_owned(),
+            source,
+        })
     }
 
     /// Records that a message was handed to the consumer

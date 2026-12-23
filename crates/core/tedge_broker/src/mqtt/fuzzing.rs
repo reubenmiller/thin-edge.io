@@ -151,6 +151,7 @@ pub fn state_file(data: &[u8]) {
 pub(crate) fn start(broker: Arc<Broker>, dir: Option<&Utf8Path>, auth: Authenticator) -> Arc<Mqtt> {
     let persistence = dir.map(|dir| Persistence {
         dir: dir.to_owned(),
+        recent: Some(dir.join("recent")),
         sync_always: false,
     });
     Mqtt::new(broker, persistence, Duration::from_secs(1), None, auth)

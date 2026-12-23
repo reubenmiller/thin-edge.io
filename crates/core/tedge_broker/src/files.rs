@@ -1,0 +1,91 @@
+//! The file operations that differ between platforms
+
+use camino::Utf8Path;
+use std::fs::File;
+use std::io::Result;
+use std::io::Write;
+
+/// Reads at an offset, without moving a shared position that others read from
+#[cfg(unix)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+/// Reads at an offset. It moves the position of `file`, which nothing uses
+#[cfg(windows)]
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
+/// Makes file creations, renames and removals in `dir` durable
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Utf8Path) -> Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Windows cannot sync a directory: NTFS journals changes to it itself
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Utf8Path) -> Result<()> {
+    Ok(())
+}
+
+/// Replaces the content of `path`: after a crash or a power cut, the file has
+/// either the old or the new content
+pub(crate) fn write_atomically(path: &Utf8Path, content: &[u8]) -> Result<()> {
+    // One writer per file, so a fixed name is enough, and a crash leaves at
+    // most one temporary file behind, which the next write replaces
+    let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().unwrap_or("state")));
+    let written = File::create(&tmp).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_data()
+    });
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match path.parent() {
+        Some(dir) if !dir.as_str().is_empty() => sync_dir(dir),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_atomic_write_replaces_the_content_and_leaves_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let path = dir.join("state.json");
+        write_atomically(&path, b"a longer first version").unwrap();
+        write_atomically(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        assert_eq!(dir.read_dir_utf8().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_keeps_the_old_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        // A directory in place of the file cannot be replaced
+        let path = dir.join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("kept"), b"x").unwrap();
+        assert!(write_atomically(&path, b"new").is_err());
+        assert!(path.join("kept").exists());
+        assert_eq!(dir.read_dir_utf8().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reads_at_an_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = File::open(&path).unwrap();
+        let mut buf = [0; 4];
+        assert_eq!(read_at(&file, &mut buf, 3).unwrap(), 4);
+        assert_eq!(&buf, b"3456");
+        assert_eq!(read_at(&file, &mut buf, 8).unwrap(), 2);
+    }
+}

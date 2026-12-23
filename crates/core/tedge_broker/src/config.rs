@@ -4,7 +4,7 @@
 //! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
-//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, and a `websocket` block
+//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`, and a `websocket` block
 //! as the top-level one). Other keys are reported back so the caller can warn
 //! that they are ignored.
 
@@ -80,7 +80,14 @@ pub(crate) struct JetStreamConfig {
     pub store_dir: Utf8PathBuf,
     /// `None` means `fsync` before acknowledging every publish
     pub sync_interval: Option<Duration>,
+    /// A directory in RAM (tmpfs) for records that need not reach the disk
+    /// before the next sync
+    pub runtime_dir: Option<Utf8PathBuf>,
 }
+
+/// As a compromise between flash wear and what a power cut can lose:
+/// nats-server syncs every 2 minutes, mosquitto every 30
+pub(crate) const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Default for JetStreamConfig {
     fn default() -> Self {
@@ -89,7 +96,8 @@ impl Default for JetStreamConfig {
                 .join("tedge-broker")
                 .try_into()
                 .unwrap_or_else(|_| Utf8PathBuf::from("/tmp/tedge-broker")),
-            sync_interval: Some(Duration::from_secs(1)),
+            sync_interval: Some(DEFAULT_SYNC_INTERVAL),
+            runtime_dir: None,
         }
     }
 }
@@ -167,6 +175,9 @@ pub(crate) struct MqttConfig {
     /// Messages queued for a session, online or offline, before new ones are
     /// dropped, as mosquitto's `max_queued_messages`
     pub max_queued_messages: Option<usize>,
+    /// Bytes queued for a session before new messages for it are dropped
+    /// (mosquitto's `max_queued_bytes`); `None` means no limit
+    pub max_queued_bytes: Option<usize>,
     /// A directory to write a record of each received message to, in the format
     /// of mosquitto's message logger plugin (`broker.mqtt.message_log.path`)
     pub message_log: Option<Utf8PathBuf>,
@@ -329,6 +340,7 @@ impl BrokerConfig {
         for (key, value) in entries {
             match key.as_str() {
                 "store_dir" => js.store_dir = scalar(key, value)?.into(),
+                "runtime_dir" => js.runtime_dir = Some(scalar(key, value)?.into()),
                 "sync_interval" | "sync" => {
                     js.sync_interval = parse_sync_interval(scalar(key, value)?)
                         .ok_or_else(|| invalid(key, value))?
@@ -352,6 +364,7 @@ fn read_mqtt(
     let mut websocket = None;
     let mut max_keepalive = None;
     let mut max_queued_messages = None;
+    let mut max_queued_bytes = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -372,6 +385,10 @@ fn read_mqtt(
                 0 => return Err(invalid(key, value)),
                 max => max_queued_messages = Some(max),
             },
+            // As mosquitto, 0 means no limit
+            "max_queued_bytes" => {
+                max_queued_bytes = Some(parse(key, value)?).filter(|max| *max > 0)
+            }
             _ => ignored.push(format!("mqtt.{key}")),
         }
     }
@@ -389,6 +406,7 @@ fn read_mqtt(
         websocket,
         max_keepalive,
         max_queued_messages,
+        max_queued_bytes,
         message_log: None,
     })
 }
@@ -752,6 +770,7 @@ mod tests {
             Some(JetStreamConfig {
                 store_dir: "/tmp/js".into(),
                 sync_interval: None,
+                runtime_dir: None,
             })
         );
         assert_eq!(
@@ -774,6 +793,7 @@ mod tests {
             Some(JetStreamConfig {
                 store_dir: "/data/js".into(),
                 sync_interval: Some(Duration::from_secs(2)),
+                runtime_dir: None,
             })
         );
     }
@@ -785,7 +805,7 @@ mod tests {
         let config: BrokerConfig = "jetstream: enabled".parse().unwrap();
         assert_eq!(
             config.jetstream.map(|js| js.sync_interval),
-            Some(Some(Duration::from_secs(1)))
+            Some(Some(DEFAULT_SYNC_INTERVAL))
         );
     }
 
@@ -816,6 +836,17 @@ mod tests {
         assert!("mqtt { max_queued_messages: 0 }"
             .parse::<BrokerConfig>()
             .is_err());
+    }
+
+    #[test]
+    fn reads_max_queued_bytes() {
+        for (value, want) in [("5000", Some(5000)), ("0", None)] {
+            let config: BrokerConfig =
+                format!("mqtt {{ listen: 127.0.0.1:1883, max_queued_bytes: {value} }}")
+                    .parse()
+                    .unwrap();
+            assert_eq!(config.mqtt.unwrap().max_queued_bytes, want);
+        }
     }
 
     #[test]

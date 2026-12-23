@@ -23,8 +23,13 @@ pub struct SwitchedTo {
     pub group: String,
 }
 
-/// Switches to the user and group of system.toml if running as root
-pub fn switch_to_system_user(config_dir: &Utf8Path) -> anyhow::Result<Option<SwitchedTo>> {
+/// Switches to the user and group of system.toml if running as root. Creates
+/// `runtime_dir` for the user first, as only root can in /run; the broker runs
+/// without it if that fails.
+pub fn switch_to_system_user(
+    config_dir: &Utf8Path,
+    runtime_dir: &Utf8Path,
+) -> anyhow::Result<Option<SwitchedTo>> {
     if !Uid::effective().is_root() {
         return Ok(None);
     }
@@ -35,6 +40,7 @@ pub fn switch_to_system_user(config_dir: &Utf8Path) -> anyhow::Result<Option<Swi
     if uid.is_root() {
         return Ok(None);
     }
+    give_runtime_dir(runtime_dir, uid, gid);
     switch(&system.user, uid, gid)?;
     Ok(Some(SwitchedTo {
         user: system.user,
@@ -56,6 +62,14 @@ fn resolve(user: &str, group: &str) -> anyhow::Result<(Uid, Gid)> {
         })?
         .gid;
     Ok((uid, gid))
+}
+
+fn give_runtime_dir(dir: &Utf8Path, uid: Uid, gid: Gid) {
+    // Only if /run exists, and never through a link to another place
+    let _ = std::fs::create_dir(dir);
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        let _ = nix::unistd::chown(dir.as_std_path(), Some(uid), Some(gid));
+    }
 }
 
 fn switch(user: &str, uid: Uid, gid: Gid) -> anyhow::Result<()> {
@@ -94,7 +108,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(dir.path()).unwrap();
         std::fs::write(dir.join("system.toml"), "user = \"nobody\"\n").unwrap();
-        assert_eq!(switch_to_system_user(dir).unwrap(), None);
+        assert_eq!(
+            switch_to_system_user(dir, "/nonexistent/tedge-broker".into()).unwrap(),
+            None
+        );
     }
 
     #[test]

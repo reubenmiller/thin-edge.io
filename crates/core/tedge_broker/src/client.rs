@@ -122,7 +122,8 @@ pub enum ClientError {
 
     #[error(
         "No stream stores messages on {0}. Messages are kept only on subjects that a JetStream stream \
-captures; create one first, for example: tedge nats stream add TEDGE --subject 'te.>'"
+captures: set broker.stream.enable to true for those under the topic root (te.>), or create a stream, \
+for example: tedge nats stream add APP --subject 'app.>'"
     )]
     NoStream(String),
 

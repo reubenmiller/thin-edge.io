@@ -9,14 +9,32 @@
 //! - retained messages ([super::retained]), with the NATS subject as the
 //!   subject.
 //!
+//! # Sparing the flash
+//!
+//! Nearly every record is short-lived: a queued message is acknowledged within
+//! milliseconds, a retained status is replaced by the next one. Writing them to
+//! the disk only to delete them would wear out the flash of a device for
+//! nothing. So records first go to a second store, in a directory in RAM
+//! (tmpfs, such as /run/tedge-broker), and only those still live after a while
+//! are moved to the store on disk ([Journal::sync]). A crash of the broker loses
+//! nothing, as both stores are read back; a power cut loses at most what was
+//! acknowledged since the last sync, which is what the sync interval promises
+//! anyway. Without a RAM-backed directory, or when every acknowledgement has to
+//! be on disk (`sync_interval: always`), records go to the disk directly.
+//!
+//! A record on disk whose replacement (a newer retained message) is still in RAM
+//! is kept until the replacement is on disk, so that a power cut brings back the
+//! older value rather than none.
+//!
+//! # Compaction
+//!
 //! The store removes a segment only once every record before it is deleted,
 //! so one long-lived record (a message owed to a device that stays offline,
 //! a retained message that never changes) would keep every later segment.
 //! The journal therefore moves its oldest record to the end once the log
-//! spans far more records than are live. A moved record keeps the sequence
-//! it was known by: [Journal::remove] finds it at its new place. Its record
-//! header holds its original order, so records come back in that order
-//! after a restart.
+//! spans far more than is live. A record is known by an id, stored in its
+//! header, that stays the same wherever it is moved to; ids grow, so records
+//! come back in the order they were first written after a restart.
 
 use crate::store::StoreConfig;
 use crate::store::StoreError;
@@ -32,12 +50,23 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::watch;
+use tracing::debug;
 use tracing::error;
+use tracing::warn;
 
-/// Records the log may span beyond twice the live ones before the oldest is
+/// Records a store may span beyond twice the live ones before the oldest is
 /// moved to the end
 const COMPACT_SLACK: u64 = 1024;
+/// Segments of deleted records a store may keep, likewise
+const COMPACT_SEGMENTS: u64 = 4;
+
+/// Segment size of the store in RAM: small, as its files take memory
+const RECENT_SEGMENT: u64 = 128 * 1024;
+/// Live records kept in RAM at most; beyond it, they all go to the disk
+const RECENT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) struct Journal {
     /// What it holds, for log messages
@@ -47,16 +76,33 @@ pub(crate) struct Journal {
     sync_always: bool,
     /// Appends and deletes so far; changed under the lock
     writes: AtomicU64,
-    /// Every write up to this count is on disk
+    /// Those of them that changed the store on disk
+    disk_writes: AtomicU64,
+    /// Every write to the store on disk up to this count is synced
     synced: watch::Sender<u64>,
 }
 
 struct Inner {
-    store: StreamStore,
-    /// Sequence a moved record is known by → where it is now
-    moved_to: HashMap<u64, u64>,
-    /// The reverse of `moved_to`
-    known_as: HashMap<u64, u64>,
+    disk: StreamStore,
+    /// New records, in a RAM-backed directory
+    recent: Option<StreamStore>,
+    /// Record id → where it is now
+    records: HashMap<u64, Place>,
+    next_id: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    /// Sequence in the store on disk
+    Disk(u64),
+    Recent {
+        /// Sequence in the store in RAM
+        seq: u64,
+        /// When it, or the first of the records it replaced since, was written
+        since: Instant,
+        /// The record on disk to delete once this one is on disk
+        replaces: Option<u64>,
+    },
 }
 
 /// A message owed to a session, as stored
@@ -92,36 +138,83 @@ const RETAINED: u8 = 1;
 const EXTENDED: u8 = 2;
 
 impl Journal {
-    /// Opens a journal and returns the records in it, in the order they
-    /// were first written
+    /// Opens a journal and returns the records in it, by id, in the order
+    /// they were first written. `recent` is a RAM-backed directory for new
+    /// records, not used with `sync_always`.
     pub fn open_records(
         name: &'static str,
         dir: &Utf8Path,
+        recent: Option<&Utf8Path>,
         sync_always: bool,
     ) -> Result<(Journal, Vec<StoredMessage>), StoreError> {
-        let config = StoreConfig {
-            // Syncs are run by the owner: before acks, or on a timer.
+        // Syncs are run by the owner: before acks, or on a timer.
+        let disk_config = StoreConfig {
             sync: SyncPolicy::Never,
             ..StoreConfig::default()
         };
-        let mut store = StreamStore::open(dir, config)?;
+        let recent_config = StoreConfig {
+            segment_size: RECENT_SEGMENT,
+            // All of it, as its messages are deleted soon
+            cached_segments: (2 * RECENT_BYTES / RECENT_SEGMENT) as usize,
+            ..disk_config.clone()
+        };
+        let mut disk = StreamStore::open(dir, disk_config)?;
         let mut records = Vec::new();
+        let mut places = HashMap::new();
+        let mut next_id = disk.state().last_seq + 1;
         let mut seq = 0;
-        while let Some(msg) = store.next_from(seq + 1)? {
+        while let Some(mut msg) = disk.next_from(seq + 1)? {
             seq = msg.seq;
+            msg.seq = id_of(&msg);
+            next_id = next_id.max(msg.seq + 1);
+            places.insert(msg.seq, Place::Disk(seq));
             records.push(msg);
         }
-        records.sort_by_key(order);
+        let recent = recent.filter(|_| !sync_always).and_then(|dir| {
+            // What cannot be read back there is lost, but not the rest
+            StreamStore::open(dir, recent_config.clone())
+                .or_else(|e| {
+                    warn!("Discarding the {name} in {dir}: {e}");
+                    let _ = std::fs::remove_dir_all(dir);
+                    StreamStore::open(dir, recent_config.clone())
+                })
+                .inspect_err(|e| warn!("The {name} go to disk directly: {e}"))
+                .ok()
+        });
+        let mut inner = Inner {
+            disk,
+            recent,
+            records: places,
+            next_id,
+        };
+        if let Some(recent) = inner.recent.as_mut() {
+            let mut seq = 0;
+            while let Some(mut msg) = recent.next_from(seq + 1)? {
+                seq = msg.seq;
+                msg.seq = id_of(&msg);
+                if inner.records.contains_key(&msg.seq) {
+                    // The broker stopped while moving it to the disk
+                    recent.delete(seq)?;
+                    continue;
+                }
+                inner.next_id = inner.next_id.max(msg.seq + 1);
+                let place = Place::Recent {
+                    seq,
+                    since: Instant::now(),
+                    replaces: None,
+                };
+                inner.records.insert(msg.seq, place);
+                records.push(msg);
+            }
+        }
+        records.sort_by_key(|r| r.seq);
         Ok((
             Journal {
                 name,
-                inner: Mutex::new(Inner {
-                    store,
-                    moved_to: HashMap::new(),
-                    known_as: HashMap::new(),
-                }),
+                inner: Mutex::new(inner),
                 sync_always,
                 writes: AtomicU64::new(0),
+                disk_writes: AtomicU64::new(0),
                 synced: watch::Sender::new(0),
             },
             records,
@@ -131,9 +224,11 @@ impl Journal {
     /// Opens the session queue and returns the messages still owed, by client id
     pub fn open(
         dir: &Utf8Path,
+        recent: Option<&Utf8Path>,
         sync_always: bool,
     ) -> Result<(Journal, HashMap<String, Vec<Owed>>), StoreError> {
-        let (journal, records) = Journal::open_records("MQTT session queue", dir, sync_always)?;
+        let (journal, records) =
+            Journal::open_records("queued MQTT messages", dir, recent, sync_always)?;
         let mut owed: HashMap<String, Vec<Owed>> = HashMap::new();
         for msg in records {
             let client_id = String::from_utf8_lossy(&msg.subject).into_owned();
@@ -145,16 +240,25 @@ impl Journal {
         Ok((journal, owed))
     }
 
-    /// Appends a record; returns the sequence it is known by
+    /// Appends a record; returns its id
     pub fn append_record(&self, subject: &[u8], record: &[u8]) -> Result<u64, StoreError> {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
         let mut inner = self.inner.lock().unwrap();
-        let seq = inner.store.append(subject, None, record, now)?;
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let place = match inner.append_recent(id, subject, record) {
+            Some(place) => place,
+            None => {
+                let place = Place::Disk(inner.append_disk(id, subject, record)?);
+                self.disk_writes.fetch_add(1, Ordering::AcqRel);
+                place
+            }
+        };
+        inner.records.insert(id, place);
         self.writes.fetch_add(1, Ordering::AcqRel);
-        if let Err(e) = self.compact(&mut inner) {
+        if let Err(e) = self.tidy(&mut inner) {
             error!("Failed to compact the {}: {e}", self.name);
         }
-        Ok(seq)
+        Ok(id)
     }
 
     /// Records a message owed to `client_id`; returns its sequence
@@ -205,72 +309,188 @@ impl Journal {
         self.writes.load(Ordering::Acquire)
     }
 
-    /// Deletes the record known by this sequence
-    pub fn remove(&self, seq: u64) -> Result<(), StoreError> {
+    /// Deletes a record
+    pub fn remove(&self, id: u64) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
-        let at = match inner.moved_to.remove(&seq) {
-            Some(at) => {
-                inner.known_as.remove(&at);
-                at
+        let Some(place) = inner.records.remove(&id) else {
+            return Ok(());
+        };
+        self.writes.fetch_add(1, Ordering::AcqRel);
+        match place {
+            Place::Disk(seq) => self.delete_on_disk(&mut inner, seq),
+            Place::Recent { seq, replaces, .. } => {
+                inner.delete_recent(seq);
+                match replaces.and_then(|old| inner.records.remove(&old)) {
+                    Some(Place::Disk(seq)) => self.delete_on_disk(&mut inner, seq),
+                    _ => Ok(()),
+                }
             }
-            None => seq,
+        }
+    }
+
+    /// Deletes the record `old` in favor of `new`, which was appended after it.
+    /// If only `old` is on disk, that waits until `new` is too.
+    pub fn supersede(&self, old: u64, new: u64) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let Some(from) = inner.records.get(&old).copied() else {
+            return Ok(());
         };
-        if inner.store.delete(at)? {
-            self.writes.fetch_add(1, Ordering::AcqRel);
+        let Some(to) = inner.records.get_mut(&new) else {
+            return Ok(());
+        };
+        if let Place::Recent {
+            since, replaces, ..
+        } = to
+        {
+            match from {
+                Place::Disk(_) => {
+                    *replaces = Some(old);
+                    return Ok(());
+                }
+                Place::Recent {
+                    seq,
+                    since: first,
+                    replaces: older,
+                } => {
+                    // As old as the first change that is not on disk, so that
+                    // a value that keeps changing gets there too
+                    *since = first;
+                    *replaces = older;
+                    inner.records.remove(&old);
+                    inner.delete_recent(seq);
+                    self.writes.fetch_add(1, Ordering::AcqRel);
+                    return Ok(());
+                }
+            }
+        }
+        inner.records.remove(&old);
+        self.writes.fetch_add(1, Ordering::AcqRel);
+        match from {
+            Place::Disk(seq) => self.delete_on_disk(inner, seq),
+            Place::Recent { seq, .. } => {
+                inner.delete_recent(seq);
+                Ok(())
+            }
+        }
+    }
+
+    fn delete_on_disk(&self, inner: &mut Inner, seq: u64) -> Result<(), StoreError> {
+        if inner.disk.delete(seq)? {
+            self.disk_writes.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
 
-    /// Moves the oldest record to the end if the log spans far more records
-    /// than are live
-    fn compact(&self, inner: &mut Inner) -> Result<(), StoreError> {
-        let state = inner.store.state();
-        if state.msgs == 0 || state.last_seq - state.first_seq < 2 * state.msgs + COMPACT_SLACK {
-            return Ok(());
+    /// Keeps the stores small, after an append
+    fn tidy(&self, inner: &mut Inner) -> Result<(), StoreError> {
+        let moved = compact(&mut inner.disk, StoreConfig::default().segment_size)?;
+        for (id, seq) in moved {
+            inner.records.insert(id, Place::Disk(seq));
+            self.disk_writes.fetch_add(2, Ordering::AcqRel);
         }
-        let Some(oldest) = inner.store.next_from(state.first_seq)? else {
+        let Some(recent) = inner.recent.as_mut() else {
             return Ok(());
         };
-        let order = order(&oldest).to_be_bytes();
-        // Timestamps stay in write order: the store assumes they do not go back.
-        let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
-        let at = inner
-            .store
-            .append(&oldest.subject, Some(&order), &oldest.payload, now)?;
-        inner.store.delete(oldest.seq)?;
-        self.writes.fetch_add(2, Ordering::AcqRel);
-        let known_as = inner.known_as.remove(&oldest.seq).unwrap_or(oldest.seq);
-        inner.moved_to.insert(known_as, at);
-        inner.known_as.insert(at, known_as);
+        if recent.state().bytes > RECENT_BYTES {
+            return self.settle(inner, Duration::ZERO);
+        }
+        for (id, moved_to) in compact(recent, RECENT_SEGMENT)? {
+            if let Some(Place::Recent { seq, .. }) = inner.records.get_mut(&id) {
+                *seq = moved_to;
+            }
+        }
         Ok(())
     }
 
-    /// Makes every write so far durable: written to the operating system,
-    /// and with `sync_always` synced to disk. Called before publishers
+    /// Moves the records that have been in RAM for `age` to the disk
+    fn settle(&self, inner: &mut Inner, age: Duration) -> Result<(), StoreError> {
+        let Some(recent) = inner.recent.as_mut() else {
+            return Ok(());
+        };
+        if recent.state().msgs == 0 {
+            return Ok(());
+        }
+        let mut due: Vec<(u64, u64, Option<u64>)> = inner
+            .records
+            .iter()
+            .filter_map(|(id, place)| match place {
+                Place::Recent {
+                    seq,
+                    since,
+                    replaces,
+                } if since.elapsed() >= age => Some((*id, *seq, *replaces)),
+                _ => None,
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        due.sort_unstable();
+        for (id, seq, replaces) in &due {
+            let Some(record) = recent.get(*seq)? else {
+                inner.records.remove(id);
+                continue;
+            };
+            let at = append(&mut inner.disk, *id, &record.subject, &record.payload)?;
+            inner.records.insert(*id, Place::Disk(at));
+            self.disk_writes.fetch_add(1, Ordering::AcqRel);
+            if let Some(Place::Disk(old)) = replaces.and_then(|old| inner.records.remove(&old)) {
+                if inner.disk.delete(old)? {
+                    self.disk_writes.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        // Out of the broker's memory before they leave the other store
+        inner.disk.flush()?;
+        for (_, seq, _) in due {
+            recent.delete(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Writes buffered records out, so that they survive the broker
+    fn flush(&self) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(Err(e)) = inner.recent.as_mut().map(|recent| recent.flush()) {
+            // Such as a full tmpfs. Its records are still in memory.
+            warn!("The {} go to disk directly from now on: {e}", self.name);
+            self.settle(&mut inner, Duration::ZERO)?;
+            inner.recent = None;
+        }
+        inner.disk.flush()
+    }
+
+    /// Makes every write so far survive the broker: written to the operating
+    /// system, and with `sync_always` synced to disk. Called before publishers
     /// are acknowledged. Concurrent commits share one sync: a commit that
     /// finds another one's sync running waits for it instead of starting one.
     pub async fn commit(self: Arc<Self>) {
         if !self.sync_always {
-            if let Err(e) = self.inner.lock().unwrap().store.flush() {
+            if let Err(e) = self.flush() {
                 error!("Failed to write the {}: {e}", self.name);
             }
             return;
         }
-        self.sync().await;
+        self.sync(Duration::ZERO).await;
     }
 
-    /// Syncs every write so far to disk, off the async runtime; also run on
-    /// a timer
-    pub async fn sync(self: Arc<Self>) {
+    /// Makes the writes that are at least `age` old survive a power cut:
+    /// moves them to the disk and syncs it, off the async runtime. Run on a
+    /// timer, and with an age of zero to stop.
+    pub async fn sync(self: Arc<Self>, age: Duration) {
         let mut synced = self.synced.subscribe();
         loop {
             let (target, work) = {
                 let mut inner = self.inner.lock().unwrap();
-                let target = self.writes.load(Ordering::Acquire);
+                if let Err(e) = self.settle(&mut inner, age) {
+                    error!("Failed to write the {} to disk: {e}", self.name);
+                }
+                let target = self.disk_writes.load(Ordering::Acquire);
                 if *synced.borrow_and_update() >= target {
                     return;
                 }
-                (target, inner.store.take_sync_work())
+                (target, inner.disk.take_sync_work())
             };
             match work {
                 Ok(Some(work)) => {
@@ -301,8 +521,74 @@ impl Journal {
     }
 }
 
-/// Where a record belongs in the order records were first written
-fn order(record: &StoredMessage) -> u64 {
+impl Inner {
+    /// Appends to the store in RAM; `None` if there is none (any more)
+    fn append_recent(&mut self, id: u64, subject: &[u8], record: &[u8]) -> Option<Place> {
+        let recent = self.recent.as_mut()?;
+        match append(recent, id, subject, record) {
+            Ok(seq) => Some(Place::Recent {
+                seq,
+                since: Instant::now(),
+                replaces: None,
+            }),
+            Err(e) => {
+                debug!("Writing a record to disk directly: {e}");
+                None
+            }
+        }
+    }
+
+    fn append_disk(&mut self, id: u64, subject: &[u8], record: &[u8]) -> Result<u64, StoreError> {
+        append(&mut self.disk, id, subject, record)
+    }
+
+    /// Deletes a record in RAM. If that fails, the record comes back after a
+    /// crash of the broker, and is delivered a second time
+    fn delete_recent(&mut self, seq: u64) {
+        if let Some(Err(e)) = self.recent.as_mut().map(|recent| recent.delete(seq)) {
+            debug!("Failed to delete a record: {e}");
+        }
+    }
+}
+
+fn append(
+    store: &mut StreamStore,
+    id: u64,
+    subject: &[u8],
+    record: &[u8],
+) -> Result<u64, StoreError> {
+    // Timestamps stay in write order: the store assumes they do not go back.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
+    store.append(subject, Some(&id.to_be_bytes()), record, now)
+}
+
+/// Moves the oldest records to the end while the store spans far more than is
+/// live; returns the ids of those moved, and their new sequences
+fn compact(store: &mut StreamStore, segment: u64) -> Result<Vec<(u64, u64)>, StoreError> {
+    let mut moved = Vec::new();
+    // A few at a time: this runs with each append
+    while moved.len() < 4 {
+        let state = store.state();
+        let sparse = state.last_seq.saturating_sub(state.first_seq)
+            >= 2 * state.msgs + COMPACT_SLACK
+            || store.file_bytes() > 2 * state.bytes + COMPACT_SEGMENTS * segment;
+        if state.msgs == 0 || !sparse {
+            break;
+        }
+        let Some(oldest) = store.next_from(state.first_seq)? else {
+            break;
+        };
+        let id = id_of(&oldest);
+        let at = append(store, id, &oldest.subject, &oldest.payload)?;
+        store.delete(oldest.seq)?;
+        moved.push((id, at));
+    }
+    Ok(moved)
+}
+
+/// The id of a record: in its header, or the sequence it was written with, in
+/// logs of earlier versions
+fn id_of(record: &StoredMessage) -> u64 {
     record
         .headers
         .as_ref()
@@ -373,7 +659,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
         {
-            let (journal, owed) = Journal::open(path, false).unwrap();
+            let (journal, owed) = Journal::open(path, None, false).unwrap();
             assert!(owed.is_empty());
             let a = journal.append(b"dev1", b"cmd/a", b"1", 1, false).unwrap();
             journal.append(b"dev1", b"cmd/b", b"2", 2, true).unwrap();
@@ -382,7 +668,7 @@ mod tests {
             Arc::new(journal).commit().await;
             // Dropped without a sync, as in a crash: written data must be read back.
         }
-        let (_, owed) = Journal::open(path, false).unwrap();
+        let (_, owed) = Journal::open(path, None, false).unwrap();
         assert_eq!(
             owed["dev1"],
             vec![Owed {
@@ -407,7 +693,7 @@ mod tests {
             sub_id: 7,
         };
         {
-            let (journal, _) = Journal::open(path, false).unwrap();
+            let (journal, _) = Journal::open(path, None, false).unwrap();
             journal
                 .append_with(b"dev1", b"cmd/a", b"1", 1, true, &extra)
                 .unwrap();
@@ -426,7 +712,7 @@ mod tests {
                 .unwrap();
             Arc::new(journal).commit().await;
         }
-        let (_, owed) = Journal::open(path, false).unwrap();
+        let (_, owed) = Journal::open(path, None, false).unwrap();
         let owed = &owed["dev1"];
         assert_eq!(
             (owed[0].extra.clone(), owed[0].retain, &owed[0].payload[..]),
@@ -441,7 +727,7 @@ mod tests {
     async fn an_old_record_does_not_keep_later_segments_and_keeps_its_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
-        let (journal, _) = Journal::open(path, false).unwrap();
+        let (journal, _) = Journal::open(path, None, false).unwrap();
         // Owed to a device that stays offline
         let first = journal
             .append(b"dev1", b"cmd/a", b"first", 1, false)
@@ -464,7 +750,7 @@ mod tests {
             .sum();
         assert!(size < 8 * 1024 * 1024, "journal is {size} bytes");
 
-        let (journal, owed) = Journal::open(path, false).unwrap();
+        let (journal, owed) = Journal::open(path, None, false).unwrap();
         let payloads: Vec<_> = owed["dev1"].iter().map(|m| m.payload.clone()).collect();
         assert_eq!(payloads, vec![Bytes::from("first"), Bytes::from("second")]);
         assert!(!owed.contains_key("dev2"));
@@ -472,7 +758,7 @@ mod tests {
         journal.remove(owed["dev1"][0].seq).unwrap();
         journal.remove(owed["dev1"][1].seq).unwrap();
         drop(journal);
-        let (_, owed) = Journal::open(path, false).unwrap();
+        let (_, owed) = Journal::open(path, None, false).unwrap();
         assert!(owed.is_empty());
         let _ = (first, second);
     }
@@ -481,7 +767,7 @@ mod tests {
     async fn a_moved_record_is_removed_by_its_original_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
-        let (journal, _) = Journal::open(path, false).unwrap();
+        let (journal, _) = Journal::open(path, None, false).unwrap();
         let kept = journal.append(b"dev1", b"cmd/a", b"1", 1, false).unwrap();
         for _ in 0..5_000 {
             let seq = journal.append(b"dev2", b"cmd/b", b"x", 1, false).unwrap();
@@ -489,7 +775,7 @@ mod tests {
         }
         journal.remove(kept).unwrap();
         drop(journal);
-        let (_, owed) = Journal::open(path, false).unwrap();
+        let (_, owed) = Journal::open(path, None, false).unwrap();
         assert!(owed.is_empty());
     }
 
@@ -497,7 +783,7 @@ mod tests {
     async fn concurrent_commits_all_wait_for_a_sync_covering_their_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8Path::from_path(dir.path()).unwrap();
-        let (journal, _) = Journal::open(path, true).unwrap();
+        let (journal, _) = Journal::open(path, None, true).unwrap();
         let journal = Arc::new(journal);
         for round in 1..=3u64 {
             journal.append(b"dev1", b"cmd/a", b"1", 1, false).unwrap();
@@ -510,5 +796,178 @@ mod tests {
             assert_eq!(*journal.synced.borrow(), journal.writes());
             assert_eq!(journal.writes(), round);
         }
+    }
+
+    /// A journal with a directory for recent records, both in `dir`
+    fn open_two(dir: &Utf8Path) -> (Arc<Journal>, HashMap<String, Vec<Owed>>) {
+        let (journal, owed) =
+            Journal::open(&dir.join("disk"), Some(&dir.join("recent")), false).unwrap();
+        (Arc::new(journal), owed)
+    }
+
+    /// What a power cut leaves: the RAM-backed directory is gone
+    fn after_power_cut(dir: &Utf8Path) -> HashMap<String, Vec<Owed>> {
+        std::fs::remove_dir_all(dir.join("recent")).unwrap();
+        open_two(dir).1
+    }
+
+    fn size(dir: &Utf8Path) -> u64 {
+        dir.read_dir_utf8()
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn messages_delivered_before_the_sync_never_reach_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        for _ in 0..10_000 {
+            let id = journal.append(b"c", b"t", b"payload", 1, false).unwrap();
+            journal.clone().commit().await;
+            journal.remove(id).unwrap();
+        }
+        journal.clone().sync(Duration::ZERO).await;
+        assert_eq!(size(&dir.join("disk")), 0);
+        assert_eq!(journal.disk_writes.load(Ordering::Relaxed), 0);
+        assert!(size(&dir.join("recent")) < 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_crash_of_the_broker_loses_no_recent_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        journal.append(b"c", b"t", b"on disk", 1, false).unwrap();
+        journal.clone().sync(Duration::ZERO).await;
+        journal.append(b"c", b"t", b"recent", 1, false).unwrap();
+        journal.clone().commit().await;
+        let (journal, owed) = {
+            drop(journal);
+            open_two(dir)
+        };
+        let payloads: Vec<_> = owed["c"].iter().map(|m| m.payload.clone()).collect();
+        assert_eq!(
+            payloads,
+            vec![Bytes::from("on disk"), Bytes::from("recent")]
+        );
+        for m in &owed["c"] {
+            journal.remove(m.seq).unwrap();
+        }
+        drop(journal);
+        assert!(open_two(dir).1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_power_cut_loses_only_what_was_not_due_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        let delivered = journal.append(b"c", b"t", b"1", 1, false).unwrap();
+        journal.append(b"c", b"t", b"2", 1, false).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        journal.remove(delivered).unwrap();
+        journal.append(b"c", b"t", b"3", 1, false).unwrap();
+        journal.clone().sync(Duration::from_millis(40)).await;
+        drop(journal);
+        let owed = after_power_cut(dir);
+        assert_eq!(owed["c"].len(), 1);
+        assert_eq!(&owed["c"][0].payload[..], b"2");
+    }
+
+    #[tokio::test]
+    async fn a_record_moved_twice_or_left_in_both_stores_is_owed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        journal.append(b"c", b"t", b"1", 1, false).unwrap();
+        journal.clone().commit().await;
+        // Killed between writing to the disk and deleting in RAM
+        let copy = dir.join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        for file in dir.join("recent").read_dir_utf8().unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+        journal.clone().sync(Duration::ZERO).await;
+        drop(journal);
+        std::fs::remove_dir_all(dir.join("recent")).unwrap();
+        std::fs::rename(&copy, dir.join("recent")).unwrap();
+        assert_eq!(open_two(dir).1["c"].len(), 1);
+        assert_eq!(after_power_cut(dir)["c"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_record_stays_on_disk_until_its_replacement_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        let mut last = journal.append(b"c", b"t", b"0", 1, false).unwrap();
+        journal.clone().sync(Duration::ZERO).await;
+        let on_disk = size(&dir.join("disk"));
+        for i in 1..=100 {
+            let next = journal
+                .append(b"c", b"t", i.to_string().as_bytes(), 1, false)
+                .unwrap();
+            journal.supersede(last, next).unwrap();
+            last = next;
+        }
+        journal.clone().commit().await;
+        assert_eq!(size(&dir.join("disk")), on_disk, "nothing written so far");
+        assert_eq!(journal.inner.lock().unwrap().records.len(), 2);
+        journal.clone().sync(Duration::ZERO).await;
+        drop(journal);
+        let owed = after_power_cut(dir);
+        assert_eq!(owed["c"].len(), 1);
+        assert_eq!(&owed["c"][0].payload[..], b"100");
+    }
+
+    #[tokio::test]
+    async fn a_record_that_keeps_changing_still_reaches_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        let mut last = journal.append(b"c", b"t", b"0", 1, false).unwrap();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let next = journal.append(b"c", b"t", b"new", 1, false).unwrap();
+            journal.supersede(last, next).unwrap();
+            last = next;
+        }
+        journal.clone().sync(Duration::from_millis(80)).await;
+        drop(journal);
+        assert_eq!(&after_power_cut(dir)["c"][0].payload[..], b"new");
+    }
+
+    #[tokio::test]
+    async fn the_store_in_ram_stays_small_whatever_is_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        let payload = vec![b'x'; 16 * 1024];
+        // One message that stays, among 32 MiB that do not
+        journal
+            .append(b"offline", b"t", b"first", 1, false)
+            .unwrap();
+        for _ in 0..2_000 {
+            let id = journal.append(b"c", b"t", &payload, 1, false).unwrap();
+            journal.remove(id).unwrap();
+        }
+        journal.clone().commit().await;
+        assert!(size(&dir.join("recent")) < 1024 * 1024);
+        assert_eq!(journal.disk_writes.load(Ordering::Relaxed), 0);
+        // 16 MiB owed to a device that is offline
+        for _ in 0..1_000 {
+            journal
+                .append(b"offline", b"t", &payload, 1, false)
+                .unwrap();
+        }
+        journal.clone().commit().await;
+        assert!(size(&dir.join("recent")) < 2 * RECENT_BYTES);
+        drop(journal);
+        let owed = open_two(dir).1;
+        assert_eq!(owed["offline"].len(), 1_001);
+        assert_eq!(&owed["offline"][0].payload[..], b"first");
     }
 }

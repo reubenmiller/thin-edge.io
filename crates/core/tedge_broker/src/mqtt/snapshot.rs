@@ -9,7 +9,6 @@ use bytes::Buf;
 use bytes::BufMut;
 use bytes::Bytes;
 use camino::Utf8Path;
-use std::io::Write;
 
 const MAGIC: &[u8] = b"TEDGE-MQTT-1\n";
 
@@ -151,17 +150,15 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    /// Writes the snapshot to `path` atomically and syncs it
+    /// Writes the snapshot to `path` atomically and syncs it, unless the file
+    /// has that content already: a session that subscribes again to what it
+    /// was subscribed to, on every reconnect, costs no write
     pub fn save(&self, path: &Utf8Path) -> Result<(), SnapshotError> {
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&self.encode())?;
-        file.sync_data()?;
-        std::fs::rename(&tmp, path)?;
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
+        let content = self.encode();
+        if std::fs::read(path).is_ok_and(|saved| saved == content) {
+            return Ok(());
         }
-        Ok(())
+        Ok(crate::files::write_atomically(path, &content)?)
     }
 
     /// Reads the snapshot at `path`; a missing file is an empty snapshot

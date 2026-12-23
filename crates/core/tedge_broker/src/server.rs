@@ -31,6 +31,7 @@ use portable_atomic::AtomicU64;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -237,10 +238,24 @@ pub(crate) struct ClientHandle {
     /// Dropping messages for a full queue; set from the first drop until a
     /// message fits again, so that each episode is logged once
     dropping: AtomicBool,
+    /// Bytes this client's queue takes at most; counted only if limited
+    max_queued_bytes: usize,
+    queued_bytes: AtomicUsize,
 }
 
 impl ClientHandle {
     pub(crate) fn new(id: u64, tx: mpsc::Sender<Outbound>, drop_when_full: bool) -> Arc<Self> {
+        ClientHandle::limited(id, tx, drop_when_full, usize::MAX)
+    }
+
+    /// A client whose queue is also full once it holds `max_queued_bytes`.
+    /// Its receiver has to report each message with [Self::received].
+    pub(crate) fn limited(
+        id: u64,
+        tx: mpsc::Sender<Outbound>,
+        drop_when_full: bool,
+        max_queued_bytes: usize,
+    ) -> Arc<Self> {
         Arc::new(ClientHandle {
             id,
             tx,
@@ -250,7 +265,69 @@ impl ClientHandle {
             backpressure: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
+            max_queued_bytes,
+            queued_bytes: AtomicUsize::new(0),
         })
+    }
+
+    /// Queues a message, if there is room for it
+    fn try_send(&self, out: Outbound) -> Result<(), mpsc::error::TrySendError<Outbound>> {
+        if self.max_queued_bytes == usize::MAX {
+            return self.tx.try_send(out);
+        }
+        let size = out.size();
+        if !self.has_room(size) {
+            return Err(mpsc::error::TrySendError::Full(out));
+        }
+        self.queued_bytes.fetch_add(size, Ordering::Relaxed);
+        self.tx.try_send(out).inspect_err(|_| {
+            self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+        })
+    }
+
+    /// Whether a message of this size fits. One always fits an empty queue,
+    /// however large it is.
+    fn has_room(&self, size: usize) -> bool {
+        match self.queued_bytes.load(Ordering::Relaxed) {
+            0 => true,
+            queued => queued.saturating_add(size) <= self.max_queued_bytes,
+        }
+    }
+
+    /// Whether a message would be dropped now, because the queue is full and
+    /// no publisher waits for it
+    fn drops(&self, msg: &Message) -> bool {
+        self.drop_when_full
+            && !self.backpressure.load(Ordering::Relaxed)
+            && (self.tx.capacity() == 0
+                || (self.max_queued_bytes != usize::MAX && !self.has_room(queued_size(msg))))
+    }
+
+    /// Logs that messages are being dropped, once until there is room again
+    fn report_dropping(&self) {
+        if !self.dropping.swap(true, Ordering::Relaxed) {
+            warn!(
+                "Queue of client {} is full ({} messages); dropping new messages for it \
+                 until it has room (see max_queued_messages and max_queued_bytes)",
+                self.id,
+                queued(self)
+            );
+        }
+    }
+
+    /// Whether messages pile up in the queue of a client that is offline or
+    /// cannot keep up
+    fn keeps_long(&self) -> bool {
+        self.max_queued_bytes != usize::MAX
+            && !self.backpressure.load(Ordering::Relaxed)
+            && queued(self) >= COMPACT_BACKLOG
+    }
+
+    /// A message was taken out of the queue
+    pub(crate) fn received(&self, out: &Outbound) {
+        if self.max_queued_bytes != usize::MAX {
+            self.queued_bytes.fetch_sub(out.size(), Ordering::Relaxed);
+        }
     }
 
     /// Makes publishers wait for room in this client's queue (on), or drop
@@ -307,17 +384,28 @@ impl Held {
     async fn wait(mut self) {
         let client = self.client.clone();
         let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
+        let size = self.out.as_ref().map_or(0, |out| out.size());
         loop {
+            if !client.has_room(size)
+                && client.backpressure.load(Ordering::Relaxed)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                continue;
+            }
             match tokio::time::timeout(Duration::from_millis(100), client.tx.reserve()).await {
-                Ok(Ok(permit)) => {
+                Ok(Ok(permit)) if client.has_room(size) => {
                     if let Some(out) = self.out.take() {
+                        if client.max_queued_bytes != usize::MAX {
+                            client.queued_bytes.fetch_add(size, Ordering::Relaxed);
+                        }
                         permit.send(out);
                     }
                     return;
                 }
                 Ok(Err(_)) => return,
-                Err(_) if !client.backpressure.load(Ordering::Relaxed) => break,
-                Err(_) if tokio::time::Instant::now() >= deadline => {
+                _ if !client.backpressure.load(Ordering::Relaxed) => break,
+                _ if tokio::time::Instant::now() >= deadline => {
                     warn!(
                         "Client {} made no room for {BACKPRESSURE_TIMEOUT:?}; dropping its messages until it catches up",
                         client.id
@@ -325,11 +413,11 @@ impl Held {
                     client.lagging.store(true, Ordering::Relaxed);
                     break;
                 }
-                Err(_) => {}
+                _ => {}
             }
         }
         if let Some(out) = self.out.take() {
-            match client.tx.try_send(out) {
+            match client.try_send(out) {
                 Ok(()) => {}
                 Err(e) => {
                     debug!("Queue of client {} is full; dropping a message", client.id);
@@ -397,6 +485,33 @@ impl Drop for Held {
     }
 }
 
+/// Messages queued for an MQTT session that is offline from which further ones
+/// are copied out of the buffer they were read into. A message is a slice of
+/// that buffer and keeps all of it, up to [MAX_READ], in memory.
+const COMPACT_BACKLOG: usize = 64;
+
+/// A copy of a message that takes only the memory it needs
+fn compacted(msg: &Message) -> Message {
+    let reply = msg.reply.as_ref().map_or(0, |r| r.len());
+    let headers = msg.headers.as_ref().map_or(0, |h| h.len());
+    let mut all = BytesMut::with_capacity(msg.subject.len() + reply + headers + msg.payload.len());
+    let mut copy = |part: &Bytes| {
+        all.extend_from_slice(part);
+        all.split().freeze()
+    };
+    Message {
+        subject: copy(&msg.subject),
+        reply: msg.reply.as_ref().map(&mut copy),
+        headers: msg.headers.as_ref().map(&mut copy),
+        payload: copy(&msg.payload),
+    }
+}
+
+/// About how much memory a message takes while it is queued
+fn queued_size(msg: &Message) -> usize {
+    msg.subject.len() + msg.payload.len() + msg.headers.as_ref().map_or(0, |h| h.len()) + 128
+}
+
 pub(crate) struct Outbound {
     pub(crate) msg: Arc<Message>,
     sid: Bytes,
@@ -408,6 +523,10 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
+    fn size(&self) -> usize {
+        queued_size(&self.msg)
+    }
+
     /// The sid of the subscription the message was delivered to
     pub(crate) fn sid(&self) -> &Bytes {
         &self.sid
@@ -1007,12 +1126,21 @@ impl Broker {
             }
         }
         let qos = qos.min(sub.qos);
+        // A client offline for long: nothing is recorded for a full queue,
+        // rather than recorded and deleted again with every message
+        if sub.log.is_some() && sub.client.drops(msg) {
+            sub.client.report_dropping();
+            return false;
+        }
         let seq = match &sub.log {
             Some(log) if qos > 0 => log.record(msg, qos).unwrap_or(0),
             _ => 0,
         };
         let out = Outbound {
-            msg: msg.clone(),
+            msg: match sub.client.keeps_long() {
+                true => Arc::new(compacted(msg)),
+                false => msg.clone(),
+            },
             sid: sub.sid.clone(),
             qos,
             seq,
@@ -1033,7 +1161,7 @@ impl Broker {
             }
             blocked => blocked,
         };
-        match sub.client.tx.try_send(out) {
+        match sub.client.try_send(out) {
             Ok(()) => {
                 if sub.client.dropping.load(Ordering::Relaxed) {
                     sub.client.dropping.store(false, Ordering::Relaxed);
@@ -1051,14 +1179,7 @@ impl Broker {
                 true
             }
             Err(mpsc::error::TrySendError::Full(_)) if sub.client.drop_when_full => {
-                if !sub.client.dropping.swap(true, Ordering::Relaxed) {
-                    warn!(
-                        "Queue of client {} is full ({} messages); dropping new messages for it \
-                         until it has room (see max_queued_messages)",
-                        sub.client.id,
-                        sub.client.tx.max_capacity()
-                    );
-                }
+                sub.client.report_dropping();
                 forget();
                 false
             }
@@ -1102,7 +1223,7 @@ impl Broker {
             blocked.push(hold(out));
             return true;
         }
-        match client.tx.try_send(out) {
+        match client.try_send(out) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(out)) => {
                 blocked.push(hold(out));
@@ -1572,7 +1693,7 @@ impl Connection {
 
 /// How much a connection reads at a time
 #[derive(Debug, PartialEq, Eq)]
-struct ReadSize(usize);
+pub(crate) struct ReadSize(pub(crate) usize);
 
 impl Default for ReadSize {
     fn default() -> Self {
@@ -1583,7 +1704,7 @@ impl Default for ReadSize {
 impl ReadSize {
     /// Doubles after a read that filled the buffer, halves after one that
     /// used less than half of it
-    fn after_read(&mut self, read: usize) {
+    pub(crate) fn after_read(&mut self, read: usize) {
         if read >= self.0 {
             self.0 = (self.0 * 2).min(MAX_READ);
         } else if read < self.0 / 2 {
@@ -1625,6 +1746,58 @@ mod tests {
 
         sub.expect("MSG te.main.m 1 2").await;
         sub.expect("42").await;
+    }
+
+    #[test]
+    fn a_queue_is_full_once_it_holds_its_bytes() {
+        let (tx, mut rx) = mpsc::channel(10);
+        let client = ClientHandle::limited(1, tx, true, 1000);
+        let out = |size: usize| Outbound {
+            msg: Arc::new(Message {
+                subject: Bytes::from_static(b"a"),
+                reply: None,
+                headers: None,
+                payload: Bytes::from(vec![0; size]),
+            }),
+            sid: Bytes::new(),
+            qos: 1,
+            seq: 0,
+        };
+        // Whatever its size, a message fits an empty queue
+        assert!(client.try_send(out(5000)).is_ok());
+        assert!(client.try_send(out(1)).is_err());
+        client.received(&rx.try_recv().unwrap());
+
+        assert!(client.try_send(out(300)).is_ok());
+        assert!(client.try_send(out(300)).is_ok());
+        assert!(client.try_send(out(300)).is_err());
+        client.received(&rx.try_recv().unwrap());
+        assert!(client.try_send(out(300)).is_ok());
+
+        // Nothing is lost count of
+        while let Ok(out) = rx.try_recv() {
+            client.received(&out);
+        }
+        assert_eq!(client.queued_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_compacted_message_is_the_same_message() {
+        let read = Bytes::from(vec![b'x'; MAX_READ]);
+        let msg = Message {
+            subject: read.slice(0..3),
+            reply: Some(read.slice(3..5)),
+            headers: None,
+            payload: read.slice(5..10),
+        };
+        let copy = compacted(&msg);
+        assert_eq!(copy.subject, msg.subject);
+        assert_eq!(copy.reply, msg.reply);
+        assert_eq!(copy.headers, None);
+        assert_eq!(copy.payload, msg.payload);
+        // and does not share the buffer
+        drop(msg);
+        assert!(read.is_unique());
     }
 
     #[tokio::test]

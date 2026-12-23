@@ -106,11 +106,17 @@ message that never changes) would keep all later segments. Both logs
 therefore move their oldest record to the end once they span more than
 twice the live records plus 1,024; moved records keep their original order.
 
-Without `sync_interval: always`, "stored" means written to the operating
-system, which survives a crash of the broker but not a power cut. With it,
-the broker syncs to disk before acknowledging.
+Without `sync_interval: always`, "stored" survives a crash of the broker but
+not a power cut. With it, the broker syncs to disk before acknowledging.
 
-Each session queues up to 10,000 messages and keeps up to 20 QoS 1/2
+To spare flash storage, both logs have two tiers: a new record goes to a
+directory in RAM (`runtime_dir`, `/run/tedge-broker` for the service), and only
+what is still live after half the sync interval moves to `store_dir`, which is
+then synced. Messages delivered before that never reach the disk. A crash loses
+nothing, a power cut what is younger than the interval. Without a tmpfs, or
+with `sync_interval: always`, records go straight to `store_dir`.
+
+Each session queues up to 10,000 messages and keeps up to 100 QoS 1/2
 messages in flight. When the queue of a connected client is full, the
 publishing connection (MQTT or NATS) stops reading until there is room, so
 the publisher slows down instead of losing messages; its PUBACKs wait too.
@@ -142,13 +148,28 @@ with `broker.enable` (see below), including the TEDGE stream and the external
 listener. SIGTERM, SIGINT and SIGQUIT stop it and save its state; SIGHUP reloads
 the log levels from `system.toml`.
 
+## Portability
+
+Without its default `service` feature, the crate is the broker alone, with no
+dependency on the rest of thin-edge.io or on Unix. It builds for Windows, where
+CI runs its unit tests, and `examples/broker.rs` runs it:
+
+```sh
+cargo run -p tedge_broker --no-default-features --example broker -- -c broker.conf
+```
+
+`service` adds what `tedge-broker` and `tedge run all` need: tedge.toml, health
+messages, signals and the switch to the `tedge` user.
+
+## Running as tedge-broker
+
 The binary can also run as `tedge-broker` through a symlink to `tedge`.
 
 Any NATS client works against it, for example `nats sub '>'` and `nats pub te.demo hello` with the `nats` CLI.
 
 Configuration file keys that are read: `listen`, `host`, `port`, `server_name`,
-`max_payload`, in a `jetstream { }` block `store_dir` and `sync_interval`
-(`always`, or a duration such as `1s`; default `1s`), and in an `mqtt { }` block
+`max_payload`, in a `jetstream { }` block `store_dir`, `runtime_dir` and `sync_interval`
+(`always`, or a duration such as `1m`; default `1m`), and in an `mqtt { }` block
 `listen`, `host`, `port` (default 1883), `tls` and `authorization`. MQTT is off
 without an `mqtt` block. Top level `tls`, `authorization` and `no_auth_user` are
 described below. Other keys are logged and ignored.
@@ -196,7 +217,7 @@ mappers, configured from `tedge.toml` (or `TEDGE_BROKER_*` variables):
 | `broker.nats.bind.port` | `4222` | NATS port |
 | `broker.state.path` | `/var/tedge/broker` | Streams, MQTT sessions and retained messages |
 | `broker.config_file` | none | A nats-server style file, used instead of the settings above |
-| `broker.stream.enable` | `true` | Keep the messages on `mqtt.topic_root` (`te.>`) in the TEDGE stream, for `tedge nats replay` |
+| `broker.stream.enable` | `false` | Keep the messages on `mqtt.topic_root` (`te.>`) in the TEDGE stream, for `tedge nats replay` |
 | `broker.stream.max_age` | `7d` | Drop stored messages older than this |
 | `broker.stream.max_bytes` | `67108864` | Drop the oldest stored messages beyond this size |
 
@@ -228,7 +249,7 @@ MQTT packets can be as large as the protocol allows (256 MiB), as with
 mosquitto. A topic level that is exactly `*` or `>` is refused, as it would be a
 NATS wildcard.
 
-The TEDGE stream is created, or updated to the current limits, each time
+With `broker.stream.enable`, the TEDGE stream is created, or updated to the current limits, each time
 `tedge run all` starts the broker; with `broker.config_file` the file's owner
 manages the streams. Messages published over MQTT are stored too. Empty MQTT
 topic levels become the token `/`, so `te/device/child1///m/env` is stored as

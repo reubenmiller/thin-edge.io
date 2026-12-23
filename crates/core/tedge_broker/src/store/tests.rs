@@ -282,7 +282,10 @@ fn reading_old_segments_keeps_only_a_few_indexes_in_memory() {
     }
     assert_eq!(payloads(&mut store).len(), 300);
     let loaded = store.segments.iter().filter(|s| s.index.is_some()).count();
-    assert!(loaded <= CACHED_SEGMENTS + 1, "{loaded} indexes loaded");
+    assert!(
+        loaded <= StoreConfig::default().cached_segments + 1,
+        "{loaded} indexes loaded"
+    );
 }
 
 #[test]

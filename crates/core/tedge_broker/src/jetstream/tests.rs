@@ -38,6 +38,7 @@ impl TestEngine {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = JetStreamConfig {
+            runtime_dir: None,
             store_dir: Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap(),
             sync_interval: None,
         };
@@ -1497,6 +1498,7 @@ fn direct_get_without_headers_sends_the_payload_alone() {
 fn source_positions_are_saved_only_once_their_messages_are_synced() {
     let dir = tempfile::tempdir().unwrap();
     let config = JetStreamConfig {
+        runtime_dir: None,
         store_dir: Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap(),
         sync_interval: Some(Duration::from_secs(3600)),
     };

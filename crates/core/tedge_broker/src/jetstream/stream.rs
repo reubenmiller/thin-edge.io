@@ -1454,7 +1454,7 @@ fn save_json<T: Serialize>(path: &Utf8Path, value: &T) -> Result<(), ApiError> {
         std::fs::create_dir_all(parent).map_err(ApiError::internal)?;
     }
     let json = serde_json::to_vec_pretty(value).map_err(ApiError::internal)?;
-    tedge_utils::fs::atomically_write_file_sync(path, json.as_slice()).map_err(ApiError::internal)
+    crate::files::write_atomically(path, &json).map_err(ApiError::internal)
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Utf8Path) -> Result<T, ApiError> {
