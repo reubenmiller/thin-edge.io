@@ -110,9 +110,10 @@ NATS_URL=nats://127.0.0.1:34222 tedge nats stream ls
 
 | Limit | Value |
 |---|---|
-| MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`; see `max_payload` for a [configuration file](configuration.md#config-file)) |
+| MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`, where `broker.mqtt.max_packet_size` lowers it; see `max_payload` for a [configuration file](configuration.md#config-file)) |
 | Messages queued per MQTT session | 10,000, set with `broker.mqtt.max_queued_messages` (`max_queued_messages` in the `mqtt` block of a configuration file) |
-| QoS 1 and 2 messages in flight per MQTT client | 20, or fewer if an MQTT 5 client asks for fewer |
+| Bytes queued per MQTT session | 16 MiB, set with `broker.mqtt.max_queued_bytes` (`max_queued_bytes` in the `mqtt` block); one message always fits |
+| QoS 1 and 2 messages in flight per MQTT client | 100, or fewer if an MQTT 5 client asks for fewer |
 | MQTT 5 topic aliases | 10 per client, in each direction |
 | Open files (systemd and other init definitions) | 65,536, one per client connection |
 

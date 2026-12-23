@@ -97,13 +97,30 @@ for example `broker.mqtt.websocket.cert_file`.
 | Setting | Default | Description |
 |---|---|---|
 | `broker.state.path` | `/var/tedge/broker` | Directory of the streams, MQTT sessions and retained messages |
-| `broker.state.sync_interval` | `1s` | When stored messages are synced to disk: `always` (before each acknowledgement, so they survive a power cut) or an interval. See [persistence](persistence.md#crashes-and-power-cuts) |
-| `broker.stream.enable` | `true` | Keep every message on the %%te%% topics (`mqtt.topic_root`, `te`) in a stream named `TEDGE` |
+| `broker.state.sync_interval` | `1m` | When stored messages are synced to disk: `always` (before each acknowledgement, so they survive a power cut) or an interval. See [persistence](persistence.md#crashes-and-power-cuts) |
+| `broker.stream.enable` | `false` | Keep every message on the %%te%% topics (`mqtt.topic_root`, `te`) in a stream named `TEDGE`, on the disk. See [flash wear](persistence.md#flash-wear) |
 | `broker.stream.max_age` | `7d` | Drop messages of the `TEDGE` stream older than this |
 | `broker.stream.max_bytes` | `67108864` (64 MiB) | Drop the oldest messages of the `TEDGE` stream beyond this size |
 
-The `TEDGE` stream is created, or updated to these limits, each time the broker starts.
+When enabled, the `TEDGE` stream is created, or updated to these limits, each time the broker starts.
 See [persistence and durability](persistence.md) for what is stored, and when it reaches the disk.
+
+### Memory
+
+| Setting | Default | Description |
+|---|---|---|
+| `broker.mqtt.max_queued_messages` | `10000` | Messages queued for an MQTT session before new ones for it are dropped |
+| `broker.mqtt.max_queued_bytes` | `16777216` (16 MiB) | Bytes queued for an MQTT session before new messages for it are dropped; `0` for no limit |
+| `broker.mqtt.max_packet_size` | `268435455` (256 MiB) | Largest MQTT packet a client may send. The broker holds a packet in memory while it receives it, so lower this on a device with little memory |
+
+The process can take up to about twice `broker.mqtt.max_queued_bytes` for a session with a full queue,
+and keeps that memory for later messages once the queue is empty.
+On a device with 64 MiB of memory or less, lower the limits, for example:
+
+```sh
+sudo tedge config set broker.mqtt.max_queued_bytes 2097152
+sudo tedge config set broker.mqtt.max_packet_size 1048576
+```
 
 ### Other settings
 
@@ -143,7 +160,7 @@ mqtt {
 
 jetstream {
   store_dir: "/var/tedge/broker"
-  sync_interval: 1s
+  sync_interval: 1m
 }
 ```
 
@@ -166,8 +183,8 @@ The keys that are read are:
 | `server_name`, `max_payload` | As in nats-server |
 | `tls`, `authorization`, `no_auth_user` | TLS, users and permissions of the NATS listener, and of the MQTT listener unless its block has its own |
 | `accounts`, `system_account`, `operator`, `resolver`, `resolver_preload` | Accounts and operator mode (JWTs), as in nats-server |
-| `jetstream { store_dir, sync_interval, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1s` (the default); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
-| `mqtt { listen, host, port, tls, authorization, max_keepalive, websocket }` | MQTT listener (port 1883 by default) |
+| `jetstream { store_dir, sync_interval, runtime_dir, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1m` (the default); `runtime_dir` is a directory in RAM for [messages not synced yet](persistence.md#flash-wear) (`/run/tedge-broker` by default for the service); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
+| `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, websocket }` | MQTT listener (port 1883 by default) |
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
 | `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server |
 

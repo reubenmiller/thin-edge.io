@@ -59,6 +59,7 @@ for example `-H 'Nats-Msg-Id: m-1'`, which makes the stream drop a second messag
 ## Replay {#replay}
 
 `tedge nats replay` reads back what a stream holds on a subject.
+Messages on the %%te%% topics are only stored with [`broker.stream.enable true`](persistence.md#the-tedge-stream).
 It finds the stream that stores the subject (or takes `--stream`), and exits at the end of the stream unless `--follow` is given.
 
 ```sh
@@ -81,7 +82,7 @@ Replay works by subject. NATS does not record which connection published a messa
 ## Streams {#streams}
 
 A stream keeps the messages published on its subjects, up to its limits.
-The [`TEDGE` stream](persistence.md#the-tedge-stream) is created by the broker; create others for your own subjects:
+The [`TEDGE` stream](persistence.md#the-tedge-stream) is created by the broker if `broker.stream.enable` is `true`; create others for your own subjects:
 
 ```sh
 tedge nats stream add APP --subject 'app.>' --max-age 1d --max-bytes 10MiB

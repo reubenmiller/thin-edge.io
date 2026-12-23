@@ -28,7 +28,7 @@ is received by a NATS subscriber of the subject `te.device.main././.m.env`, and 
 
 Consider `tedge-broker` when you need one of the following:
 
-- **Messages kept on disk for replay.** By default, every message on the %%te%% topics is kept in a stream named `TEDGE`
+- **Messages kept on disk for replay.** With `broker.stream.enable true`, every message on the %%te%% topics is kept in a stream named `TEDGE`
   (up to 7 days or 64 MiB), and can be read back with [`tedge nats replay`](nats.md#replay).
 - **Acknowledged messages that survive a crash of the broker.** An MQTT QoS 1 or 2 publish is acknowledged only after the message is stored,
   and the queues of persistent sessions and retained messages are written as they change, not on an autosave interval.

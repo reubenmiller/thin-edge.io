@@ -14,6 +14,9 @@ or in the `store_dir` of the `jetstream` block of a [configuration file](configu
 | `mqtt-queue/` | QoS 1 and 2 messages queued for persistent MQTT sessions |
 | `mqtt-retained/` | Retained MQTT messages |
 | `mqtt.dat` | The subscriptions of persistent MQTT sessions |
+| `store_id` | Names this directory, for the messages held in `/run/tedge-broker` |
+
+Messages that are not synced to disk yet are in `/run/tedge-broker`, which is in RAM; see [flash wear](#flash-wear).
 
 Records are appended to segment files, each with a checksum. When the broker starts after a crash,
 it discards a record whose write was cut short, and restores everything before it.
@@ -39,10 +42,10 @@ A NATS client that publishes to a stream gets the same guarantee from the stream
 
 | `sync_interval` | Before acknowledging, the message is | Survives a crash of the broker | Survives a power cut |
 |---|---|---|---|
-| a duration, `1s` by default | written to the operating system; synced to disk every interval | yes | everything except the messages acknowledged since the last sync |
+| a duration, `1m` by default | written to a file in RAM, or given to the operating system; synced to disk within the interval | yes | everything except the messages acknowledged since the last sync |
 | `always` | synced to disk | yes | yes |
 
-With `tedge.toml`, set it with `broker.state.sync_interval` (`1s` by default), then restart the broker:
+With `tedge.toml`, set it with `broker.state.sync_interval` (`1m` by default), then restart the broker:
 
 ```sh
 sudo tedge config set broker.state.sync_interval always
@@ -52,15 +55,43 @@ With a [configuration file](configuration.md#config-file), set `sync_interval` i
 With `always`, publishes that arrive together share one sync, so the cost per message stays small under load,
 but each acknowledgement waits for the disk.
 
-A crash of the broker (or of `tedge run all`) loses no acknowledged message, because the operating system still writes what it was given.
+A crash of the broker (or of `tedge run all`) loses no acknowledged message, because what is not on the disk yet stays in `/run/tedge-broker` for the next start.
+Stopping the broker, or shutting down the device, writes everything to the disk.
 A power cut, a kernel crash or a reset of the device can lose what was not yet synced to disk.
 
 The QoS 0 messages queued for a session are not stored, nor are QoS 0 deliveries in progress.
 Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
 
+## Flash wear {#flash-wear}
+
+Flash storage wears out with each write, so the broker writes to the disk only what has to be there:
+
+- A queued or retained message is first kept in `/run/tedge-broker`, which is in RAM (tmpfs).
+  It is written to the disk only if it is still needed after half of `broker.state.sync_interval`.
+  Most messages are delivered long before that, and never reach the disk.
+- A retained message that is published again unchanged is not written again.
+- An idle broker writes nothing.
+
+Three settings make the broker write more:
+
+- **`broker.state.sync_interval always`** writes and syncs every message before acknowledging it.
+- **A shorter `broker.state.sync_interval`** writes more of the messages that are soon delivered.
+- **`broker.stream.enable true`** writes every message on the %%te%% topics, once, to the `TEDGE` stream.
+  Any other stream does the same for its subjects.
+
+If `run.path` (`/run`) is not a tmpfs, the broker logs that at start and writes every queued message to the disk,
+still synced only once per interval.
+
 ## The TEDGE stream
 
-When `tedge-broker` is configured by `tedge.toml`, it creates or updates a stream named `TEDGE` each time it starts:
+The `TEDGE` stream keeps a history of the messages for [`tedge nats replay`](nats.md#replay).
+It is off by default, as it writes every message to the disk. To enable it, then restart the broker:
+
+```sh
+sudo tedge config set broker.stream.enable true
+```
+
+When `tedge-broker` is configured by `tedge.toml`, it then creates or updates a stream named `TEDGE` each time it starts:
 
 | | |
 |---|---|
@@ -73,6 +104,5 @@ Read it back with [`tedge nats replay`](nats.md#replay).
 As the stream captures every %%te%% topic, QoS 1 and 2 publishes on them are acknowledged only once stored in it.
 
 Each start resets the limits to the `tedge.toml` settings, so change them with `tedge config set`, not with `tedge nats stream edit`.
-To manage the streams on the %%te%% topics yourself, set `broker.stream.enable false`:
-the `TEDGE` stream is then no longer updated, but it is not deleted (use `tedge nats stream rm TEDGE` for that).
+When `broker.stream.enable` is set back to `false`, the `TEDGE` stream is then no longer updated, but it is not deleted (use `tedge nats stream rm TEDGE` for that).
 No other stream can store subjects that the `TEDGE` stream stores.
