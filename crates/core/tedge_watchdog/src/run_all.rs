@@ -164,7 +164,7 @@ pub async fn watch_run_all(
 
         let deadline = started + watchdog.check_interval;
         while !health.round_complete() {
-            match tokio::time::timeout_at(deadline, futures::StreamExt::next(&mut received)).await {
+            match tokio::time::timeout_at(deadline, received.next()).await {
                 Ok(Some(message)) => {
                     if message.topic.name == echo_topic.name {
                         health.on_check_echo();

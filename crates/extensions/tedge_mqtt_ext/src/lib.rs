@@ -14,6 +14,7 @@ pub use mqtt_channel::MqttMessage;
 pub use mqtt_channel::QoS;
 use mqtt_channel::SinkExt;
 use mqtt_channel::StreamExt;
+use mqtt_channel::SubChannel;
 use mqtt_channel::SubscriberOps;
 pub use mqtt_channel::Topic;
 pub use mqtt_channel::TopicFilter;
@@ -570,7 +571,7 @@ impl FromPeers {
         reason: &'static str,
     ) {
         let span = tracing::info_span!("retained-messages", reason);
-        tracing::debug!(parent: &span, "Fetching retained messages for: {:?}", topics.patterns());
+        tracing::debug!(parent: &span, "Fetching retained messages for: {:?}", topics.patterns().collect::<Vec<_>>());
         let dynamic_connection_config = self.base_config.clone().with_subscriptions(topics);
         tokio::spawn(
             async move {
@@ -616,7 +617,7 @@ impl FromPeers {
 impl ToPeers {
     async fn relay_messages_from(
         mut self,
-        incoming_mqtt: &mut mpsc::UnboundedReceiver<MqttMessage>,
+        incoming_mqtt: &mut impl SubChannel,
         rx_from_peers: &mut mpsc::UnboundedReceiver<(ClientId, MqttMessage)>,
         dynamic_connection_request: &mut mpsc::Receiver<(
             TrieInsertRequest,
@@ -642,7 +643,7 @@ impl ToPeers {
                         tx_from_peers,
                         MqttRequest::Subscribe(SubscriptionRequest {
                             diff: SubscriptionDiff {
-                                subscribe: insert_req.topics.patterns().iter().cloned().collect(),
+                                subscribe: insert_req.topics.patterns().cloned().collect(),
                                 unsubscribe: <_>::default(),
                             },
                             client_id: insert_req.client_id,
@@ -1110,7 +1111,7 @@ mod unit_tests {
         req_tx: mpsc::Sender<MqttRequest>,
         sent_to_channel: mpsc::UnboundedReceiver<MqttMessage>,
         sent_to_clients: HashMap<usize, mpsc::Receiver<MqttMessage>>,
-        inject_received_message: mpsc::UnboundedSender<MqttMessage>,
+        inject_received_message: mpsc::Sender<MqttMessage>,
         from_peers: Option<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
         to_peers: Option<tokio::task::JoinHandle<Result<(), RuntimeError>>>,
         waited: bool,
@@ -1130,7 +1131,7 @@ mod unit_tests {
             let (req_tx, req_rx) = mpsc::channel(10);
             let (_sig_tx, sig_rx) = mpsc::channel(10);
             let (mut outgoing_mqtt, sent_messages) = mpsc::unbounded();
-            let (inject_received_message, mut incoming_messages) = mpsc::unbounded();
+            let (inject_received_message, mut incoming_messages) = mpsc::channel(1024);
             let input_combiner = InputCombiner {
                 signal_receiver: sig_rx,
                 request_receiver: req_rx,
@@ -1257,7 +1258,7 @@ mod unit_tests {
         }
 
         pub async fn next_message_for(&mut self, id: usize) -> MqttMessage {
-            let fut = self.sent_to_clients.get_mut(&id).unwrap().next();
+            let fut = self.sent_to_clients.get_mut(&id).unwrap().recv();
             tokio::time::timeout(Duration::from_secs(5), fut)
                 .await
                 .unwrap()

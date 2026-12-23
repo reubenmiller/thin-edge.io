@@ -25,7 +25,6 @@ use camino::Utf8PathBuf;
 use mqtt_channel::MqttMessage;
 use mqtt_channel::QoS;
 use mqtt_channel::SinkExt;
-use mqtt_channel::StreamExt;
 use mqtt_channel::Topic;
 use mqtt_channel::TopicFilter;
 use serde::Deserialize;
@@ -590,7 +589,10 @@ async fn read_retained(
     const QUIET: Duration = Duration::from_millis(1500);
     let config = mqtt
         .config("read")?
-        .with_subscriptions(TopicFilter::new("#")?.with_qos(QoS::AtLeastOnce));
+        .with_subscriptions(TopicFilter::with_qos("#", QoS::AtLeastOnce)?)
+        // The client drops QoS 0 messages when its queue is full, and a broker
+        // sends all its retained messages at once: none may be lost here
+        .with_queue_capacity(1_000_000);
     let mut connection = mqtt_channel::Connection::new(&config)
         .await
         .context("connecting to the current broker")?;
