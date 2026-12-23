@@ -2096,8 +2096,13 @@ mod tests {
             first_rx.try_recv().unwrap();
         }
         let mut stall = Box::pin(stall.wait());
+        // Polled once: a timeout takes longer than the stall on Windows, whose
+        // timers have a resolution of 15 ms
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(stall.as_mut(), cx))
+        });
         assert!(
-            timeout(Duration::ZERO, &mut stall).await.is_err(),
+            polled.await.is_pending(),
             "stopped waiting although the second subscriber still lags"
         );
         for _ in 0..6 {

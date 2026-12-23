@@ -638,7 +638,8 @@ mod tests {
             "listen: 127.0.0.1:{nats_port}\n\
              server_name: dev1-broker\n\
              leafnodes {{ reconnect: 100ms, remotes: [ {{ url: \"nats://127.0.0.1:{hub_port}\", credentials: \"{}\", deny_imports: [\"no.>\"] }} ] }}\n",
-            creds.display()
+            // A backslash is an escape in the file, so that Windows paths need slashes
+            creds.display().to_string().replace('\\', "/")
         ))
         .unwrap();
         let broker = crate::start(config).await.unwrap();
