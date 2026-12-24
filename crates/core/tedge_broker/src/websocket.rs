@@ -29,10 +29,10 @@ use crate::security::Tls;
 use crate::server::Broker;
 use base64::Engine;
 use bytes::Buf;
-use bytes::Bytes;
-use futures_util::Sink;
-use futures_util::Stream;
+use bytes::BufMut;
+use bytes::BytesMut;
 use sha1::Digest;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -48,11 +48,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::ReadBuf;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::Role;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::info;
@@ -61,7 +56,7 @@ use tracing::warn;
 /// The largest upgrade request accepted
 const MAX_REQUEST: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
-/// Initial read buffer of a websocket connection; it grows for large frames
+/// Read buffer of a websocket connection
 const READ_BUFFER: usize = 4 * 1024;
 /// The largest chunk of the byte stream sent in one websocket frame
 const MAX_FRAME_OUT: usize = 64 * 1024;
@@ -196,19 +191,7 @@ impl Listener {
         let Some((serve, rest)) = self.handshake(&mut stream, peer, secure).await else {
             return;
         };
-        let max_message = match &serve {
-            Serve::Nats => self.broker.config.max_payload,
-            Serve::Mqtt(mqtt) => mqtt.max_packet(),
-        }
-        .saturating_add(64 * 1024);
-        let config = WebSocketConfig::default()
-            .read_buffer_size(READ_BUFFER)
-            .write_buffer_size(0)
-            .max_message_size(Some(max_message))
-            .max_frame_size(Some(max_message));
-        let ws =
-            WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(config)).await;
-        let mut io = WsIo::new(ws);
+        let mut io = WsIo::new(stream, &rest);
         match serve {
             Serve::Nats => {
                 let id = self.broker.next_client_id();
@@ -567,56 +550,223 @@ fn host_and_port(authority: &str, secure: bool) -> Option<(String, u16)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
-/// A websocket as a byte stream: binary and text messages are read in
-/// order, and each write is sent as one binary message
+/// A websocket as a byte stream: the payload of binary and text messages is
+/// read in order, and each write is sent as one binary message
+///
+/// The payload of a frame is passed on as it arrives, whatever length the frame
+/// claims to have. Libraries that return whole messages make room for the
+/// claimed length first, before the client has even logged in.
 ///
 /// A write returns only once its frame is written to the connection, so the
 /// connection code, which does not flush, never leaves data behind.
 pub(crate) struct WsIo<S> {
-    ws: WebSocketStream<S>,
-    /// What is left of the last message read
-    read: Bytes,
+    stream: S,
+    /// Read from the connection and not yet looked at
+    input: BytesMut,
+    /// What is left of the data frame being read, and its masking key rotated
+    /// to the next byte
+    payload: u64,
+    mask: [u8; 4],
+    /// The last data frame was not the last one of its message
+    fragmented: bool,
+    /// Frames not yet written to the connection
+    output: BytesMut,
     /// The length of a write whose frame is not yet fully written
     writing: Option<usize>,
+    close_sent: bool,
     eof: bool,
+}
+
+/// Frame types (RFC 6455, section 5.2)
+const CONTINUATION: u8 = 0;
+const TEXT: u8 = 1;
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+/// The largest payload of a control frame
+const MAX_CONTROL: usize = 125;
+
+/// The largest frame header: a 64 bit length and the masking key
+const MAX_HEADER: usize = 14;
+
+/// Pongs are left out while more than this waits to be written, for clients
+/// that send pings without reading the answers
+const MAX_PONGS: usize = 1024;
+
+struct FrameHeader {
+    last: bool,
+    kind: u8,
+    len: u64,
+    mask: [u8; 4],
+    /// Of the header itself
+    size: usize,
+}
+
+impl FrameHeader {
+    /// The header at the start of `buf`, or `None` if it is not complete
+    fn parse(buf: &[u8]) -> io::Result<Option<FrameHeader>> {
+        let &[first, second, ref rest @ ..] = buf else {
+            return Ok(None);
+        };
+        if first & 0x70 != 0 {
+            return Err(invalid_frame("reserved bits are set"));
+        }
+        if second & 0x80 == 0 {
+            return Err(invalid_frame("a frame of a client must be masked"));
+        }
+        let (len, rest) = match second & 0x7f {
+            126 => match rest.split_first_chunk() {
+                Some((len, rest)) => (u64::from(u16::from_be_bytes(*len)), rest),
+                None => return Ok(None),
+            },
+            127 => match rest.split_first_chunk() {
+                Some((len, rest)) => (u64::from_be_bytes(*len), rest),
+                None => return Ok(None),
+            },
+            len => (u64::from(len), rest),
+        };
+        let Some((mask, rest)) = rest.split_first_chunk() else {
+            return Ok(None);
+        };
+        Ok(Some(FrameHeader {
+            last: first & 0x80 != 0,
+            kind: first & 0x0f,
+            len,
+            mask: *mask,
+            size: buf.len() - rest.len(),
+        }))
+    }
+}
+
+fn invalid_frame(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// Unmasks the next bytes of a payload, and rotates the key past them
+fn unmask(data: &mut [u8], mask: &mut [u8; 4]) {
+    for chunk in data.chunks_mut(4) {
+        for (byte, key) in chunk.iter_mut().zip(*mask) {
+            *byte ^= key;
+        }
+    }
+    mask.rotate_left(data.len() % 4);
+}
+
+/// Appends an unmasked frame that is a whole message
+fn put_frame(out: &mut BytesMut, kind: u8, payload: &[u8]) {
+    out.put_u8(0x80 | kind);
+    match payload.len() {
+        len @ 0..=125 => out.put_u8(len as u8),
+        len => match u16::try_from(len) {
+            Ok(len) => {
+                out.put_u8(126);
+                out.put_u16(len);
+            }
+            Err(_) => {
+                out.put_u8(127);
+                out.put_u64(len as u64);
+            }
+        },
+    }
+    out.put_slice(payload);
 }
 
 impl<S> WsIo<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    pub fn new(ws: WebSocketStream<S>) -> Self {
+    /// `input` is what was already read from the connection
+    pub fn new(stream: S, input: &[u8]) -> Self {
         WsIo {
-            ws,
-            read: Bytes::new(),
+            stream,
+            input: BytesMut::from(input),
+            payload: 0,
+            mask: [0; 4],
+            fragmented: false,
+            output: BytesMut::new(),
             writing: None,
+            close_sent: false,
             eof: false,
         }
     }
 
     /// Sends a close frame, and waits for the client's
     pub async fn close(&mut self) -> io::Result<()> {
-        use futures_util::SinkExt;
-        use futures_util::StreamExt;
-        let frame = CloseFrame {
-            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
-            reason: "".into(),
-        };
-        if self.ws.send(Message::Close(Some(frame))).await.is_err() {
-            return Ok(());
-        }
+        self.put_close(&1000u16.to_be_bytes());
+        self.flush().await?;
         // Read until the client's close frame, or the end of the connection
-        while let Some(Ok(_)) = self.ws.next().await {}
+        let mut discarded = [0; 256];
+        while self.read(&mut discarded).await? > 0 {}
         Ok(())
     }
-}
 
-fn to_io(e: tokio_tungstenite::tungstenite::Error) -> io::Error {
-    use tokio_tungstenite::tungstenite::Error;
-    match e {
-        Error::Io(e) => e,
-        Error::ConnectionClosed | Error::AlreadyClosed => io::ErrorKind::BrokenPipe.into(),
-        e => io::Error::new(io::ErrorKind::InvalidData, e),
+    /// Queues a close frame with a status code, unless one was sent
+    fn put_close(&mut self, status: &[u8]) {
+        if !self.close_sent {
+            put_frame(&mut self.output, CLOSE, status);
+            self.close_sent = true;
+        }
+    }
+
+    /// Reads the header of the next data frame, and answers control frames
+    /// before it; `false` if there is not enough input yet
+    fn next_frame(&mut self) -> io::Result<bool> {
+        while let Some(header) = FrameHeader::parse(&self.input)? {
+            if matches!(header.kind, CONTINUATION | TEXT | BINARY) {
+                if self.fragmented != (header.kind == CONTINUATION) {
+                    return Err(invalid_frame("unexpected or missing continuation"));
+                }
+                self.fragmented = !header.last;
+                self.input.advance(header.size);
+                self.payload = header.len;
+                self.mask = header.mask;
+                if self.payload > 0 {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let len = match usize::try_from(header.len) {
+                Ok(len) if len <= MAX_CONTROL && header.last => len,
+                _ => return Err(invalid_frame("invalid control frame")),
+            };
+            if self.input.len() < header.size + len {
+                return Ok(false);
+            }
+            self.input.advance(header.size);
+            let mut payload = self.input.split_to(len);
+            unmask(&mut payload, &mut header.mask.clone());
+            match header.kind {
+                PING if self.output.len() < MAX_PONGS => {
+                    put_frame(&mut self.output, PONG, &payload)
+                }
+                PING | PONG => {}
+                CLOSE => {
+                    // Answered with the same status code
+                    self.put_close(&payload[..len.min(2)]);
+                    self.eof = true;
+                    return Ok(true);
+                }
+                _ => return Err(invalid_frame("unknown frame type")),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes the queued frames to the connection
+    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.output.is_empty() {
+            let written = ready!(Pin::new(&mut self.stream).poll_write(cx, &self.output))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.output.advance(written);
+        }
+        if self.output.capacity() > READ_BUFFER {
+            self.output = BytesMut::new();
+        }
+        Pin::new(&mut self.stream).poll_flush(cx)
     }
 }
 
@@ -625,28 +775,51 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
         loop {
-            if !self.read.is_empty() {
-                let n = self.read.len().min(buf.remaining());
-                buf.put_slice(&self.read[..n]);
-                self.read.advance(n);
+            if this.payload == 0 && !this.eof {
+                let ready = this.next_frame()?;
+                // Pongs, which the next write sends if the connection is busy
+                if !this.output.is_empty() && this.writing.is_none() {
+                    if let Poll::Ready(Err(e)) = this.poll_output(cx) {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+                if !ready {
+                    this.input
+                        .reserve(READ_BUFFER.max(MAX_HEADER + MAX_CONTROL));
+                    let read = std::pin::pin!(this.stream.read_buf(&mut this.input));
+                    this.eof = ready!(read.poll(cx))? == 0;
+                    continue;
+                }
+            }
+            if this.eof || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if self.eof {
-                return Poll::Ready(Ok(()));
-            }
-            match ready!(Pin::new(&mut self.ws).poll_next(cx)) {
-                Some(Ok(Message::Binary(data))) => self.read = data,
-                Some(Ok(Message::Text(text))) => self.read = text.into(),
-                // Pings are answered by tungstenite
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                Some(Ok(Message::Close(_))) | None => self.eof = true,
-                Some(Err(e)) => return Poll::Ready(Err(to_io(e))),
-            }
+            let start = buf.filled().len();
+            let most =
+                usize::try_from(this.payload).map_or(buf.remaining(), |n| n.min(buf.remaining()));
+            let n = if this.input.is_empty() {
+                // The rest of a large frame is read to where it goes
+                let mut part = ReadBuf::new(buf.initialize_unfilled_to(most));
+                ready!(Pin::new(&mut this.stream).poll_read(cx, &mut part))?;
+                let n = part.filled().len();
+                buf.advance(n);
+                this.eof = n == 0;
+                n
+            } else {
+                let n = most.min(this.input.len());
+                buf.put_slice(&this.input[..n]);
+                this.input.advance(n);
+                n
+            };
+            unmask(&mut buf.filled_mut()[start..], &mut this.mask);
+            this.payload -= n as u64;
+            return Poll::Ready(Ok(()));
         }
     }
 }
@@ -663,26 +836,27 @@ where
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if self.close_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         // After Pending, the caller retries with the same data, whose frame
-        // is already queued: only the flush is left to do.
+        // is already queued: only the rest of it is left to write.
         if self.writing.is_none() {
-            ready!(Pin::new(&mut self.ws).poll_ready(cx)).map_err(to_io)?;
             let n = buf.len().min(MAX_FRAME_OUT);
-            Pin::new(&mut self.ws)
-                .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-                .map_err(to_io)?;
+            put_frame(&mut self.output, BINARY, &buf[..n]);
             self.writing = Some(n);
         }
-        ready!(Pin::new(&mut self.ws).poll_flush(cx)).map_err(to_io)?;
+        ready!(self.poll_output(cx))?;
         Poll::Ready(Ok(self.writing.take().unwrap_or_default()))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.ws).poll_flush(cx).map_err(to_io)
+        self.poll_output(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.ws).poll_close(cx).map_err(to_io)
+        ready!(self.poll_output(cx))?;
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -690,7 +864,11 @@ where
 mod tests {
     use super::*;
     use crate::config::BrokerConfig;
+    use bytes::Bytes;
     use pretty_assertions::assert_eq;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::WebSocketStream;
 
     #[test]
     fn computes_the_accept_key_of_rfc_6455() {
@@ -918,7 +1096,7 @@ Sec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\n\r\n",
         use futures_util::SinkExt;
         use futures_util::StreamExt;
         let (client, server) = tokio::io::duplex(1024);
-        let mut io = WsIo::new(WebSocketStream::from_raw_socket(server, Role::Server, None).await);
+        let mut io = WsIo::new(server, b"");
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
 
         client
@@ -952,11 +1130,115 @@ Sec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: 13\r\n\r\n",
         assert_eq!(io.read(&mut got).await.unwrap(), 0);
     }
 
+    /// A masked frame that claims a payload of `len` bytes
+    fn frame(first: u8, len: u64, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![first];
+        match len {
+            0..=125 => frame.push(0x80 | len as u8),
+            126..=0xffff => {
+                frame.push(0x80 | 126);
+                frame.extend((len as u16).to_be_bytes());
+            }
+            _ => {
+                frame.push(0x80 | 127);
+                frame.extend(len.to_be_bytes());
+            }
+        }
+        let mask = [1, 2, 3, 4];
+        frame.extend(mask);
+        frame.extend(payload.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_claimed_length_takes_no_memory() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut io = WsIo::new(server, b"");
+        client
+            .write_all(&frame(0x82, u64::MAX >> 1, b"CONNECT"))
+            .await
+            .unwrap();
+        // What has arrived is there to read, for the protocol to judge
+        let mut got = [0; 7];
+        io.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"CONNECT");
+        assert!(io.input.capacity() <= 2 * READ_BUFFER);
+    }
+
+    #[tokio::test]
+    async fn frames_are_read_however_they_are_cut() {
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let mut sent = Vec::new();
+        sent.extend(frame(0x02, 3, &payload[..3]));
+        sent.extend(frame(0x89, 2, b"hi"));
+        sent.extend(frame(0x00, 0, b""));
+        sent.extend(frame(0x80, 200, &payload[3..203]));
+        let rest = &payload[203..];
+        sent.extend(frame(0x82, rest.len() as u64, rest));
+        for (chunk, first) in [(1, 0), (3, 1), (7, 40), (5000, 6), (sent.len(), 100)] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            // Some of it came with the upgrade request
+            let mut io = WsIo::new(server, &sent[..first]);
+            let sent = sent[first..].to_vec();
+            let writer = tokio::spawn(async move {
+                for part in sent.chunks(chunk) {
+                    client.write_all(part).await.unwrap();
+                }
+                client
+            });
+            let mut got = vec![0; payload.len()];
+            io.read_exact(&mut got).await.unwrap();
+            assert!(got == payload, "in chunks of {chunk}");
+            let mut client = writer.await.unwrap();
+            let mut pong = [0; 4];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"\x8a\x02hi");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_frames_that_break_the_protocol() {
+        for (what, sent) in [
+            ("reserved bits", frame(0xc2, 1, b"x")),
+            ("not masked", b"\x82\x01x".to_vec()),
+            ("unknown type", frame(0x83, 1, b"x")),
+            ("continues nothing", frame(0x80, 1, b"x")),
+            (
+                "not continued",
+                [frame(0x02, 0, b""), frame(0x82, 1, b"x")].concat(),
+            ),
+            ("control in parts", frame(0x09, 1, b"x")),
+            ("large control", frame(0x89, 126, &[0; 126])),
+        ] {
+            let (_client, server) = tokio::io::duplex(1024);
+            let mut io = WsIo::new(server, &sent);
+            let err = io.read(&mut [0; 10]).await.expect_err(what);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pings_without_reading_the_answers_take_no_memory() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut io = WsIo::new(server, b"");
+        let pings = tokio::spawn(async move {
+            for _ in 0..10_000 {
+                client.write_all(&frame(0x89, 3, b"abc")).await.unwrap();
+            }
+            client.write_all(&frame(0x82, 1, b"x")).await.unwrap();
+            client
+        });
+        let mut got = [0; 1];
+        io.read_exact(&mut got).await.unwrap();
+        assert!(io.output.len() < 2 * MAX_PONGS, "{}", io.output.len());
+        pings.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_large_write_is_split_into_frames() {
         use futures_util::StreamExt;
         let (client, server) = tokio::io::duplex(4096);
-        let mut io = WsIo::new(WebSocketStream::from_raw_socket(server, Role::Server, None).await);
+        let mut io = WsIo::new(server, b"");
         let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let data = vec![7u8; MAX_FRAME_OUT + 10];
         let writer = tokio::spawn(async move {
