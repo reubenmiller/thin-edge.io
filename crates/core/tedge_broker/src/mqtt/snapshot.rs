@@ -25,7 +25,29 @@ pub(crate) struct SavedSession {
     /// Session expiry interval in seconds; `u32::MAX` never expires
     pub expiry: u32,
     pub filters: Vec<SavedFilter>,
-    pub queued: Vec<SavedMessage>,
+    /// Only written when the broker stops: after a crash it would be out of date
+    pub exchanges: Option<Exchanges>,
+}
+
+/// The packet ids in use between a client and the broker, so that QoS 2
+/// messages are not duplicated or lost when the broker is restarted
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Exchanges {
+    /// The last packet id given to a message for the client
+    pub last_pid: u16,
+    /// QoS 2 publishes of the client that it has not released yet
+    pub incoming: Vec<u16>,
+    /// Messages sent to the client, in this order, and not yet fully acknowledged
+    pub outgoing: Vec<SavedInflight>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SavedInflight {
+    pub pid: u16,
+    /// Its record in the journal, or 0
+    pub seq: u64,
+    /// PUBREL sent, waiting for PUBCOMP
+    pub released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,13 +61,10 @@ pub(crate) struct SavedFilter {
     pub sub_id: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SavedMessage {
-    pub topic: Bytes,
-    pub payload: Bytes,
-    pub qos: u8,
-    pub retain: bool,
-}
+/// The QoS byte of a "queued message" that holds [Exchanges]. Early versions
+/// saved queued messages with each session; later ones skip them, so they can
+/// still read the file.
+const EXCHANGES: u8 = 0xff;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SnapshotError {
@@ -75,12 +94,12 @@ impl Snapshot {
                 out.put_u8(f.options);
                 out.put_u32(f.sub_id);
             }
-            out.put_u32(session.queued.len() as u32);
-            for m in &session.queued {
-                put_bytes(&mut out, &m.topic);
-                put_bytes(&mut out, &m.payload);
-                out.put_u8(m.qos);
-                out.put_u8(u8::from(m.retain));
+            out.put_u32(u32::from(session.exchanges.is_some()));
+            if let Some(exchanges) = &session.exchanges {
+                put_bytes(&mut out, b"");
+                put_bytes(&mut out, &exchanges.encode());
+                out.put_u8(EXCHANGES);
+                out.put_u8(0);
             }
         }
         let crc = crc32fast::hash(&out);
@@ -135,12 +154,14 @@ impl Snapshot {
                         });
                     }
                     for _ in 0..get_u32(&mut buf)? {
-                        session.queued.push(SavedMessage {
-                            topic: get_bytes(&mut buf)?,
-                            payload: get_bytes(&mut buf)?,
-                            qos: get_u8(&mut buf)?,
-                            retain: get_u8(&mut buf)? == 1,
-                        });
+                        let _topic = get_bytes(&mut buf)?;
+                        let payload = get_bytes(&mut buf)?;
+                        let qos = get_u8(&mut buf)?;
+                        let _retain = get_u8(&mut buf)?;
+                        // Queued messages have a journal of their own
+                        if qos == EXCHANGES {
+                            session.exchanges = Some(Exchanges::decode(payload)?);
+                        }
                     }
                     snapshot.sessions.push(session);
                 }
@@ -171,6 +192,45 @@ impl Snapshot {
     }
 }
 
+impl Exchanges {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.put_u16(self.last_pid);
+        out.put_u32(self.incoming.len() as u32);
+        for pid in &self.incoming {
+            out.put_u16(*pid);
+        }
+        for m in &self.outgoing {
+            out.put_u16(m.pid);
+            out.put_u64(m.seq);
+            out.put_u8(u8::from(m.released));
+        }
+        out
+    }
+
+    fn decode(mut buf: Bytes) -> Result<Exchanges, SnapshotError> {
+        let mut exchanges = Exchanges {
+            last_pid: get_u16(&mut buf)?,
+            ..Exchanges::default()
+        };
+        for _ in 0..get_u32(&mut buf)? {
+            exchanges.incoming.push(get_u16(&mut buf)?);
+        }
+        while buf.has_remaining() {
+            let pid = get_u16(&mut buf)?;
+            if buf.remaining() < 9 {
+                return Err(SnapshotError::Corrupt);
+            }
+            exchanges.outgoing.push(SavedInflight {
+                pid,
+                seq: buf.get_u64(),
+                released: buf.get_u8() == 1,
+            });
+        }
+        Ok(exchanges)
+    }
+}
+
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.put_u32(bytes.len() as u32);
     out.put_slice(bytes);
@@ -181,6 +241,13 @@ fn get_u8(buf: &mut Bytes) -> Result<u8, SnapshotError> {
         return Err(SnapshotError::Corrupt);
     }
     Ok(buf.get_u8())
+}
+
+fn get_u16(buf: &mut Bytes) -> Result<u16, SnapshotError> {
+    if buf.remaining() < 2 {
+        return Err(SnapshotError::Corrupt);
+    }
+    Ok(buf.get_u16())
 }
 
 fn get_u32(buf: &mut Bytes) -> Result<u32, SnapshotError> {
@@ -225,12 +292,22 @@ mod tests {
                         sub_id: 268_435_455,
                     },
                 ],
-                queued: vec![SavedMessage {
-                    topic: Bytes::from_static(b"te/device/main///m/env"),
-                    payload: Bytes::from_static(b"{\"temp\":21}"),
-                    qos: 1,
-                    retain: false,
-                }],
+                exchanges: Some(Exchanges {
+                    last_pid: 65_535,
+                    incoming: vec![7, 3],
+                    outgoing: vec![
+                        SavedInflight {
+                            pid: 65_534,
+                            seq: u64::MAX,
+                            released: true,
+                        },
+                        SavedInflight {
+                            pid: 1,
+                            seq: 12,
+                            released: false,
+                        },
+                    ],
+                }),
             }],
         }
     }
@@ -265,7 +342,30 @@ mod tests {
                     options: 1,
                     sub_id: 0,
                 }],
-                queued: vec![],
+                exchanges: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_the_queued_messages_of_an_early_version() {
+        let mut data = Vec::from(MAGIC);
+        data.put_u8(3);
+        put_bytes(&mut data, b"dev");
+        data.put_u32(60);
+        data.put_u32(0);
+        data.put_u32(1);
+        put_bytes(&mut data, b"cmd/a");
+        put_bytes(&mut data, b"now");
+        data.put_slice(&[1, 0]);
+        let crc = crc32fast::hash(&data);
+        data.put_u32(crc);
+        assert_eq!(
+            Snapshot::decode(&data).unwrap().sessions,
+            vec![SavedSession {
+                client_id: "dev".into(),
+                expiry: 60,
+                ..SavedSession::default()
             }]
         );
     }

@@ -158,6 +158,9 @@ pub(crate) struct Subscription {
     max: AtomicU64,
     /// Not delivered the subscriber's own messages (MQTT 5 No Local)
     no_local: bool,
+    /// Of an MQTT session: a filter that starts with a wildcard does not
+    /// match topics that start with `$`
+    mqtt: bool,
 }
 
 impl Subscription {
@@ -180,6 +183,7 @@ impl Subscription {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
             no_local: false,
+            mqtt: false,
         })
     }
 
@@ -208,8 +212,22 @@ impl Subscription {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
             no_local,
+            mqtt: true,
         })
     }
+
+    /// Whether the subscription does not get messages on `subject` although
+    /// its own subject matches: MQTT's rule for topics that start with `$`
+    fn skips(&self, subject: &[u8]) -> bool {
+        self.mqtt && hides_dollar(&self.subject, subject)
+    }
+}
+
+/// Whether an MQTT filter, given as a subject, does not match `subject`
+/// because that starts with `$` and the filter with a wildcard
+pub(crate) fn hides_dollar(filter: &[u8], subject: &[u8]) -> bool {
+    subject.first() == Some(&b'$')
+        && matches!(filter.split(|b| *b == b'.').next(), Some(b"*" | b">"))
 }
 
 /// Durable record of the QoS 1 and 2 messages owed to a subscriber, written
@@ -233,6 +251,9 @@ pub(crate) struct ClientHandle {
     /// Publishers wait for room in a full queue instead of dropping the
     /// message: set while an MQTT session is online
     backpressure: AtomicBool,
+    /// An MQTT session without a connection: QoS 0 messages are not kept for
+    /// it, as mosquitto does (`queue_qos0_messages false`)
+    offline: AtomicBool,
     /// Did not make room within [BACKPRESSURE_TIMEOUT]; set until it catches up
     lagging: AtomicBool,
     /// Dropping messages for a full queue; set from the first drop until a
@@ -241,6 +262,10 @@ pub(crate) struct ClientHandle {
     /// Bytes this client's queue takes at most; counted only if limited
     max_queued_bytes: usize,
     queued_bytes: AtomicUsize,
+    /// Messages, and their bytes, that wait for the client outside of its
+    /// queue, but count towards its limits: see [Self::set_kept]
+    kept: AtomicUsize,
+    kept_bytes: AtomicUsize,
 }
 
 impl ClientHandle {
@@ -263,21 +288,24 @@ impl ClientHandle {
             closed: CancellationToken::new(),
             drop_when_full,
             backpressure: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
             max_queued_bytes,
             queued_bytes: AtomicUsize::new(0),
+            kept: AtomicUsize::new(0),
+            kept_bytes: AtomicUsize::new(0),
         })
     }
 
     /// Queues a message, if there is room for it
     fn try_send(&self, out: Outbound) -> Result<(), mpsc::error::TrySendError<Outbound>> {
-        if self.max_queued_bytes == usize::MAX {
-            return self.tx.try_send(out);
-        }
         let size = out.size();
         if !self.has_room(size) {
             return Err(mpsc::error::TrySendError::Full(out));
+        }
+        if self.max_queued_bytes == usize::MAX {
+            return self.tx.try_send(out);
         }
         self.queued_bytes.fetch_add(size, Ordering::Relaxed);
         self.tx.try_send(out).inspect_err(|_| {
@@ -285,10 +313,18 @@ impl ClientHandle {
         })
     }
 
-    /// Whether a message of this size fits. One always fits an empty queue,
-    /// however large it is.
+    /// Whether a message of this size fits, given what is
+    /// [kept](Self::set_kept) and the limit on bytes. One always fits an
+    /// empty queue, however large it is.
     fn has_room(&self, size: usize) -> bool {
-        match self.queued_bytes.load(Ordering::Relaxed) {
+        let kept = self.kept.load(Ordering::Relaxed);
+        if kept > 0 && kept + queued(self) >= self.tx.max_capacity() {
+            return false;
+        }
+        if self.max_queued_bytes == usize::MAX {
+            return true;
+        }
+        match self.queued_bytes.load(Ordering::Relaxed) + self.kept_bytes.load(Ordering::Relaxed) {
             0 => true,
             queued => queued.saturating_add(size) <= self.max_queued_bytes,
         }
@@ -299,8 +335,7 @@ impl ClientHandle {
     fn drops(&self, msg: &Message) -> bool {
         self.drop_when_full
             && !self.backpressure.load(Ordering::Relaxed)
-            && (self.tx.capacity() == 0
-                || (self.max_queued_bytes != usize::MAX && !self.has_room(queued_size(msg))))
+            && (self.tx.capacity() == 0 || !self.has_room(queued_size(msg)))
     }
 
     /// Logs that messages are being dropped, once until there is room again
@@ -310,7 +345,7 @@ impl ClientHandle {
                 "Queue of client {} is full ({} messages); dropping new messages for it \
                  until it has room (see max_queued_messages and max_queued_bytes)",
                 self.id,
-                queued(self)
+                queued(self) + self.kept.load(Ordering::Relaxed)
             );
         }
     }
@@ -320,7 +355,7 @@ impl ClientHandle {
     fn keeps_long(&self) -> bool {
         self.max_queued_bytes != usize::MAX
             && !self.backpressure.load(Ordering::Relaxed)
-            && queued(self) >= COMPACT_BACKLOG
+            && queued(self) + self.kept.load(Ordering::Relaxed) >= COMPACT_BACKLOG
     }
 
     /// A message was taken out of the queue
@@ -330,10 +365,21 @@ impl ClientHandle {
         }
     }
 
-    /// Makes publishers wait for room in this client's queue (on), or drop
-    /// messages that do not fit (off)
-    pub(crate) fn set_backpressure(&self, on: bool) {
-        self.backpressure.store(on, Ordering::Relaxed);
+    /// Messages for an MQTT session wait outside of its queue: restored
+    /// after a restart, or taken out of it when the client went offline.
+    /// They count towards the limits, or the queue would grow by another
+    /// full queue each time.
+    pub(crate) fn set_kept(&self, messages: usize, bytes: usize) {
+        self.kept_bytes.store(bytes, Ordering::Relaxed);
+        self.kept.store(messages, Ordering::Relaxed);
+    }
+
+    /// The client of an MQTT session connected or disconnected. While it is
+    /// online, publishers wait for room in its queue. Offline, messages that
+    /// do not fit are dropped, and QoS 0 messages too.
+    pub(crate) fn set_online(&self, online: bool) {
+        self.offline.store(!online, Ordering::Relaxed);
+        self.backpressure.store(online, Ordering::Relaxed);
         self.lagging.store(false, Ordering::Relaxed);
     }
 
@@ -363,11 +409,22 @@ pub(crate) struct Held {
     log: Option<Arc<dyn DeliveryLog>>,
 }
 
+/// Waits for the subscribers that a read batch of a publisher is blocked on.
+/// The time a subscriber gets to make room is for the whole batch: with one
+/// for each message, a stuck subscriber would hold up the publisher for as
+/// many times 5 seconds as the batch has messages for it.
+pub(crate) async fn wait_for_room(blocked: Vec<Blocked>) {
+    let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
+    for blocked in blocked {
+        blocked.wait(deadline).await;
+    }
+}
+
 impl Blocked {
     /// Waits for room in the queue or for the lagging subscribers
-    pub(crate) async fn wait(self) {
+    async fn wait(self, deadline: tokio::time::Instant) {
         match self {
-            Blocked::Held(held) => held.wait().await,
+            Blocked::Held(held) => held.wait(deadline).await,
             Blocked::Stall(clients) => stall(&clients).await,
         }
     }
@@ -380,12 +437,11 @@ impl Blocked {
 
 impl Held {
     /// Waits for room in the queue. Drops the message if the client goes
-    /// offline or makes no room within [BACKPRESSURE_TIMEOUT].
-    async fn wait(mut self) {
+    /// offline or makes no room by `deadline`, or is known to be lagging.
+    async fn wait(mut self, deadline: tokio::time::Instant) {
         let client = self.client.clone();
-        let deadline = tokio::time::Instant::now() + BACKPRESSURE_TIMEOUT;
         let size = self.out.as_ref().map_or(0, |out| out.size());
-        loop {
+        while !client.lagging.load(Ordering::Relaxed) {
             if !client.has_room(size)
                 && client.backpressure.load(Ordering::Relaxed)
                 && tokio::time::Instant::now() < deadline
@@ -393,7 +449,8 @@ impl Held {
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 continue;
             }
-            match tokio::time::timeout(Duration::from_millis(100), client.tx.reserve()).await {
+            let retry = tokio::time::Instant::now() + Duration::from_millis(100);
+            match tokio::time::timeout_at(retry.min(deadline), client.tx.reserve()).await {
                 Ok(Ok(permit)) if client.has_room(size) => {
                     if let Some(out) = self.out.take() {
                         if client.max_queued_bytes != usize::MAX {
@@ -416,7 +473,9 @@ impl Held {
                 _ => {}
             }
         }
-        if let Some(out) = self.out.take() {
+        // Offline by now: as when a QoS 0 message is routed to it
+        let kept = !client.offline.load(Ordering::Relaxed);
+        if let Some(out) = self.out.take_if(|out| kept || out.qos > 0) {
             match client.try_send(out) {
                 Ok(()) => {}
                 Err(e) => {
@@ -610,6 +669,36 @@ impl Broker {
     /// The account of MQTT clients and JetStream
     pub(crate) fn home(&self) -> &Arc<Account> {
         self.accounts.home()
+    }
+
+    /// Replaces subscriptions of the home account in one step, so that no
+    /// message published meanwhile misses both or gets to both
+    pub(crate) fn replace_subscriptions(
+        &self,
+        old: &[Arc<Subscription>],
+        new: &[Arc<Subscription>],
+    ) {
+        let home = self.home();
+        let mut removed = Vec::with_capacity(old.len());
+        {
+            let mut subs = home.subs_write();
+            for sub in new {
+                subs.insert(&sub.subject, sub.clone());
+            }
+            for sub in old {
+                if subs.remove(&sub.subject, sub) {
+                    removed.push(sub);
+                }
+            }
+        }
+        if let Some(leaf) = self.leaf.get().filter(|_| self.is_home(home)) {
+            for sub in new {
+                leaf.interest(&sub.subject, sub.queue.as_ref(), 1);
+            }
+            for sub in removed {
+                leaf.interest(&sub.subject, sub.queue.as_ref(), -1);
+            }
+        }
     }
 
     /// Subscribes in the home account
@@ -1111,6 +1200,9 @@ impl Broker {
         blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
     ) -> bool {
+        if sub.skips(&msg.subject) {
+            return false;
+        }
         if let Some(deny) = &sub.deny {
             if deny.iter().any(|d| subject_matches(d, &msg.subject)) {
                 return false;
@@ -1127,6 +1219,11 @@ impl Broker {
             }
         }
         let qos = qos.min(sub.qos);
+        // Kept for a client that is offline, it could take the room of a
+        // QoS 1 message
+        if qos == 0 && sub.client.offline.load(Ordering::Relaxed) {
+            return false;
+        }
         // A client offline for long: nothing is recorded for a full queue,
         // rather than recorded and deleted again with every message
         if sub.log.is_some() && sub.client.drops(msg) {
@@ -1402,8 +1499,8 @@ impl Connection {
                     read_size.after_read(read);
                     let processed = self.process(&parser, &mut rbuf, &mut wbuf).await;
                     // Read no more until the subscribers have room
-                    for blocked in std::mem::take(&mut self.blocked) {
-                        blocked.wait().await;
+                    if !self.blocked.is_empty() {
+                        wait_for_room(std::mem::take(&mut self.blocked)).await;
                     }
                     if let Err(e) = processed {
                         wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
@@ -1664,6 +1761,7 @@ impl Connection {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
             no_local: false,
+            mqtt: false,
         });
         self.broker.index_insert(&self.account, &sub);
         // A client reusing a sid replaces its earlier subscription.
@@ -2024,9 +2122,7 @@ mod tests {
 
         // Nobody reads: the stall ends on its own, and nothing was dropped
         let started = tokio::time::Instant::now();
-        for b in std::mem::take(&mut blocked) {
-            b.wait().await;
-        }
+        wait_for_room(std::mem::take(&mut blocked)).await;
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(drain(&mut rx), 14);
         assert!(!sub.client.closed.is_cancelled());
@@ -2048,7 +2144,9 @@ mod tests {
         }
         // Done at the first poll: a zero timeout polls the future once
         assert!(
-            timeout(Duration::ZERO, stall.wait()).await.is_ok(),
+            timeout(Duration::ZERO, wait_for_room(vec![stall]))
+                .await
+                .is_ok(),
             "waited although there was room"
         );
     }
@@ -2071,9 +2169,7 @@ mod tests {
 
         // Nobody reads: the publisher waits one STALL in all, not one each
         let started = std::time::Instant::now();
-        for b in std::mem::take(&mut blocked) {
-            b.wait().await;
-        }
+        wait_for_room(std::mem::take(&mut blocked)).await;
         let waited = started.elapsed();
         assert!(waited >= STALL, "waited {waited:?}");
         assert!(waited < 4 * STALL, "waited {waited:?} for 10 subscribers");
@@ -2098,7 +2194,7 @@ mod tests {
         for _ in 0..6 {
             first_rx.try_recv().unwrap();
         }
-        let mut stall = Box::pin(stall.wait());
+        let mut stall = Box::pin(wait_for_room(vec![stall]));
         // Polled once: a timeout takes longer than the stall on Windows, whose
         // timers have a resolution of 15 ms
         let polled = std::future::poll_fn(|cx| {
@@ -2234,6 +2330,7 @@ mod tests {
             delivered: AtomicU64::new(0),
             max: AtomicU64::new(0),
             no_local: false,
+            mqtt: false,
         });
         (sub, rx)
     }

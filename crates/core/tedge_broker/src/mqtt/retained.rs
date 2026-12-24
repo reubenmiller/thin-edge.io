@@ -105,6 +105,22 @@ impl RetainedStore {
         self.messages.iter()
     }
 
+    /// The retained message of a subject
+    pub fn get(&self, subject: &[u8]) -> Option<(&Bytes, &Retained)> {
+        self.messages.get_key_value(subject)
+    }
+
+    /// The retained messages whose subject starts with `prefix`
+    pub fn starting_with<'a>(
+        &'a self,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = (&'a Bytes, &'a Retained)> {
+        use std::ops::Bound;
+        self.messages
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(move |(subject, _)| subject.starts_with(prefix))
+    }
+
     /// Removes the retained message of a subject, as an empty payload would
     pub fn remove(&mut self, subject: &[u8]) {
         if let Some(old) = self.messages.remove(subject) {
