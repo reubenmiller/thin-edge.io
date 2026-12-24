@@ -16,7 +16,7 @@ use bytes::Bytes;
 use camino::Utf8Path;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tracing::error;
+use tracing::debug;
 
 #[derive(Clone)]
 pub(crate) struct Retained {
@@ -157,7 +157,7 @@ impl RetainedStore {
         match log.append_record(subject, &record) {
             Ok(seq) => seq,
             Err(e) => {
-                error!("Failed to save a retained MQTT message: {e}");
+                debug!("Failed to save a retained MQTT message: {e}");
                 0
             }
         }
@@ -171,7 +171,7 @@ impl RetainedStore {
                 _ => log.supersede(old, new),
             };
             if let Err(e) = result {
-                error!("Failed to delete a retained MQTT message: {e}");
+                debug!("Failed to delete a retained MQTT message: {e}");
             }
         }
     }
@@ -179,7 +179,7 @@ impl RetainedStore {
     fn remove_record(&self, seq: u64) {
         if let Some(log) = &self.log {
             if let Err(e) = log.remove(seq) {
-                error!("Failed to delete a retained MQTT message: {e}");
+                debug!("Failed to delete a retained MQTT message: {e}");
             }
         }
     }

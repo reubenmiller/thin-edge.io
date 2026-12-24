@@ -80,6 +80,7 @@ pub(crate) struct Journal {
     sync_always: bool,
     /// Appends and deletes so far; changed under the lock
     writes: AtomicU64,
+    refused: AtomicU64,
     /// Changes when a sync ends, for those that wait for one of another commit
     sync_ended: watch::Sender<()>,
     /// Whether the last write or sync failed, to log it once
@@ -235,6 +236,7 @@ impl Journal {
                 inner: Mutex::new(inner),
                 sync_always,
                 writes: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
                 sync_ended: watch::Sender::new(()),
                 failing: AtomicBool::new(false),
             },
@@ -318,7 +320,15 @@ impl Journal {
             put_optional(&mut record, extra.reply.as_deref());
         }
         record.put_slice(payload);
-        self.append_record(client_id, &record)
+        self.append_record(client_id, &record).inspect_err(|e| {
+            self.refused.fetch_add(1, Ordering::AcqRel);
+            self.failed("write", e)
+        })
+    }
+
+    /// Appends that failed so far: these records are not even in memory here
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Acquire)
     }
 
     /// Appends and deletes so far, to tell whether routing a message wrote any
@@ -328,6 +338,11 @@ impl Journal {
 
     /// Deletes a record
     pub fn remove(&self, id: u64) -> Result<(), StoreError> {
+        self.remove_record(id)
+            .inspect_err(|e| self.failed("write", e))
+    }
+
+    fn remove_record(&self, id: u64) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let Some(place) = inner.records.remove(&id) else {
             return Ok(());
@@ -563,6 +578,11 @@ impl Journal {
                 Err(e) => return self.report("write", Err(e)),
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn refuse_writes(&self, refuse: bool) {
+        self.inner.lock().unwrap().disk.refuse_writes(refuse);
     }
 
     /// Logs a failure when it starts and when it ends, not every time

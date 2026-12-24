@@ -22,17 +22,21 @@ authorization { users = [
 /// A broker configured by `text` and an `mqtt` block with `limits`, with its
 /// state in `dir` if given
 fn broker(text: &str, limits: &str, dir: Option<&Utf8Path>) -> Arc<Mqtt> {
+    let persistence = dir.map(|dir| Persistence {
+        dir: dir.to_owned(),
+        recent: Some(dir.join("recent")),
+        sync_always: false,
+    });
+    broker_with(text, limits, persistence)
+}
+
+fn broker_with(text: &str, limits: &str, persistence: Option<Persistence>) -> Arc<Mqtt> {
     let config: BrokerConfig = format!("{text}\nmqtt {{ listen: 127.0.0.1:0\n{limits}\n}}")
         .parse()
         .unwrap();
     let accounts = Accounts::single();
     let auth =
         Authenticator::new(config.auth.as_ref(), None, false, &accounts, Scope::Mqtt).unwrap();
-    let persistence = dir.map(|dir| Persistence {
-        dir: dir.to_owned(),
-        recent: Some(dir.join("recent")),
-        sync_always: false,
-    });
     Mqtt::new(
         Broker::new(config),
         persistence,
@@ -1246,4 +1250,78 @@ async fn an_error_after_a_pubrec_ends_the_exchange() {
     drop(mqtt);
     let (_, owed) = Journal::open(&dir.join("mqtt-queue"), None, true).unwrap();
     assert!(owed.is_empty(), "{owed:?}");
+}
+
+/// The answers to a publish of each kind while the disk is full, and what the
+/// offline subscriber gets after the space is back and the broker was killed
+async fn publish_on_a_full_disk(sync_always: bool) -> (Vec<Option<u8>>, Vec<String>) {
+    let (_tmp, dir) = temp();
+    let start = || {
+        broker_with(
+            "",
+            "",
+            Some(Persistence {
+                dir: dir.clone(),
+                recent: None,
+                sync_always,
+            }),
+        )
+    };
+    let mqtt = start();
+    let mut subscriber = Client::resume(&mqtt, "subscriber").await;
+    subscriber.subscribe("t", 2).await;
+    subscriber.disconnect().await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.publish("t", "before").await;
+
+    let journal = mqtt.journal.clone().unwrap();
+    journal.refuse_writes(true);
+    let mut answers = Vec::new();
+    for (payload, qos) in [("one", 1), ("two", 2)] {
+        let mut publisher = Client::resume(&mqtt, payload).await;
+        publisher.send(&publish("t", payload, qos, 9)).await;
+        answers.push(publisher.read().await.map(|(first, _)| first));
+    }
+    // So much is buffered that nothing more is taken
+    let large = "x".repeat(100_000);
+    for _ in 0..2 {
+        let mut publisher = Client::connect(&mqtt, "large").await;
+        publisher.send(&publish("t", &large, 1, 9)).await;
+        answers.push(publisher.read().await.map(|(first, _)| first));
+    }
+    journal.refuse_writes(false);
+
+    // The clients try again, as they were not answered
+    for (payload, qos) in [("one", 1), ("two", 2)] {
+        let mut publisher = Client::resume(&mqtt, payload).await;
+        publisher
+            .send(&publish_with("t", payload, qos, 9, false, true))
+            .await;
+        let answer = publisher.read().await.map(|(first, _)| first);
+        assert_eq!(answer, Some(if qos == 1 { PUBACK } else { 0x50 }));
+    }
+    drop(journal);
+    drop(mqtt); // Killed: nothing is saved
+
+    let mut subscriber = Client::resume(&start(), "subscriber").await;
+    let mut got = subscriber.payloads().await;
+    got.retain(|payload| payload.len() < 100);
+    got.dedup();
+    (answers, got)
+}
+
+#[tokio::test]
+async fn with_sync_always_a_publish_that_cannot_be_stored_is_not_acknowledged() {
+    let (answers, got) = publish_on_a_full_disk(true).await;
+    // All were disconnected instead
+    assert_eq!(answers, [None; 4]);
+    for payload in ["before", "one", "two"] {
+        assert!(got.iter().any(|p| p == payload), "{payload} in {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn by_default_a_full_disk_does_not_stop_publishers() {
+    let (answers, _) = publish_on_a_full_disk(false).await;
+    assert_eq!(answers, [PUBACK, 0x50, PUBACK, PUBACK].map(Some));
 }

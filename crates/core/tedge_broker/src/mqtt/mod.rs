@@ -307,7 +307,7 @@ impl DeliveryLog for SessionLog {
         {
             Ok(seq) => Some(seq),
             Err(e) => {
-                error!(
+                debug!(
                     "Failed to queue a message for MQTT session {:?}: {e}",
                     self.client_id
                 );
@@ -318,7 +318,7 @@ impl DeliveryLog for SessionLog {
 
     fn forget(&self, seq: u64) {
         if let Err(e) = self.journal.remove(seq) {
-            error!("Failed to remove a delivered message from the MQTT queue: {e}");
+            debug!("Failed to remove a delivered message from the MQTT queue: {e}");
         }
     }
 }
@@ -587,6 +587,11 @@ pub(crate) enum MqttError {
 
     #[error("The previous connection with this client id did not end")]
     SessionBusy,
+
+    /// The client is not to take its publish for stored. It sends it again
+    /// when it reconnects
+    #[error("Its messages cannot be stored")]
+    NotStored,
 }
 
 impl MqttError {
@@ -603,6 +608,7 @@ impl MqttError {
             MqttError::TopicAlias(_) => Some(reason::TOPIC_ALIAS_INVALID),
             MqttError::KeepAlive => Some(reason::KEEP_ALIVE_TIMEOUT),
             MqttError::TakenOver => Some(reason::SESSION_TAKEN_OVER),
+            MqttError::NotStored => Some(reason::QUOTA_EXCEEDED),
         }
     }
 }
@@ -905,14 +911,26 @@ impl Mqtt {
         }
     }
 
-    /// Commits every journal; see [Journal::commit]
-    fn commit_logs(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    /// Commits every journal; see [Journal::commit]. Returns whether publishers
+    /// may be told that their messages are stored.
+    ///
+    /// Without `sync_always` they are, whatever happens: a full disk would
+    /// otherwise stop the device from working, where mosquitto goes on.
+    fn commit_logs(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let logs = self.logs.clone();
+        let sync_always = self.sync_always;
         async move {
+            let mut stored = true;
             for log in logs {
-                log.commit().await;
+                stored &= log.commit().await;
             }
+            stored || !sync_always
         }
+    }
+
+    /// Records that the journals did not take so far
+    fn log_refusals(&self) -> u64 {
+        self.logs.iter().map(|log| log.refused()).sum()
     }
 
     /// Writes to the journals so far, to tell whether routing a message wrote any
@@ -1059,21 +1077,13 @@ impl Mqtt {
             listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string()),
             if security.tls.is_some() { " (TLS)" } else { "" }
         );
-        // Records younger than half the interval wait for the next tick, half
-        // an interval later: messages in delivery just now stay off the disk,
-        // and no record waits longer than the interval.
-        let age = self.autosave / 2;
-        let mut autosave = tokio::time::interval(age.max(Duration::from_millis(1)));
+        if save && self.state_file.is_some() {
+            // Not in the loop below, as nobody could connect while the disk is slow
+            tokio::spawn(self.clone().save_periodically(shutdown.clone()));
+        }
         loop {
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
-                _ = autosave.tick(), if save && self.state_file.is_some() => {
-                    if self.needs_saving() {
-                        self.save_unless(|_| false, false).await;
-                    }
-                    self.sync_journal(age).await;
-                    continue;
-                }
                 _ = shutdown.cancelled() => return,
             };
             match accepted {
@@ -1094,6 +1104,27 @@ impl Mqtt {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+        }
+    }
+
+    /// Saves the state, and moves what is still owed from RAM to the disk
+    async fn save_periodically(self: Arc<Self>, shutdown: CancellationToken) {
+        // Records younger than half the interval wait for the next tick, half
+        // an interval later: messages in delivery just now stay off the disk,
+        // and no record waits longer than the interval.
+        let age = self.autosave / 2;
+        let mut autosave = tokio::time::interval(age.max(Duration::from_millis(1)));
+        autosave.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = autosave.tick() => {}
+                // Saved once more when the connections are closed
+                _ = shutdown.cancelled() => return,
+            }
+            if self.needs_saving() {
+                self.save_unless(|_| false, false).await;
+            }
+            self.sync_journal(age).await;
         }
     }
 
@@ -1548,7 +1579,7 @@ impl Mqtt {
         let mut waiting: Option<tokio::task::JoinHandle<()>> = None;
         // Its subscriptions are being saved: the SUBACK has to wait
         let mut saving: Option<tokio::task::JoinHandle<()>> = None;
-        let mut commit: Option<tokio::task::JoinHandle<()>> = None;
+        let mut commit: Option<tokio::task::JoinHandle<bool>> = None;
         let mut committing_below = 0;
 
         loop {
@@ -1573,15 +1604,23 @@ impl Mqtt {
                 if let Some(closed) = closed {
                     let commit_now = session.commit_now.then(|| self.commit_logs());
                     let settled = tokio::spawn(async move {
-                        for task in [waiting, saving, commit].into_iter().flatten() {
+                        for task in [waiting, saving].into_iter().flatten() {
                             let _ = task.await;
                         }
-                        if let Some(commit) = commit_now {
-                            commit.await;
+                        let mut stored = true;
+                        if let Some(commit) = commit {
+                            stored = matches!(commit.await, Ok(true));
                         }
+                        if let Some(commit) = commit_now {
+                            stored &= commit.await;
+                        }
+                        stored
                     });
                     tokio::select! {
-                        _ = settled => {
+                        stored = settled => {
+                            if !matches!(stored, Ok(true)) {
+                                return Err(MqttError::NotStored);
+                            }
                             session.committed_below = session.next_ack;
                             session.flush_acks(&mut wbuf);
                             out.extend_from_slice(&wbuf);
@@ -1609,6 +1648,7 @@ impl Mqtt {
                 if self.sync_always {
                     commit = Some(tokio::spawn(self.commit_logs()));
                 } else {
+                    // Always true: only `sync_always` holds an ack back
                     self.commit_logs().await;
                     session.committed_below = committing_below;
                 }
@@ -1700,8 +1740,11 @@ impl Mqtt {
                     saving = None;
                     deadline.as_mut().reset(Instant::now() + keep_alive_timeout);
                 }
-                _ = async { commit.as_mut().expect("checked").await }, if commit.is_some() => {
+                stored = async { commit.as_mut().expect("checked").await }, if commit.is_some() => {
                     commit = None;
+                    if !matches!(stored, Ok(true)) {
+                        return Err(MqttError::NotStored);
+                    }
                     session.committed_below = committing_below;
                 }
                 Some(ack) = store_acks.recv() => {
@@ -1928,6 +1971,7 @@ impl Mqtt {
         // QoS 2 is routed once; a resent duplicate is only acknowledged.
         let first = publish.qos == 1 || session.incoming_qos2.insert(publish.pid);
         let writes = self.log_writes();
+        let refusals = self.log_refusals();
         let n = session.next_ack;
         session.next_ack += 1;
         let ack_subject = Bytes::from(format!(
@@ -1955,7 +1999,12 @@ impl Mqtt {
                 Some(ack_subject),
                 Some(&mut session.blocked),
             );
-        let journaled = self.log_writes() != writes;
+        if self.sync_always && self.log_refusals() != refusals {
+            return Err(MqttError::NotStored);
+        }
+        // The first one of a duplicate may not have been acknowledged because
+        // it could not be stored
+        let journaled = self.log_writes() != writes || !first;
         session.commit_now |= journaled;
         session.acks.push_back(PendingAck {
             n,
@@ -2364,7 +2413,7 @@ where
 fn forget(journal: &Option<Arc<Journal>>, seq: u64) {
     if let (Some(journal), true) = (journal, seq > 0) {
         if let Err(e) = journal.remove(seq) {
-            error!("Failed to remove a delivered message from the MQTT queue: {e}");
+            debug!("Failed to remove a delivered message from the MQTT queue: {e}");
         }
     }
 }
