@@ -110,11 +110,12 @@ Without `sync_interval: always`, "stored" survives a crash of the broker but
 not a power cut. With it, the broker syncs to disk before acknowledging.
 
 To spare flash storage, both logs have two tiers: a new record goes to a
-directory in RAM (`runtime_dir`, `/run/tedge-broker` for the service), and only
-what is still live after half the sync interval moves to `store_dir`, which is
-then synced. Messages delivered before that never reach the disk. A crash loses
-nothing, a power cut what is younger than the interval. Without a tmpfs, or
-with `sync_interval: always`, records go straight to `store_dir`.
+directory in RAM (`runtime_dir`, by default `/run/tedge-broker` for the service
+and `/run/tedge-run-broker` in `tedge run all`), and only what is still live
+after half the sync interval moves to `store_dir`, which is then synced.
+Messages delivered before that never reach the disk. A crash loses nothing, a
+power cut what is younger than the interval. Without a tmpfs, or with
+`sync_interval: always`, records go straight to `store_dir`.
 
 Each session queues up to 10,000 messages and keeps up to 100 QoS 1/2
 messages in flight. When the queue of a connected client is full, the

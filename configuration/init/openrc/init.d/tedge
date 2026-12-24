@@ -37,7 +37,7 @@ start_pre()
     tedge init ||:
     if [ -n "$command_user" ]; then
         # For the messages of the embedded broker that are not on the disk yet
-        checkpath --directory --mode 0700 --owner "$command_user" /run/tedge-broker
+        checkpath --directory --mode 0700 --owner "$command_user" /run/tedge-run-broker
         checkpath --file --owner "$command_user" "$TEDGE_LOGFILE"
     fi
 }

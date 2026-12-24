@@ -4,6 +4,7 @@
 #[cfg(unix)]
 use crate::privileges;
 use crate::*;
+use camino::Utf8Path;
 use tedge_config::cli::CommonArgs;
 use tedge_config::log_init_reloadable_for_services;
 use tedge_config::LogLevelReloadHandle;
@@ -97,19 +98,29 @@ pub const EXIT_PORT_IN_USE: i32 = 255;
 pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     // Before opening anything, so that the files it creates are the user's
     #[cfg(unix)]
-    let switched = privileges::switch_to_system_user(&opt.common.config_dir, &RUNTIME_DIR)?;
+    let switched = privileges::switch_to_system_user(
+        &opt.common.config_dir,
+        &default_runtime_dir(STANDALONE_RUNTIME_DIR),
+    )?;
     let log_reload = log_init_reloadable_for_services(
         &["tedge-broker"],
         &opt.common.log_args,
         &opt.common.config_dir,
     )?;
     #[cfg(unix)]
-    if let Some(to) = switched {
+    if let Some((to, runtime_dir)) = switched {
         tracing::info!(
             "Running as the user {} and group {} of system.toml",
             to.user,
             to.group
         );
+        if let Err(err) = runtime_dir {
+            warn!(
+                "Cannot give {} to the user {}, so messages a crash left there may be lost: {err}",
+                default_runtime_dir(STANDALONE_RUNTIME_DIR),
+                to.user
+            );
+        }
     }
 
     let overrides = Overrides {
@@ -128,7 +139,7 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         // Without a configuration file, the broker is configured by tedge.toml, as in `tedge run all`
         None => {
             let tedge_config = TEdgeConfig::load(&opt.common.config_dir).await?;
-            start_with_tedge_config(&tedge_config, &overrides).await
+            start_as(STANDALONE_RUNTIME_DIR, &tedge_config, &overrides).await
         }
     }
     .map_err(exit_if_port_in_use)?;
@@ -144,34 +155,54 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     broker.stop().await
 }
 
-/// Where systemd or, as root, the broker itself creates the runtime directory
-static RUNTIME_DIR: std::sync::LazyLock<Utf8PathBuf> = std::sync::LazyLock::new(|| {
-    systemd_runtime_dir(std::env::var("RUNTIME_DIRECTORY").ok().as_deref())
-        .unwrap_or_else(|| "/run/tedge-broker".into())
-});
+/// Names the runtime directory of tedge-broker.service, and of the broker inside
+/// `tedge run all` (tedge.service). They differ, as systemd deletes the runtime
+/// directory of a service that stops, even if another service still uses it.
+const STANDALONE_RUNTIME_DIR: &str = "tedge-broker";
+const EMBEDDED_RUNTIME_DIR: &str = "tedge-run-broker";
 
-/// The broker's directory among those of the unit's `RuntimeDirectory=`
-fn systemd_runtime_dir(directories: Option<&str>) -> Option<Utf8PathBuf> {
-    directories?
-        .split(':')
-        .map(Utf8PathBuf::from)
-        .find(|dir| dir.file_name() == Some("tedge-broker"))
+/// Where systemd, an init script or, as root, the broker itself creates the
+/// runtime directory `name`
+fn default_runtime_dir(name: &str) -> Utf8PathBuf {
+    systemd_runtime_dir(std::env::var("RUNTIME_DIRECTORY").ok().as_deref(), name)
+        .unwrap_or_else(|| Utf8Path::new("/run").join(name))
+}
+
+/// The broker's directory among those of the unit's `RuntimeDirectory=`, which
+/// has the standalone name in a tedge.service of an earlier version
+fn systemd_runtime_dir(directories: Option<&str>, name: &str) -> Option<Utf8PathBuf> {
+    let find = |name| {
+        directories?
+            .split(':')
+            .map(Utf8PathBuf::from)
+            .find(|dir| dir.file_name() == Some(name))
+    };
+    find(name).or_else(|| find(STANDALONE_RUNTIME_DIR))
 }
 
 /// The directory for records that need not reach the disk before the next
-/// sync: the unit's, or `tedge-broker` in `run.path`
-fn runtime_dir(config: &TEdgeConfig) -> Utf8PathBuf {
+/// sync: the unit's, or `name` in `run.path`
+fn runtime_dir(config: &TEdgeConfig, name: &str) -> Utf8PathBuf {
     let run = Utf8PathBuf::from(config.run.path.clone());
     if run == "/run" {
-        return RUNTIME_DIR.clone();
+        return default_runtime_dir(name);
     }
-    run.join("tedge-broker")
+    run.join(name)
+}
+
+/// Starts the broker inside `tedge run all`, as configured in tedge.toml
+pub async fn start_with_tedge_config(
+    config: &TEdgeConfig,
+    overrides: &Overrides,
+) -> anyhow::Result<RunningBroker> {
+    start_as(EMBEDDED_RUNTIME_DIR, config, overrides).await
 }
 
 /// Starts the broker as configured in tedge.toml: by `broker.config_file`, or
 /// else by the `broker.*` and `mqtt.bind.*` settings, creating the TEDGE stream.
 /// `overrides` are the settings given on the command line.
-pub async fn start_with_tedge_config(
+async fn start_as(
+    runtime_dir_name: &str,
     config: &TEdgeConfig,
     overrides: &Overrides,
 ) -> anyhow::Result<RunningBroker> {
@@ -189,7 +220,8 @@ pub async fn start_with_tedge_config(
         ),
     };
     if let Some(js) = broker_config.0.jetstream.as_mut() {
-        js.runtime_dir.get_or_insert_with(|| runtime_dir(config));
+        js.runtime_dir
+            .get_or_insert_with(|| runtime_dir(config, runtime_dir_name));
         if local {
             js.sync_interval = config.broker.state.sync_interval.interval();
         }
@@ -701,22 +733,56 @@ mod tests {
 
     #[test]
     fn the_runtime_directory_is_the_one_of_the_unit() {
-        for (env, want) in [
-            (None, None),
-            (Some("/run/tedge-agent"), None),
+        use EMBEDDED_RUNTIME_DIR as EMBEDDED;
+        use STANDALONE_RUNTIME_DIR as STANDALONE;
+        for (env, name, want) in [
+            (None, STANDALONE, None),
+            (Some("/run/tedge-agent"), EMBEDDED, None),
+            (
+                Some("/run/tedge-agent:/run/tedge-run-broker"),
+                EMBEDDED,
+                Some("/run/tedge-run-broker"),
+            ),
+            // tedge.service of an earlier version
             (
                 Some("/run/tedge-agent:/run/tedge-broker"),
+                EMBEDDED,
                 Some("/run/tedge-broker"),
             ),
             (
                 Some("/run/user/0/tedge-broker"),
+                STANDALONE,
                 Some("/run/user/0/tedge-broker"),
             ),
         ] {
-            assert_eq!(systemd_runtime_dir(env), want.map(Utf8PathBuf::from));
+            assert_eq!(systemd_runtime_dir(env, name), want.map(Utf8PathBuf::from));
         }
         let config = TEdgeConfig::load_toml_str("run.path = \"/tmp/run\"");
-        assert_eq!(runtime_dir(&config), "/tmp/run/tedge-broker");
+        assert_eq!(runtime_dir(&config, STANDALONE), "/tmp/run/tedge-broker");
+        assert_eq!(runtime_dir(&config, EMBEDDED), "/tmp/run/tedge-run-broker");
+    }
+
+    /// systemd deletes the `RuntimeDirectory=` of a unit that stops
+    #[test]
+    fn no_other_unit_has_the_runtime_directory_of_the_broker() {
+        let units =
+            Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../configuration/init/systemd");
+        let mut owners = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for unit in std::fs::read_dir(units).unwrap() {
+            let unit = unit.unwrap();
+            let text = std::fs::read_to_string(unit.path()).unwrap_or_default();
+            for dirs in text
+                .lines()
+                .filter_map(|l| l.strip_prefix("RuntimeDirectory="))
+            {
+                for dir in dirs.split_whitespace() {
+                    let unit = unit.file_name().into_string().unwrap();
+                    owners.entry(dir.into()).or_default().push(unit);
+                }
+            }
+        }
+        assert_eq!(owners[STANDALONE_RUNTIME_DIR], ["tedge-broker.service"]);
+        assert_eq!(owners[EMBEDDED_RUNTIME_DIR], ["tedge.service"]);
     }
 
     #[test]
