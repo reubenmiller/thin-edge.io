@@ -2,6 +2,7 @@
 
 use camino::Utf8Path;
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Result;
 use std::io::Write;
 
@@ -29,16 +30,52 @@ pub(crate) fn sync_dir(_dir: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
+/// Files created with these options are for the user of the broker only: they
+/// hold messages that not every local user may read
+#[cfg(unix)]
+pub(crate) fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600)
+}
+
+/// On Windows, files have the permissions of the directory they are in
+#[cfg(not(unix))]
+pub(crate) fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    options
+}
+
+/// Creates a directory and those above it, for the user of the broker only. An
+/// existing one that others can read, of an earlier version, is closed to them
+pub(crate) fn create_private_dir(dir: &Utf8Path) -> Result<()> {
+    let created = !dir.exists();
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(dir)?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            permissions.set_mode(permissions.mode() & 0o700);
+            // Someone else's directory works too, as it did before
+            let _ = std::fs::set_permissions(dir, permissions);
+        }
+    }
+    match dir.parent() {
+        Some(parent) if created && !parent.as_str().is_empty() => sync_dir(parent),
+        _ => Ok(()),
+    }
+}
+
 /// Replaces the content of `path`: after a crash or a power cut, the file has
 /// either the old or the new content
 pub(crate) fn write_atomically(path: &Utf8Path, content: &[u8]) -> Result<()> {
     // One writer per file, so a fixed name is enough, and a crash leaves at
     // most one temporary file behind, which the next write replaces
     let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().unwrap_or("state")));
-    let written = File::create(&tmp).and_then(|mut file| {
-        file.write_all(content)?;
-        file.sync_data()
-    });
+    let written = private(OpenOptions::new().create(true).write(true).truncate(true))
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(content)?;
+            file.sync_data()
+        });
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

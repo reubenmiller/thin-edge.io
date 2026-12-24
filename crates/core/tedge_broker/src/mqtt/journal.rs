@@ -156,6 +156,7 @@ impl Journal {
             segment_size: RECENT_SEGMENT,
             // All of it, as its messages are deleted soon
             cached_segments: (2 * RECENT_BYTES / RECENT_SEGMENT) as usize,
+            in_ram: true,
             ..disk_config.clone()
         };
         let mut disk = StreamStore::open(dir, disk_config)?;

@@ -135,7 +135,7 @@ fn garbage_after_the_last_record_is_discarded() {
 }
 
 #[test]
-fn corruption_in_an_older_segment_is_reported_not_hidden() {
+fn a_damaged_message_in_an_older_segment_is_the_only_one_lost() {
     let t = TestStore::new();
     let mut store = t.open(small_segments());
     for i in 0..40 {
@@ -145,13 +145,346 @@ fn corruption_in_an_older_segment_is_reported_not_hidden() {
 
     let first = t.path.join(&t.segment_files()[0]);
     let mut data = std::fs::read(&first).unwrap();
-    data[10] ^= 0x40;
+    let at = data.windows(9).position(|w| w == b"message 2").unwrap();
+    data[at] ^= 0x40;
     std::fs::write(&first, data).unwrap();
 
+    let mut store = t.open(small_segments());
+    let mut expected: Vec<String> = (0..40).map(|i| format!("message {i}")).collect();
+    expected.remove(2);
+    assert_eq!(payloads(&mut store), expected);
+    assert_eq!(store.state().msgs, 39);
+    assert_eq!(store.get(3).unwrap(), None);
+    assert_eq!(store.get(4).unwrap().unwrap().payload, "message 3");
+    assert_eq!(append(&mut store, "s", "next"), 41);
+}
+
+#[test]
+fn an_older_segment_cut_short_loses_only_its_end() {
+    // The power fails after a segment was closed but before it was synced
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=80 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    drop(store);
+    let files = t.segment_files();
+    let cut = t.path.join(&files[1]);
+    truncate(&cut, std::fs::metadata(&cut).unwrap().len() / 2).unwrap();
+
+    for _ in 0..2 {
+        let mut store = t.open(small_segments());
+        let left = payloads(&mut store);
+        assert!((60..80).contains(&left.len()), "{}", left.len());
+        assert_eq!(left.first().unwrap(), "message 1");
+        assert_eq!(left.last().unwrap(), "message 80");
+        assert_eq!(store.state().last_seq, 80);
+        assert_eq!(store.state().msgs, left.len() as u64);
+    }
+}
+
+#[test]
+fn a_damaged_message_in_the_active_segment_keeps_those_after_it() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    for i in 0..10 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    drop(store);
+    let path = t.path.join(&t.segment_files()[0]);
+    let mut data = std::fs::read(&path).unwrap();
+    let at = data.windows(9).position(|w| w == b"message 4").unwrap();
+    data[at] ^= 1;
+    std::fs::write(&path, data).unwrap();
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.state().msgs, 9);
+    assert_eq!(append(&mut store, "s", "new"), 11);
+    drop(store);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.get(10).unwrap().unwrap().payload, "message 9");
+    assert_eq!(store.get(11).unwrap().unwrap().payload, "new");
+}
+
+#[test]
+fn files_of_a_later_version_are_left_alone() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    append(&mut store, "s", "a");
+    drop(store);
+    let path = t.path.join(&t.segment_files()[0]);
+    let mut data = std::fs::read(&path).unwrap();
+    let body = [9, 1];
+    data.push(body.len() as u8 + 4);
+    data.extend_from_slice(&body);
+    data.extend_from_slice(&record::crc32(&body).to_le_bytes());
+    std::fs::write(&path, &data).unwrap();
     assert!(matches!(
-        StreamStore::open(&t.path, small_segments()),
-        Err(StoreError::Corrupt { .. })
+        StreamStore::open(&t.path, StoreConfig::default()),
+        Err(StoreError::Newer { .. })
     ));
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+
+#[test]
+fn a_damaged_head_file_does_not_make_the_messages_unusable() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    append(&mut store, "s", "a");
+    drop(store);
+    std::fs::write(t.path.join(HEAD_FILE), "{\"first").unwrap();
+    assert_eq!(payloads(&mut t.open(StoreConfig::default())), vec!["a"]);
+}
+
+/// A stand-in for a full disk: the active segment opened read-only refuses
+/// every write, and `written` puts a part of the data in it, as a write that
+/// runs out of space does
+fn fail_writes(store: &mut StreamStore, written: usize) {
+    let path = store.segments.last().unwrap().path.clone();
+    let part = store.wbuf[..written].to_vec();
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&part).unwrap();
+    store.writer = Some(File::open(&path).unwrap());
+}
+
+fn space_returns(store: &mut StreamStore) {
+    let path = &store.segments.last().unwrap().path;
+    store.writer = Some(OpenOptions::new().append(true).open(path).unwrap());
+}
+
+#[test]
+fn a_failed_write_leaves_no_trace_in_the_file() {
+    let t = TestStore::new();
+    let config = StoreConfig {
+        sync: SyncPolicy::Never,
+        ..StoreConfig::default()
+    };
+    let mut store = t.open(config.clone());
+    for i in 1..=10 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    store.flush().unwrap();
+    for round in 0..3 {
+        for i in 0..10 {
+            append(&mut store, "s", &format!("message {}", 11 + 10 * round + i));
+        }
+        fail_writes(&mut store, 25);
+        assert!(store.flush().is_err());
+        assert!(store.is_dirty());
+        space_returns(&mut store);
+        // Not yet written, and still readable
+        let last = store.state().last_seq;
+        assert_eq!(
+            store.get(last).unwrap().unwrap().payload,
+            format!("message {last}")
+        );
+    }
+    store.sync().unwrap();
+    let expected: Vec<String> = (1..=40).map(|i| format!("message {i}")).collect();
+    assert_eq!(payloads(&mut store), expected);
+    std::mem::forget(store); // A crash
+    assert_eq!(payloads(&mut t.open(config)), expected);
+}
+
+#[test]
+fn appends_are_refused_while_the_buffer_cannot_be_written() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig {
+        sync: SyncPolicy::Never,
+        ..StoreConfig::default()
+    });
+    append(&mut store, "s", "first");
+    store.flush().unwrap();
+    fail_writes(&mut store, 0);
+    let payload = [0u8; 1000];
+    let mut appended = 1;
+    let mut refused = 0;
+    for _ in 0..500 {
+        match store.append(b"s", None, &payload, 1) {
+            Ok(_) => appended += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 400, "{refused}");
+    // What was refused was not stored
+    assert_eq!(store.state().msgs, appended);
+    assert!(store.wbuf.len() < 2 * WRITE_BUFFER);
+    space_returns(&mut store);
+    append(&mut store, "s", "again");
+    assert_eq!(store.state().msgs, appended + 1);
+}
+
+#[test]
+fn a_failed_sync_is_tried_again_with_the_next() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "s", "a");
+    let mark = store.sync_mark();
+    let mut work = store.take_sync_work().unwrap().unwrap();
+    // A directory that is gone cannot be synced
+    work.dir = Some(t.path.join("gone"));
+    assert!(work.run().is_err());
+    assert!(!store.is_synced(mark));
+    assert!(store.is_dirty());
+    // Put right, as nothing else can be done about it here
+    store.progress().failed[0].dir = Some(t.path.clone());
+    let work = store.take_sync_work().unwrap().expect("another try");
+    assert_eq!(work.files.len(), 1);
+    work.run().unwrap();
+    assert!(store.is_synced(mark));
+    assert!(!store.is_dirty());
+}
+
+#[test]
+fn a_left_over_segment_file_does_not_stop_the_store() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    append(&mut store, "s", "a");
+    // As if the file had been created but could not be opened a second time
+    std::fs::write(t.path.join(format!("{:020}{SEGMENT_SUFFIX}", 100)), "x").unwrap();
+    store.skip_to(100).unwrap();
+    assert_eq!(append(&mut store, "s", "b"), 100);
+    drop(store);
+    assert_eq!(payloads(&mut t.open(small_segments())), vec!["a", "b"]);
+}
+
+fn never_sync() -> StoreConfig {
+    StoreConfig {
+        sync: SyncPolicy::Never,
+        segment_size: 64 * 1024,
+        ..StoreConfig::default()
+    }
+}
+
+#[test]
+fn one_old_message_does_not_keep_the_segments_after_it() {
+    let t = TestStore::new();
+    let mut store = t.open(never_sync());
+    append(&mut store, "config", "kept");
+    let mut last = 0;
+    for i in 0..20_000 {
+        let seq = append(&mut store, "status", &format!("{i:0200}"));
+        if last > 0 {
+            store.delete(last).unwrap();
+        }
+        last = seq;
+        if i % 1000 == 0 {
+            store.sync().unwrap();
+        }
+    }
+    store.sync().unwrap();
+    assert_eq!(store.state().msgs, 2);
+    assert!(store.file_bytes() < 300_000, "{}", store.file_bytes());
+    let files = t.segment_files().len();
+    assert!(files <= 4, "{files}");
+    assert!(store.deleted.ranges() <= 4);
+    assert_eq!(store.num_deleted(), last - 2);
+    assert_eq!(store.count_from(1), 2);
+    let state = store.state();
+    drop(store);
+    let mut store = t.open(never_sync());
+    assert_eq!(store.state(), state);
+    assert_eq!(store.get(1).unwrap().unwrap().payload, "kept");
+    assert_eq!(store.next_from(2).unwrap().unwrap().seq, last);
+}
+
+/// Deletes, limits, purges, restarts and crashes at random: what is stored
+/// stays the same as in a plain map, and the files in proportion to it
+#[test]
+fn compaction_never_changes_what_is_stored() {
+    // More of them with STORE_TEST_SEEDS=from..to
+    let seeds = std::env::var("STORE_TEST_SEEDS").unwrap_or("0..5".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse().unwrap()..to.parse().unwrap() {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let t = TestStore::new();
+        let config = StoreConfig {
+            segment_size: 32 * 1024,
+            ..never_sync()
+        };
+        let mut store = t.open(config.clone());
+        let mut model: std::collections::BTreeMap<u64, String> = Default::default();
+        // Some rounds keep few keys, others many
+        let keep = rng.usize(1..400);
+        for step in 0..5_000 {
+            let payload = format!("{step:0>width$}", width = rng.usize(5..200));
+            let seq = append(&mut store, "s", &payload);
+            model.insert(seq, payload);
+            while model.len() > keep {
+                // Mostly a recent one, so that old ones stay scattered
+                let recent = model.len() - 1 - rng.usize(0..model.len().min(20));
+                let k = if rng.u8(0..50) == 0 { 0 } else { recent };
+                let seq = *model.keys().nth(k).unwrap();
+                model.remove(&seq);
+                assert!(store.delete(seq).unwrap());
+            }
+            match rng.u32(0..1_600) {
+                0 => {
+                    let to = *model.keys().nth(model.len() / 3).unwrap();
+                    store.purge_before(to).unwrap();
+                    model.retain(|s, _| *s >= to);
+                }
+                1..=4 => {
+                    store.flush().unwrap();
+                    std::mem::forget(store); // The process is killed
+                    store = t.open(config.clone());
+                }
+                5..=8 => {
+                    drop(store);
+                    store = t.open(config.clone());
+                }
+                9..=30 => store.sync().unwrap(),
+                _ => {}
+            }
+            if step % 997 == 0 || step == 4_999 {
+                let mut seq = 0;
+                let mut left = Vec::new();
+                while let Some(m) = store.next_from(seq + 1).unwrap() {
+                    seq = m.seq;
+                    left.push((seq, String::from_utf8(m.payload.to_vec()).unwrap()));
+                }
+                let expected: Vec<_> = model.iter().map(|(s, p)| (*s, p.clone())).collect();
+                let only = |a: &[(u64, String)], b: &[(u64, String)]| -> Vec<u64> {
+                    a.iter().filter(|m| !b.contains(m)).map(|m| m.0).collect()
+                };
+                assert!(
+                    left == expected,
+                    "seed {seed}, step {step}: extra {:?}, missing {:?}",
+                    only(&left, &expected),
+                    only(&expected, &left)
+                );
+                assert_eq!(store.state().msgs, model.len() as u64, "seed {seed}");
+                let from = rng.u64(1..=seq);
+                assert_eq!(store.count_from(from), model.range(from..).count() as u64);
+                let live: u64 = store.segments.iter().map(|s| s.live).sum();
+                assert_eq!(live, store.state().bytes, "seed {seed}, step {step}");
+            }
+        }
+        store.sync().unwrap();
+        let (files, live) = (store.file_bytes(), store.state().bytes);
+        // Per segment: a quarter live, or less than 8 KiB to free
+        let bound = 5 * live + store.segments.len() as u64 * 12_000 + 5 * 32 * 1024;
+        assert!(files < bound, "seed {seed}: {files} bytes for {live}");
+        store.sync().unwrap();
+        assert_eq!(t.segment_files().len(), store.segments.len(), "seed {seed}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stored_messages_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = TestStore::new();
+    let mode = |path: &Utf8Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // A directory of an earlier version
+    std::fs::create_dir_all(&t.path).unwrap();
+    std::fs::set_permissions(&t.path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut store = t.open(small_segments());
+    append(&mut store, "s", "a");
+    store.purge().unwrap();
+    append(&mut store, "s", "b");
+    assert_eq!(mode(&t.path), 0o700);
+    assert_eq!(mode(&t.path.join(&t.segment_files()[0])), 0o600);
+    assert_eq!(mode(&t.path.join(HEAD_FILE)), 0o600);
 }
 
 #[test]
@@ -383,8 +716,8 @@ fn overlapping_segments_do_not_reuse_sequences() {
     write_segment(&t, "00000000000000000001", &["a", "b", "c"]);
     write_segment(&t, "00000000000000000002", &["x"]);
     let mut store = t.open(StoreConfig::default());
-    assert_eq!(payloads(&mut store), vec!["a", "b", "c"]);
-    assert_eq!(store.state().msgs, 3);
+    assert_eq!(payloads(&mut store), vec!["a", "x"]);
+    assert_eq!(store.state().msgs, 2);
 }
 
 #[test]

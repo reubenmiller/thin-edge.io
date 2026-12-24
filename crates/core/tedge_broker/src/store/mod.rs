@@ -4,6 +4,9 @@
 //! first message (`00000000000000000001.seg`). The last segment is the only
 //! one written to; when it reaches the configured size a new one is started.
 //! Old messages are removed from the front, whole segments at a time on disk.
+//! A segment further back whose messages are all deleted is removed too, and
+//! one with few left is rewritten without the deleted ones, so that the files
+//! stay in proportion to what is stored.
 //!
 //! What survives a restart:
 //! - every appended message up to the last completed write (a write cut
@@ -14,15 +17,22 @@
 //! Removal by limits (`max_msgs`, `max_bytes`, `max_age`) is not written
 //! down: the limits are applied again when the store is opened.
 //!
+//! A write that fails, such as on a full disk, leaves nothing behind in the
+//! file: what it was to write stays in memory, and the next write tries again.
+//! Damage to a file costs the messages it hits, not the rest of the store.
+//!
 //! The API is synchronous. The broker calls it from a blocking task, never
 //! directly from async code.
 
 mod consumer;
 mod record;
+mod seqset;
 
 pub use consumer::ConsumerState;
 pub use consumer::ConsumerStateError;
 
+use crate::files::create_private_dir;
+use crate::files::private;
 use crate::files::read_at;
 use crate::files::write_atomically;
 use bytes::Bytes;
@@ -30,6 +40,7 @@ use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use record::Decoded;
 use record::Record;
+use seqset::SeqSet;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -41,6 +52,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
+use tracing::debug;
+use tracing::error;
 use tracing::warn;
 
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -50,6 +63,13 @@ const WRITE_BUFFER: usize = 64 * 1024;
 /// Reads fetch at least this much, so replaying consecutive messages takes
 /// one read per block instead of one per message
 const READ_BLOCK: usize = 64 * 1024;
+/// A segment with less than one part in `SPARSE` left is rewritten without its
+/// deleted messages, if that frees at least `COMPACT_MIN` bytes. Each rewrite
+/// leaves at most a quarter, so all of a segment's together write a third of it
+const SPARSE: u64 = 4;
+const COMPACT_MIN: u64 = 8 * 1024;
+/// More sequences than any segment holds: a damaged count could claim more
+const MAX_SEGMENT_SEQS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPolicy {
@@ -73,6 +93,9 @@ pub struct StoreConfig {
     /// memory; for others, reading or deleting a message reads its segment
     pub cached_segments: usize,
     pub sync: SyncPolicy,
+    /// The directory is in RAM: a power cut takes it whole, so nothing in it
+    /// has to wait for a sync, and the owner need not run any
+    pub in_ram: bool,
 }
 
 impl Default for StoreConfig {
@@ -84,6 +107,7 @@ impl Default for StoreConfig {
             segment_size: 1024 * 1024,
             cached_segments: 2,
             sync: SyncPolicy::Interval(Duration::from_secs(1)),
+            in_ram: false,
         }
     }
 }
@@ -121,11 +145,8 @@ pub enum StoreError {
     #[error("Corrupt record in {path} at offset {offset}")]
     Corrupt { path: Utf8PathBuf, offset: u64 },
 
-    #[error("Invalid {HEAD_FILE} in {dir}: {source}")]
-    Head {
-        dir: Utf8PathBuf,
-        source: serde_json::Error,
-    },
+    #[error("{path} was written by a later version")]
+    Newer { path: Utf8PathBuf },
 
     #[error("No sequence numbers left in {dir}")]
     SequencesExhausted { dir: Utf8PathBuf },
@@ -157,13 +178,28 @@ struct Segment {
     /// Timestamp of the last message, base for the next timestamp delta
     last_ts: i64,
     len: u64,
+    /// Bytes of its messages that are still stored
+    live: u64,
+    /// Rewritten once no more than this is live, after an earlier rewrite
+    compact_at: u64,
     path: Utf8PathBuf,
     index: Option<SegmentIndex>,
 }
 
+/// A segment taken out of the store, whose file is removed with the next sync:
+/// the delete records that outlive it have to be on disk first
+struct Retired {
+    first_seq: u64,
+    last_seq: u64,
+    path: Utf8PathBuf,
+    /// The sync that removes the file
+    mark: Option<u64>,
+}
+
 struct SegmentIndex {
     file: File,
-    /// One entry per message, in sequence order starting at `first_seq`
+    /// One entry per sequence, starting at `first_seq`; of length 0 where
+    /// there is no message any more
     entries: Vec<IndexEntry>,
 }
 
@@ -181,18 +217,28 @@ pub struct StreamStore {
     writer: Option<File>,
     first_seq: u64,
     last_seq: u64,
-    deleted: BTreeSet<u64>,
+    /// Everything before it is gone, as `head.json` says
+    head: u64,
+    /// Sequences after `first_seq` whose message is gone, while their segment
+    /// is still there
+    deleted: SeqSet,
+    /// Those of them that the segment itself says are gone, with no need of a
+    /// delete record
+    skipped: SeqSet,
     msgs: u64,
     bytes: u64,
     /// First sequences of the non-active segments whose index is loaded
     cached: VecDeque<u64>,
     /// Records appended to the active segment but not yet written to it
     wbuf: Vec<u8>,
+    /// Part of a failed write may still be at the end of the active segment
+    torn: bool,
     read_cache: Option<ReadCache>,
     /// Data was written to the active segment since its last sync
     dirty: bool,
     /// Closed segments written to since their last sync
     unsynced: Vec<(Utf8PathBuf, File)>,
+    retired: Vec<Retired>,
     /// Segment files were created or removed since the directory's last sync
     dir_dirty: bool,
     last_sync: Instant,
@@ -209,6 +255,10 @@ struct SyncProgress {
     done_through: u64,
     /// Done ones beyond `done_through`
     done_later: BTreeSet<u64>,
+    /// What failed, for the next `SyncWork` to try again. A write that the
+    /// disk refused is not on disk because a later `fsync` succeeds, but
+    /// nothing better can be done than to tell, and to go on
+    failed: Vec<SyncWork>,
 }
 
 impl SyncProgress {
@@ -234,26 +284,34 @@ struct ReadCache {
 /// store's owner does not wait for the disk
 pub struct SyncWork {
     files: Vec<(Utf8PathBuf, File)>,
+    /// Files to remove once those are synced
+    remove: Vec<Utf8PathBuf>,
     dir: Option<Utf8PathBuf>,
-    number: u64,
+    /// Its number, and those of failed ones it takes over
+    numbers: Vec<u64>,
     synced: Arc<Mutex<SyncProgress>>,
 }
 
 impl SyncWork {
+    /// Runs it. If it fails, what was to be synced does not count as synced,
+    /// and the next `SyncWork` taken from the store tries again.
     pub fn run(self) -> Result<(), StoreError> {
         let result = self.sync();
-        // Counted as done even if it failed: the caller reports the error,
-        // and what waits on it must not wait forever.
-        self.synced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .done(self.number);
+        let synced = self.synced.clone();
+        let mut progress = synced.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(()) => self.numbers.iter().for_each(|n| progress.done(*n)),
+            Err(_) => progress.failed.push(self),
+        }
         result
     }
 
     fn sync(&self) -> Result<(), StoreError> {
         for (path, file) in &self.files {
             file.sync_data().ctx("sync", path)?;
+        }
+        for path in &self.remove {
+            remove_file(path)?;
         }
         if let Some(dir) = &self.dir {
             sync_dir(dir)?;
@@ -273,7 +331,7 @@ impl Drop for StreamStore {
 impl StreamStore {
     /// Opens the store in `dir`, creating it if needed and recovering from a crash
     pub fn open(dir: &Utf8Path, config: StoreConfig) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(dir).ctx("create", dir)?;
+        create_private_dir(dir).ctx("create", dir)?;
         let purged_to = read_head(dir)?.map_or(0, |h| h.first_seq);
 
         let mut names: Vec<(u64, Utf8PathBuf)> = Vec::new();
@@ -296,80 +354,96 @@ impl StreamStore {
             writer: None,
             first_seq: 1,
             last_seq: 0,
-            deleted: BTreeSet::new(),
+            head: purged_to,
+            deleted: SeqSet::default(),
+            skipped: SeqSet::default(),
             msgs: 0,
             bytes: 0,
             cached: VecDeque::new(),
             wbuf: Vec::new(),
+            torn: false,
             read_cache: None,
             dirty: false,
             unsynced: Vec::new(),
+            retired: Vec::new(),
             dir_dirty: false,
             last_sync: Instant::now(),
             sync_taken: 0,
             synced: Arc::new(Mutex::new(SyncProgress::default())),
         };
 
-        let count = names.len();
-        let mut tombstones = Vec::new();
-        for (i, (first_seq, path)) in names.into_iter().enumerate() {
-            // Only a damaged or tampered directory has such files; using
-            // them would give two messages the same sequence.
-            let overlaps = store
-                .segments
-                .last()
-                .is_some_and(|s| first_seq < s.next_seq);
-            if first_seq == 0 || overlaps {
-                warn!("Ignoring {path}: its sequence numbers are taken by other segments");
+        // From the newest to the oldest, as a delete record comes after the
+        // message it deletes: each file is read once, however many deletes
+        let mut deletes = SeqSet::default();
+        for (first_seq, path) in names.into_iter().rev() {
+            if first_seq == 0 {
+                warn!("Ignoring {path}: sequence numbers start at 1");
                 continue;
             }
-            let is_last = i + 1 == count;
-            let scan = scan_segment(&path, is_last)?;
-            let Some(next_seq) = first_seq.checked_add(scan.entries.len() as u64) else {
-                warn!("Ignoring {path}: its sequence numbers run out");
-                continue;
-            };
-            tombstones.extend(scan.tombstones);
-            store.msgs += scan.entries.len() as u64;
-            store.bytes += scan.entries.iter().map(|e| u64::from(e.len)).sum::<u64>();
+            let following = store.segments.last().map(|s: &Segment| s.first_seq);
+            let is_last = following.is_none();
+            let mut scan = scan_segment(&path, is_last, true)?;
+            // Only a damaged or tampered directory has overlapping files;
+            // using them whole would give two messages the same sequence.
+            let room = following.unwrap_or(u64::MAX) - first_seq;
+            if scan.entries.len() as u64 > room {
+                warn!(
+                    "Ignoring the end of {path}: its sequence numbers are taken by other segments"
+                );
+                scan.entries.truncate(room as usize);
+            }
+            for seq in scan.tombstones {
+                deletes.insert(seq);
+            }
+            let next_seq = first_seq + scan.entries.len() as u64;
+            let mut live = 0;
+            for (seq, entry) in (first_seq..next_seq).zip(&scan.entries) {
+                if entry.len == 0 {
+                    store.skipped.insert(seq);
+                    store.deleted.insert(seq);
+                } else if deletes.contains(seq) {
+                    store.deleted.insert(seq);
+                } else if seq >= purged_to {
+                    store.msgs += 1;
+                    live += u64::from(entry.len);
+                }
+            }
+            store.bytes += live;
             store.last_seq = store.last_seq.max(next_seq - 1);
-            let index = if is_last {
-                Some(SegmentIndex {
+            let index = match is_last {
+                true => Some(SegmentIndex {
                     file: File::open(&path).ctx("open", &path)?,
                     entries: scan.entries,
-                })
-            } else {
-                None
+                }),
+                false => None,
             };
             store.segments.push(Segment {
                 first_seq,
                 next_seq,
                 last_ts: scan.last_ts,
                 len: scan.len,
+                live,
+                compact_at: u64::MAX,
                 path,
                 index,
             });
         }
+        store.segments.reverse();
 
-        store.first_seq = store.segments.first().map_or(1, |s| s.first_seq);
         store.last_seq = store.last_seq.max(purged_to.saturating_sub(1));
-        if store.segments.is_empty() {
-            store.first_seq = store.last_seq + 1;
-        }
-        // Messages counted above but already purged or deleted are taken off again.
-        while store.first_seq < purged_to && store.first_seq <= store.last_seq {
-            match store.segment_of(store.first_seq) {
-                Some(_) => store.remove_first()?,
-                // Between segments there is nothing to take off.
-                None => store.first_seq = store.next_segment_start(store.first_seq).min(purged_to),
-            }
-        }
-        store.first_seq = store.first_seq.max(purged_to);
-        for seq in tombstones {
-            store.forget(seq)?;
-        }
+        store.first_seq = match store.segments.first() {
+            Some(first) => first.first_seq.max(purged_to),
+            None => store.last_seq + 1,
+        };
+        store.trim_deleted();
         store.skip_dead_front();
         store.drop_consumed_segments()?;
+        let mut i = 1;
+        while i + 1 < store.segments.len() {
+            if !store.tidy_segment(i) {
+                i += 1;
+            }
+        }
         store.apply_limits(now_nanos())?;
         Ok(store)
     }
@@ -396,13 +470,27 @@ impl StreamStore {
 
     /// Whether anything was written since the last sync
     pub fn is_dirty(&self) -> bool {
-        self.dirty || !self.wbuf.is_empty() || !self.unsynced.is_empty() || self.dir_dirty
+        !self.wbuf.is_empty() || self.has_unsynced() || !self.progress().failed.is_empty()
+    }
+
+    /// Whether anything written to the files is not yet part of a `SyncWork`
+    fn has_unsynced(&self) -> bool {
+        (self.dirty && self.writer.is_some())
+            || !self.unsynced.is_empty()
+            || self.dir_dirty
+            || self.retired.iter().any(|r| r.mark.is_none())
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, SyncProgress> {
+        self.synced.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Writes buffered appends to the segment file (not necessarily to disk)
     ///
     /// Call it before acknowledging appended messages: buffered appends are
-    /// lost if the process dies.
+    /// lost if the process dies. If it fails, they stay buffered, and the file
+    /// is as it was: a part of them in the middle of it would make what is
+    /// written later unreadable.
     pub fn flush(&mut self) -> Result<(), StoreError> {
         if self.wbuf.is_empty() {
             return Ok(());
@@ -415,7 +503,15 @@ impl StreamStore {
             .writer
             .as_mut()
             .expect("buffered appends have a writer");
-        writer.write_all(&self.wbuf).ctx("write", &segment.path)?;
+        let written = segment.len - self.wbuf.len() as u64;
+        if self.torn {
+            truncate(&segment.path, written)?;
+            self.torn = false;
+        }
+        if let Err(e) = writer.write_all(&self.wbuf) {
+            self.torn = truncate(&segment.path, written).is_err();
+            return Err(e).ctx("write", &segment.path);
+        }
         self.wbuf.clear();
         if self.wbuf.capacity() > 4 * WRITE_BUFFER {
             self.wbuf = Vec::new();
@@ -426,7 +522,7 @@ impl StreamStore {
     /// Takes what needs to be synced, so another thread can do it
     pub fn take_sync_work(&mut self) -> Result<Option<SyncWork>, StoreError> {
         self.flush()?;
-        let mut files = std::mem::take(&mut self.unsynced);
+        let mut files = Vec::new();
         if self.dirty {
             if let (Some(writer), Some(segment)) = (&self.writer, self.segments.last()) {
                 files.push((
@@ -435,43 +531,55 @@ impl StreamStore {
                 ));
             }
         }
-        let dir = self.dir_dirty.then(|| self.dir.clone());
-        self.dirty = false;
-        self.dir_dirty = false;
         self.last_sync = Instant::now();
-        if files.is_empty() && dir.is_none() {
+        let failed = std::mem::take(&mut self.progress().failed);
+        if failed.is_empty() && !self.has_unsynced() {
             return Ok(None);
         }
+        files.append(&mut self.unsynced);
         self.sync_taken += 1;
-        Ok(Some(SyncWork {
+        let mut work = SyncWork {
             files,
-            dir,
-            number: self.sync_taken,
+            remove: Vec::new(),
+            dir: self.dir_dirty.then(|| self.dir.clone()),
+            numbers: vec![self.sync_taken],
             synced: self.synced.clone(),
-        }))
+        };
+        self.dirty = false;
+        self.dir_dirty = false;
+        for failed in failed {
+            work.files.extend(failed.files);
+            work.remove.extend(failed.remove);
+            work.dir = work.dir.or(failed.dir);
+            work.numbers.extend(failed.numbers);
+        }
+        let done = self.progress().done_through;
+        self.retired.retain(|r| r.mark.is_none_or(|m| m > done));
+        for retired in self.retired.iter_mut().filter(|r| r.mark.is_none()) {
+            retired.mark = Some(self.sync_taken);
+            work.remove.push(retired.path.clone());
+            work.dir = Some(self.dir.clone());
+        }
+        Ok(Some(work))
     }
 
     /// A mark for everything written so far: once [`Self::is_synced`] says
     /// so for it, all of that is on disk, whichever thread synced it
     pub fn sync_mark(&self) -> u64 {
         // As `take_sync_work` decides whether there is anything to sync
-        let unsynced = !self.wbuf.is_empty()
-            || (self.dirty && self.writer.is_some())
-            || !self.unsynced.is_empty()
-            || self.dir_dirty;
-        self.sync_taken + u64::from(unsynced)
+        self.sync_taken + u64::from(!self.wbuf.is_empty() || self.has_unsynced())
     }
 
     /// Whether what was written before `mark` was taken is on disk
     pub fn is_synced(&self, mark: u64) -> bool {
-        self.synced
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .done_through
-            >= mark
+        self.progress().done_through >= mark
     }
 
     /// Appends a message and returns its sequence number
+    ///
+    /// It fails without appending while earlier messages cannot be written and
+    /// fill the buffer. A message it did append may still fail to be written:
+    /// [`Self::flush`] tells.
     pub fn append(
         &mut self,
         subject: &[u8],
@@ -487,6 +595,9 @@ impl StreamStore {
             });
         }
         let seq = self.last_seq + 1;
+        if self.wbuf.len() >= WRITE_BUFFER {
+            self.flush()?;
+        }
         self.roll_if_needed(seq)?;
         let segment = self
             .segments
@@ -513,22 +624,29 @@ impl StreamStore {
             index.entries.push(entry);
         }
         segment.len += len as u64;
+        segment.live += len as u64;
         segment.next_seq = seq + 1;
         segment.last_ts = timestamp;
         self.last_seq = seq;
         self.msgs += 1;
         self.bytes += len as u64;
         if self.wbuf.len() >= WRITE_BUFFER {
-            self.flush()?;
+            if let Err(e) = self.flush() {
+                debug!("Keeping appended messages in memory for now: {e}");
+            }
         }
         self.after_write()?;
-        self.apply_size_limits()?;
+        // The message is stored whether or not older ones can be removed;
+        // the next append tries that again.
+        if let Err(e) = self.apply_size_limits() {
+            debug!("Failed to apply the limits: {e}");
+        }
         Ok(seq)
     }
 
     /// Returns the message with this sequence, unless it was removed
     pub fn get(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
-        if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(&seq) {
+        if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(seq) {
             return Ok(None);
         }
         let Some(i) = self.segment_of(seq) else {
@@ -624,7 +742,7 @@ impl StreamStore {
     pub fn contains(&self, seq: u64) -> bool {
         seq >= self.first_seq
             && seq <= self.last_seq
-            && !self.deleted.contains(&seq)
+            && !self.deleted.contains(seq)
             && self.segment_of(seq).is_some()
     }
 
@@ -659,7 +777,7 @@ impl StreamStore {
             .iter()
             .map(|s| s.next_seq.saturating_sub(s.first_seq.max(from)))
             .sum();
-        held.saturating_sub(self.deleted.range(from..).count() as u64)
+        held.saturating_sub(self.deleted.count(from, self.last_seq))
     }
 
     /// Returns the first stored message with a sequence of at least `seq`
@@ -673,7 +791,8 @@ impl StreamStore {
             if let Some(msg) = self.get(seq)? {
                 return Ok(Some(msg));
             }
-            seq = self.after_gap(seq + 1);
+            let next = self.deleted.run_end(seq + 1).unwrap_or(seq) + 1;
+            seq = self.after_gap(next);
         }
         Ok(None)
     }
@@ -700,7 +819,7 @@ impl StreamStore {
             let start = entries.partition_point(|e| e.ts < timestamp);
             let found = (start..entries.len())
                 .map(|k| segment.first_seq + k as u64)
-                .find(|seq| *seq >= self.first_seq && !self.deleted.contains(seq));
+                .find(|seq| *seq >= self.first_seq && !self.deleted.contains(*seq));
             if found.is_some() {
                 return Ok(found);
             }
@@ -744,23 +863,28 @@ impl StreamStore {
     pub fn delete(&mut self, seq: u64) -> Result<bool, StoreError> {
         if seq < self.first_seq
             || seq > self.last_seq
-            || self.deleted.contains(&seq)
+            || self.deleted.contains(seq)
             || self.segment_of(seq).is_none()
         {
             return Ok(false);
         }
         self.roll_if_needed(self.last_seq + 1)?;
-        let start = self.wbuf.len();
-        record::encode(&mut self.wbuf, &Record::Delete { seq });
-        let segment = self
-            .segments
-            .last_mut()
-            .expect("roll_if_needed leaves an active segment");
-        segment.len += (self.wbuf.len() - start) as u64;
+        self.write_delete(seq);
         self.forget(seq)?;
         self.after_write()?;
         self.drop_consumed_segments()?;
+        if let Some(i) = self.segment_of(seq) {
+            self.tidy_segment(i);
+        }
         Ok(true)
+    }
+
+    /// Buffers a delete record in the active segment
+    fn write_delete(&mut self, seq: u64) {
+        let start = self.wbuf.len();
+        record::encode(&mut self.wbuf, &Record::Delete { seq });
+        let segment = self.segments.last_mut().expect("an active segment");
+        segment.len += (self.wbuf.len() - start) as u64;
     }
 
     /// Removes every message; sequence numbers continue from where they were
@@ -777,19 +901,26 @@ impl StreamStore {
         // cannot bring the purged messages back.
         self.write_head(next_seq)?;
         self.wbuf.clear();
+        self.torn = false;
         self.writer = None;
         self.unsynced.clear();
         self.read_cache = None;
-        for segment in self.segments.drain(..) {
-            std::fs::remove_file(&segment.path).ctx("remove", &segment.path)?;
-        }
-        sync_dir(&self.dir)?;
         self.last_seq = next_seq - 1;
         self.first_seq = next_seq;
         self.deleted.clear();
+        self.skipped.clear();
         self.cached.clear();
         self.msgs = 0;
         self.bytes = 0;
+        // A file that cannot be removed holds nothing that is stored any more:
+        // it is ignored, and removed the next time the store is opened.
+        let retired = self.retired.drain(..).map(|r| r.path);
+        for path in self.segments.drain(..).map(|s| s.path).chain(retired) {
+            if let Err(e) = remove_file(&path) {
+                warn!("{e}");
+            }
+        }
+        sync_dir(&self.dir)?;
         Ok(purged)
     }
 
@@ -828,10 +959,11 @@ impl StreamStore {
         Ok(())
     }
 
-    fn write_head(&self, first_seq: u64) -> Result<(), StoreError> {
+    fn write_head(&mut self, first_seq: u64) -> Result<(), StoreError> {
         let json = serde_json::to_vec(&Head { first_seq }).expect("Head serializes");
         let path = self.dir.join(HEAD_FILE);
         write_atomically(&path, &json).ctx("write", &path)?;
+        self.head = first_seq;
         Ok(())
     }
 
@@ -865,25 +997,35 @@ impl StreamStore {
             .last()
             .is_none_or(|s| s.len >= self.config.segment_size && s.next_seq > s.first_seq);
         if !full {
-            if self.writer.is_none() {
-                let path = &self.segments.last().expect("not full, so it exists").path;
-                self.writer = Some(
-                    OpenOptions::new()
-                        .append(true)
-                        .open(path)
-                        .ctx("open", path)?,
-                );
-            }
-            return Ok(());
+            return self.open_writer();
         }
         self.start_segment(next_seq)
     }
 
+    /// Opens the active segment for appending, if it is not yet
+    fn open_writer(&mut self) -> Result<(), StoreError> {
+        if let (None, Some(segment)) = (&self.writer, self.segments.last()) {
+            let path = &segment.path;
+            let file = OpenOptions::new().append(true).open(path);
+            self.writer = Some(file.ctx("open", path)?);
+        }
+        Ok(())
+    }
+
     /// Closes the active segment and starts a new one at `next_seq`
     fn start_segment(&mut self, next_seq: u64) -> Result<(), StoreError> {
+        self.flush()?;
+        let path = self.dir.join(format!("{next_seq:020}{SEGMENT_SUFFIX}"));
+        // A file of that name can only be left over from a failed attempt, as
+        // no message had this sequence yet.
+        let writer = private(OpenOptions::new().create(true).write(true).truncate(true))
+            .open(&path)
+            .and_then(|_| OpenOptions::new().append(true).open(&path))
+            .ctx("create", &path)?;
+        let reader = File::open(&path).ctx("open", &path)?;
+        self.dir_dirty = true;
         // The closed segment is synced with the next sync, not now: waiting
         // for the disk here would hold up every publish.
-        self.flush()?;
         if let (Some(previous), Some(writer)) = (self.segments.last_mut(), self.writer.take()) {
             // Its latest messages are likely to be read or deleted next
             self.cached.push_back(previous.first_seq);
@@ -894,26 +1036,24 @@ impl StreamStore {
             previous.index = None;
         }
         self.evict_indexes(self.config.cached_segments);
-        let path = self.dir.join(format!("{next_seq:020}{SEGMENT_SUFFIX}"));
-        let writer = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(&path)
-            .ctx("create", &path)?;
-        self.dir_dirty = true;
-        let reader = File::open(&path).ctx("open", &path)?;
         self.writer = Some(writer);
         self.segments.push(Segment {
             first_seq: next_seq,
             next_seq,
             last_ts: 0,
             len: 0,
+            live: 0,
+            compact_at: u64::MAX,
             path,
             index: Some(SegmentIndex {
                 file: reader,
                 entries: Vec::new(),
             }),
         });
+        // Messages of the segment just closed may have been deleted already
+        if self.segments.len() > 2 {
+            self.tidy_segment(self.segments.len() - 2);
+        }
         Ok(())
     }
 
@@ -939,26 +1079,27 @@ impl StreamStore {
             let Some(i) = self.segment_of(seq) else {
                 // Between segments, in a damaged store: nothing is stored
                 // there, so move past the gap without removing a message.
-                while self.deleted.remove(&self.first_seq) {
-                    self.first_seq += 1;
-                }
                 self.first_seq = self.next_segment_start(seq).min(self.last_seq + 1);
+                self.trim_deleted();
                 continue;
             };
-            if self.entry(i, seq)?.ts >= cutoff {
-                break;
+            match self.entry(i, seq) {
+                Ok(entry) if entry.ts >= cutoff => break,
+                // One that cannot be read any more must not keep those after
+                // it for good.
+                Ok(_) | Err(StoreError::Corrupt { .. }) => self.remove_first()?,
+                Err(e) => return Err(e),
             }
-            self.remove_first()?;
         }
         self.drop_consumed_segments()
     }
 
     fn first_live_seq(&self) -> u64 {
-        let mut seq = self.first_seq;
-        while self.deleted.contains(&seq) {
-            seq += 1;
+        let mut seq = self.after_gap(self.first_seq);
+        while let Some(end) = self.deleted.run_end(seq) {
+            seq = self.after_gap(end + 1);
         }
-        self.after_gap(seq)
+        seq
     }
 
     /// `seq`, or the first sequence after it that a segment can hold
@@ -975,12 +1116,7 @@ impl StreamStore {
 
     /// The sequences after `first_seq` that hold no message, up to `max` of them
     pub fn deleted_seqs(&self, max: usize) -> Vec<u64> {
-        let mut missing: Vec<u64> = self
-            .deleted
-            .range(self.first_seq..)
-            .copied()
-            .take(max)
-            .collect();
+        let mut missing: Vec<u64> = self.deleted.iter_from(self.first_seq).take(max).collect();
         // Sequences skipped between segments are not in `deleted`.
         for pair in self.segments.windows(2) {
             let gap = pair[0].next_seq.max(self.first_seq)..pair[1].first_seq;
@@ -994,16 +1130,15 @@ impl StreamStore {
 
     /// Moves `first_seq` past deleted messages and unused sequences
     fn skip_dead_front(&mut self) {
-        loop {
-            if self.deleted.remove(&self.first_seq) {
-                self.first_seq += 1;
-                continue;
-            }
-            let next = self.after_gap(self.first_seq);
-            if next == self.first_seq {
-                break;
-            }
-            self.first_seq = next;
+        self.first_seq = self.first_live_seq();
+        self.trim_deleted();
+    }
+
+    /// Forgets the deleted messages that `first_seq` went past
+    fn trim_deleted(&mut self) {
+        if let Some(before) = self.first_seq.checked_sub(1) {
+            self.deleted.remove_range(0, before);
+            self.skipped.remove_range(0, before);
         }
     }
 
@@ -1015,9 +1150,7 @@ impl StreamStore {
         }
         let seq = self.first_seq;
         if let Some(i) = self.segment_of(seq) {
-            let len = self.entry(i, seq)?.len;
-            self.msgs -= 1;
-            self.bytes -= u64::from(len);
+            self.uncount(i, seq)?;
         }
         self.first_seq += 1;
         self.skip_dead_front();
@@ -1026,15 +1159,13 @@ impl StreamStore {
 
     /// Takes a message out of the counts and marks it deleted
     fn forget(&mut self, seq: u64) -> Result<(), StoreError> {
-        if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(&seq) {
+        if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(seq) {
             return Ok(());
         }
         let Some(i) = self.segment_of(seq) else {
             return Ok(());
         };
-        let len = self.entry(i, seq)?.len;
-        self.msgs -= 1;
-        self.bytes -= u64::from(len);
+        self.uncount(i, seq)?;
         if seq == self.first_seq {
             self.first_seq += 1;
             self.skip_dead_front();
@@ -1044,20 +1175,228 @@ impl StreamStore {
         Ok(())
     }
 
+    /// Takes a message of segment `i` out of the counts
+    fn uncount(&mut self, i: usize, seq: u64) -> Result<(), StoreError> {
+        let len = match self.entry(i, seq) {
+            Ok(entry) => u64::from(entry.len),
+            // It cannot be read any more, but has to be removable
+            Err(StoreError::Corrupt { .. }) => 0,
+            Err(e) => return Err(e),
+        };
+        self.msgs = self.msgs.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(len);
+        self.segments[i].live = self.segments[i].live.saturating_sub(len);
+        Ok(())
+    }
+
+    /// Removes segment `i` if all its messages are gone, and rewrites it if
+    /// few are left; returns whether it removed it. The active segment stays
+    /// as it is.
+    fn tidy_segment(&mut self, i: usize) -> bool {
+        let Some(segment) = self.segments.get(i) else {
+            return false;
+        };
+        if i + 1 >= self.segments.len() {
+            return false;
+        }
+        let from = segment.first_seq.max(self.first_seq);
+        let last = segment.next_seq - 1;
+        let held = segment.next_seq.saturating_sub(from);
+        let dead = self.deleted.count(from, last);
+        if i > 0 && dead == held {
+            if let Err(e) = self.open_writer() {
+                debug!("Keeping an empty segment for now: {e}");
+                return false;
+            }
+            self.retire(i);
+            return true;
+        }
+        let (live, len) = (segment.live, segment.len);
+        let sparse = live <= segment.compact_at
+            && live < len / SPARSE
+            && len - live >= COMPACT_MIN
+            // The oldest segment is on its way out, unless it is deletes that
+            // emptied it.
+            && (i > 0 || dead >= (held - dead).saturating_mul(SPARSE - 1).max(1024));
+        if !sparse {
+            return false;
+        }
+        // Not again before it has halved, whether or not this one succeeds
+        self.segments[i].compact_at = live / 2;
+        if let Err(e) = self.rewrite(i) {
+            debug!("Failed to compact a segment: {e}");
+        }
+        false
+    }
+
+    /// Takes a segment without messages out of the store. The delete records
+    /// in it that are still needed move to the active segment.
+    fn retire(&mut self, i: usize) {
+        let segment = self.segments.remove(i);
+        let last_seq = segment.next_seq - 1;
+        self.cached.retain(|s| *s != segment.first_seq);
+        self.unsynced.retain(|(path, _)| *path != segment.path);
+        self.drop_read_cache(segment.first_seq);
+        self.retired.push(Retired {
+            first_seq: segment.first_seq,
+            last_seq,
+            path: segment.path.clone(),
+            mark: None,
+        });
+        if last_seq >= segment.first_seq {
+            self.deleted.remove_range(segment.first_seq, last_seq);
+            self.skipped.remove_range(segment.first_seq, last_seq);
+        }
+        match scan_segment(&segment.path, false, false) {
+            Ok(scan) => {
+                self.cover_front(&scan.tombstones);
+                for seq in scan.tombstones {
+                    if self.needs_delete_record(seq) {
+                        self.write_delete(seq);
+                    }
+                }
+                self.dirty = true;
+            }
+            Err(e) => warn!("Some deleted messages may come back after a restart: {e}"),
+        }
+        if self.config.in_ram && self.flush().is_ok() {
+            self.retired.retain(|r| remove_file(&r.path).is_err());
+        }
+    }
+
+    /// Notes where the messages start if that replaces some of the delete
+    /// records, those of messages at the start of the oldest segment
+    fn cover_front(&mut self, deletes: &[u64]) {
+        if deletes.iter().any(|seq| self.is_consumed(*seq)) {
+            if let Err(e) = self.write_head(self.first_seq) {
+                debug!("Keeping delete records instead: {e}");
+            }
+        }
+    }
+
+    /// Whether the message is before the start of the stream, but would be
+    /// read again from the oldest segment
+    fn is_consumed(&self, seq: u64) -> bool {
+        let oldest = self.segments.first().map_or(u64::MAX, |s| s.first_seq);
+        seq < self.first_seq && seq >= oldest && seq >= self.head
+    }
+
+    /// Whether a delete record is all that keeps a message from coming back
+    fn needs_delete_record(&self, seq: u64) -> bool {
+        let done = self.progress().done_through;
+        self.is_consumed(seq)
+            || (self.deleted.contains(seq) && !self.skipped.contains(seq))
+            || self.retired.iter().any(|r| {
+                (r.first_seq..=r.last_seq).contains(&seq) && r.mark.is_none_or(|m| m > done)
+            })
+    }
+
+    /// Writes a closed segment again without its deleted messages. A crash
+    /// leaves the old file or the new one.
+    fn rewrite(&mut self, i: usize) -> Result<(), StoreError> {
+        let path = self.segments[i].path.clone();
+        let data = std::fs::read(&path).ctx("read", &path)?;
+        let scan = scan(&data, &path, false, false)?;
+        let mut out = Vec::new();
+        self.cover_front(&scan.tombstones);
+        for seq in scan.tombstones {
+            if self.needs_delete_record(seq) {
+                record::encode(&mut out, &Record::Delete { seq });
+            }
+        }
+        let segment = &self.segments[i];
+        let (mut skip, mut last_ts, mut live) = (0, 0, 0);
+        let mut skipped = SeqSet::default();
+        for (seq, entry) in (segment.first_seq..segment.next_seq).zip(&scan.entries) {
+            let from = entry.offset as usize;
+            let record = match record::decode(&data[from..from + entry.len as usize]) {
+                Decoded::Record(record @ Record::Message { .. }, _)
+                    if seq >= self.first_seq && !self.deleted.contains(seq) =>
+                {
+                    record
+                }
+                _ => {
+                    skip += 1;
+                    skipped.insert(seq);
+                    continue;
+                }
+            };
+            if skip > 0 {
+                record::encode(&mut out, &Record::Skip { count: skip });
+                skip = 0;
+            }
+            if let Record::Message {
+                subject,
+                headers,
+                payload,
+                ..
+            } = record
+            {
+                let ts_delta = entry.ts.wrapping_sub(last_ts);
+                last_ts = entry.ts;
+                let start = out.len();
+                record::encode(
+                    &mut out,
+                    &Record::Message {
+                        ts_delta,
+                        subject,
+                        headers,
+                        payload,
+                    },
+                );
+                live += (out.len() - start) as u64;
+            }
+        }
+        if skip > 0 {
+            record::encode(&mut out, &Record::Skip { count: skip });
+        }
+        write_atomically(&path, &out).ctx("compact", &path)?;
+        let first_seq = segment.first_seq;
+        self.drop_read_cache(first_seq);
+        self.unsynced.retain(|(p, _)| *p != path);
+        self.cached.retain(|s| *s != first_seq);
+        for seq in skipped.iter_from(self.first_seq) {
+            self.skipped.insert(seq);
+        }
+        // The sizes counted are those of the records in the file
+        let segment = &mut self.segments[i];
+        self.bytes = (self.bytes + live).saturating_sub(segment.live);
+        segment.live = live;
+        segment.index = None;
+        segment.len = out.len() as u64;
+        segment.last_ts = last_ts;
+        Ok(())
+    }
+
+    fn drop_read_cache(&mut self, first_seq: u64) {
+        if self
+            .read_cache
+            .as_ref()
+            .is_some_and(|c| c.first_seq == first_seq)
+        {
+            self.read_cache = None;
+        }
+    }
+
     /// Removes segment files whose messages are all gone, except the active one
     fn drop_consumed_segments(&mut self) -> Result<(), StoreError> {
+        // Files waiting to be removed go before the segments after them, which
+        // have the delete records of their messages.
+        while let Some(k) = self
+            .retired
+            .iter()
+            .position(|r| r.last_seq < self.first_seq)
+        {
+            remove_file(&self.retired[k].path)?;
+            self.retired.remove(k);
+            self.dir_dirty = true;
+        }
         while self.segments.len() > 1 && self.segments[0].next_seq <= self.first_seq {
             let segment = self.segments.remove(0);
             self.cached.retain(|s| *s != segment.first_seq);
             self.unsynced.retain(|(path, _)| *path != segment.path);
-            if self
-                .read_cache
-                .as_ref()
-                .is_some_and(|c| c.first_seq == segment.first_seq)
-            {
-                self.read_cache = None;
-            }
-            std::fs::remove_file(&segment.path).ctx("remove", &segment.path)?;
+            self.drop_read_cache(segment.first_seq);
+            remove_file(&segment.path)?;
             // A removal undone by a power cut is harmless: the limits that
             // removed the segment are applied again on open.
             self.dir_dirty = true;
@@ -1109,7 +1448,7 @@ impl StreamStore {
         let first_seq = self.segments[i].first_seq;
         self.evict_indexes(self.config.cached_segments.saturating_sub(1));
         let path = self.segments[i].path.clone();
-        let scan = scan_segment(&path, false)?;
+        let scan = scan_segment(&path, false, false)?;
         self.segments[i].index = Some(SegmentIndex {
             file: File::open(&path).ctx("open", &path)?,
             entries: scan.entries,
@@ -1129,8 +1468,22 @@ struct Scan {
 }
 
 /// Reads a segment, truncating a torn write at the end of the active segment
-fn scan_segment(path: &Utf8Path, is_last: bool) -> Result<Scan, StoreError> {
+///
+/// What is damaged elsewhere is left out: a record followed by an intact one
+/// takes its sequence without a message, and nothing after any other damage can
+/// be used, as the sequences are not known. `report` says so in the log.
+fn scan_segment(path: &Utf8Path, is_last: bool, report: bool) -> Result<Scan, StoreError> {
     let data = std::fs::read(path).ctx("read", path)?;
+    let scan = scan(&data, path, is_last, report)?;
+    if is_last && scan.len < data.len() as u64 {
+        truncate(path, scan.len)?;
+        let file = OpenOptions::new().write(true).open(path);
+        file.and_then(|f| f.sync_all()).ctx("sync", path)?;
+    }
+    Ok(scan)
+}
+
+fn scan(data: &[u8], path: &Utf8Path, is_last: bool, report: bool) -> Result<Scan, StoreError> {
     let mut scan = Scan {
         entries: Vec::new(),
         tombstones: Vec::new(),
@@ -1138,6 +1491,11 @@ fn scan_segment(path: &Utf8Path, is_last: bool) -> Result<Scan, StoreError> {
         len: 0,
     };
     let mut offset = 0usize;
+    let gone = |ts| IndexEntry {
+        offset: 0,
+        len: 0,
+        ts,
+    };
     while offset < data.len() {
         match record::decode(&data[offset..]) {
             Decoded::Record(record, len) => {
@@ -1152,29 +1510,49 @@ fn scan_segment(path: &Utf8Path, is_last: bool) -> Result<Scan, StoreError> {
                         });
                     }
                     Record::Delete { seq } => scan.tombstones.push(seq),
+                    Record::Skip { count } => {
+                        if count.saturating_add(scan.entries.len() as u64) > MAX_SEGMENT_SEQS {
+                            if report {
+                                error!("Ignoring the end of {path}, from offset {offset}: it is damaged");
+                            }
+                            break;
+                        }
+                        let ts = scan.last_ts;
+                        scan.entries.extend((0..count).map(|_| gone(ts)));
+                    }
                 }
                 offset += len;
             }
-            Decoded::Incomplete | Decoded::Corrupt if is_last => {
-                // The process stopped in the middle of a write. Everything
-                // after the last complete record was never acknowledged.
-                warn!(
-                    "Truncating {path} at offset {offset} after an incomplete write ({} bytes discarded)",
-                    data.len() - offset
-                );
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .ctx("open", path)?;
-                file.set_len(offset as u64).ctx("truncate", path)?;
-                file.sync_all().ctx("sync", path)?;
-                break;
+            Decoded::Newer => {
+                return Err(StoreError::Newer {
+                    path: path.to_owned(),
+                })
             }
             Decoded::Incomplete | Decoded::Corrupt => {
-                return Err(StoreError::Corrupt {
-                    path: path.to_owned(),
-                    offset: offset as u64,
-                })
+                let damaged = record::damaged_message(&data[offset..]).filter(|(_, len)| {
+                    matches!(
+                        record::decode(&data[offset + len..]),
+                        Decoded::Record(..) | Decoded::Newer
+                    )
+                });
+                if let Some((ts_delta, len)) = damaged {
+                    if report {
+                        error!("A stored message is lost: {path} is damaged at offset {offset}");
+                    }
+                    scan.last_ts = scan.last_ts.wrapping_add(ts_delta.unwrap_or(0));
+                    scan.entries.push(gone(scan.last_ts));
+                    offset += len;
+                    continue;
+                }
+                let rest = data.len() - offset;
+                if !report {
+                } else if is_last {
+                    // The process or the machine stopped in the middle of a write
+                    warn!("Truncating {path} at offset {offset} after an incomplete write ({rest} bytes discarded)");
+                } else {
+                    error!("Stored messages are lost: {path} is damaged from offset {offset} on ({rest} bytes)");
+                }
+                break;
             }
         }
     }
@@ -1182,15 +1560,30 @@ fn scan_segment(path: &Utf8Path, is_last: bool) -> Result<Scan, StoreError> {
     Ok(scan)
 }
 
+fn truncate(path: &Utf8Path, len: u64) -> Result<(), StoreError> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_len(len))
+        .ctx("truncate", path)
+}
+
+/// Removes a file, unless it is gone already
+fn remove_file(path: &Utf8Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).ctx("remove", path),
+        _ => Ok(()),
+    }
+}
+
+/// Where the last purge ended. Without it, or if it is damaged, that is where
+/// the segments start
 fn read_head(dir: &Utf8Path) -> Result<Option<Head>, StoreError> {
     let path = dir.join(HEAD_FILE);
     match std::fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data)
-            .map(Some)
-            .map_err(|source| StoreError::Head {
-                dir: dir.to_owned(),
-                source,
-            }),
+        Ok(data) => Ok(serde_json::from_slice(&data)
+            .inspect_err(|e| error!("Ignoring {path}, which is damaged: {e}"))
+            .ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).ctx("read", &path),
     }

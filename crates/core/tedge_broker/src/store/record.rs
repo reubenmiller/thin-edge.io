@@ -5,6 +5,7 @@
 //! body     = KIND_MESSAGE         zigzag(ts delta) varint(subject len) subject payload
 //!          | KIND_MESSAGE_HEADERS zigzag(ts delta) varint(subject len) varint(headers len) subject headers payload
 //!          | KIND_DELETE          varint(sequence)
+//!          | KIND_SKIP            varint(number of sequences)
 //! ```
 //!
 //! Message records carry no sequence number: a segment file is named after the
@@ -12,10 +13,14 @@
 //! Timestamps (nanoseconds since the Unix epoch) are stored as the difference
 //! to the previous message in the same segment, which is usually a few bytes.
 //! The CRC lets recovery find where a write was cut short by a crash.
+//!
+//! A segment rewritten without its deleted messages has a skip record in their
+//! place, which takes their sequences.
 
 pub(crate) const KIND_MESSAGE: u8 = 1;
 pub(crate) const KIND_MESSAGE_HEADERS: u8 = 2;
 pub(crate) const KIND_DELETE: u8 = 3;
+pub(crate) const KIND_SKIP: u8 = 4;
 
 /// Longest encoded varint (u64)
 const MAX_VARINT: usize = 10;
@@ -31,6 +36,9 @@ pub(crate) enum Record<'a> {
     Delete {
         seq: u64,
     },
+    Skip {
+        count: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +49,8 @@ pub(crate) enum Decoded<'a> {
     Incomplete,
     /// The bytes are not a valid record
     Corrupt,
+    /// An intact record of a kind that a later version introduced
+    Newer,
 }
 
 pub(crate) fn encode(out: &mut Vec<u8>, record: &Record<'_>) {
@@ -71,6 +81,10 @@ pub(crate) fn encode(out: &mut Vec<u8>, record: &Record<'_>) {
         Record::Delete { seq } => {
             body.push(KIND_DELETE);
             put_varint(&mut body, *seq);
+        }
+        Record::Skip { count } => {
+            body.push(KIND_SKIP);
+            put_varint(&mut body, *count);
         }
     }
     put_varint(out, body.len() as u64 + 4);
@@ -105,7 +119,27 @@ pub(crate) fn decode(buf: &[u8]) -> Decoded<'_> {
     }
     match parse_body(body) {
         Some(record) => Decoded::Record(record, total),
+        None if body[0] > KIND_SKIP => Decoded::Newer,
         None => Decoded::Corrupt,
+    }
+}
+
+/// The message in a record whose checksum is wrong, as far as it can be read,
+/// and the length of the record; for the place it takes in its segment
+pub(crate) fn damaged_message(buf: &[u8]) -> Option<(Option<i64>, usize)> {
+    let (len, prefix) = get_varint(buf)?;
+    let len = usize::try_from(len).ok().filter(|len| *len >= 5)?;
+    let total = prefix.checked_add(len)?;
+    let body = buf.get(prefix..total)?.get(..len - 4)?;
+    match body[0] {
+        KIND_MESSAGE | KIND_MESSAGE_HEADERS => {
+            let ts_delta = match parse_body(body) {
+                Some(Record::Message { ts_delta, .. }) => Some(ts_delta),
+                _ => None,
+            };
+            Some((ts_delta, total))
+        }
+        _ => None,
     }
 }
 
@@ -141,6 +175,10 @@ fn parse_body(body: &[u8]) -> Option<Record<'_>> {
         KIND_DELETE => {
             let (seq, n) = get_varint(rest)?;
             (n == rest.len()).then_some(Record::Delete { seq })
+        }
+        KIND_SKIP => {
+            let (count, n) = get_varint(rest)?;
+            (n == rest.len()).then_some(Record::Skip { count })
         }
         _ => None,
     }
@@ -199,6 +237,7 @@ mod tests {
                 payload: b"",
             },
             Record::Delete { seq: 300 },
+            Record::Skip { count: 70_000 },
         ];
         let mut buf = Vec::new();
         for r in &records {
@@ -238,6 +277,17 @@ mod tests {
         encode(&mut buf, &message(b"payload"));
         let last = buf.len() - 6;
         buf[last] ^= 0x01;
+        assert_eq!(decode(&buf), Decoded::Corrupt);
+    }
+
+    #[test]
+    fn tells_a_record_of_a_later_version_from_a_damaged_one() {
+        let body = [KIND_SKIP + 1, 1, 2, 3];
+        let mut buf = vec![body.len() as u8 + 4];
+        buf.extend_from_slice(&body);
+        buf.extend_from_slice(&crc32(&body).to_le_bytes());
+        assert_eq!(decode(&buf), Decoded::Newer);
+        buf[2] ^= 1;
         assert_eq!(decode(&buf), Decoded::Corrupt);
     }
 
