@@ -24,13 +24,17 @@
 use crate::auth::jwt::OperatorConfig;
 use crate::auth::jwt::Resolver;
 use crate::conf::Value;
+use crate::config::apply_default_permissions;
 use crate::config::invalid;
 use crate::config::map;
+use crate::config::read_permissions;
 use crate::config::read_users;
+use crate::config::restriction;
 use crate::config::scalar;
 use crate::config::seconds;
 use crate::config::subjects;
 use crate::config::ConfigError;
+use crate::config::Permissions;
 use crate::config::UserConfig;
 use std::time::Duration;
 
@@ -114,9 +118,11 @@ pub(crate) fn read_accounts(
             imports: Vec::new(),
             jetstream: false,
         };
+        let mut permissions = Permissions::default();
         for (key, value) in map(name, value)? {
             match key.as_str() {
-                "users" | "nkeys" => account.users.extend(read_users(key, value, ignored)?),
+                "users" | "nkeys" => account.users.extend(read_users(key, value)?),
+                "default_permissions" => permissions = read_permissions(key, value)?,
                 "exports" => {
                     for export in list(key, value)? {
                         account.exports.push(read_export(export, ignored)?);
@@ -128,9 +134,13 @@ pub(crate) fn read_accounts(
                     }
                 }
                 "jetstream" => account.jetstream = read_jetstream(key, value)?,
-                _ => ignored.push(format!("accounts.{name}.{key}")),
+                "mappings" | "maps" | "limits" | "msg_trace" | "trace_dest" => {
+                    ignored.push(format!("accounts.{name}.{key}"))
+                }
+                _ => return Err(restriction(&format!("accounts.{name}"), key, value)),
             }
         }
+        apply_default_permissions(&mut account.users, &permissions);
         accounts.push(account);
     }
     Ok(accounts)
@@ -138,7 +148,7 @@ pub(crate) fn read_accounts(
 
 fn list<'a>(key: &str, value: &'a Value) -> Result<&'a [Value], ConfigError> {
     match value {
-        Value::List(items) => Ok(items),
+        Value::List(items, _) => Ok(items),
         _ => Err(invalid(key, value)),
     }
 }
@@ -146,7 +156,7 @@ fn list<'a>(key: &str, value: &'a Value) -> Result<&'a [Value], ConfigError> {
 /// `enabled`, `true`, or a block of limits (which are not enforced)
 fn read_jetstream(key: &str, value: &Value) -> Result<bool, ConfigError> {
     match value {
-        Value::Map(_) => Ok(true),
+        Value::Map(_, _) => Ok(true),
         _ => match scalar(key, value)? {
             "enabled" | "enable" | "true" | "on" | "yes" => Ok(true),
             "disabled" | "disable" | "false" | "off" | "no" => Ok(false),
@@ -178,8 +188,11 @@ fn read_export(value: &Value, ignored: &mut Vec<String>) -> Result<ExportConfig,
                     _ => return Err(invalid(key, value)),
                 }
             }
-            "response_threshold" | "threshold" => export.response_threshold = seconds(key, value)?,
-            _ => ignored.push(format!("exports.{key}")),
+            "response_threshold" | "threshold" | "response_max_time" | "response_time" => {
+                export.response_threshold = seconds(key, value)?
+            }
+            "latency" | "allow_trace" => ignored.push(format!("exports.{key}")),
+            _ => return Err(restriction("exports", key, value)),
         }
     }
     if export.subject.is_empty() {
@@ -209,13 +222,14 @@ fn read_import(value: &Value, ignored: &mut Vec<String>) -> Result<ImportConfig,
                     match k.as_str() {
                         "account" => import.account = scalar(k, v)?.to_string(),
                         "subject" => import.subject = scalar(k, v)?.to_string(),
-                        _ => ignored.push(format!("imports.{key}.{k}")),
+                        _ => return Err(restriction(&format!("imports.{key}"), k, v)),
                     }
                 }
             }
             "prefix" => prefix = Some(scalar(key, value)?.to_string()),
             "to" | "local_subject" => import.to = Some(scalar(key, value)?.to_string()),
-            _ => ignored.push(format!("imports.{key}")),
+            "share" | "allow_trace" => ignored.push(format!("imports.{key}")),
+            _ => return Err(restriction("imports", key, value)),
         }
     }
     let missing = |key: &str| ConfigError::Missing {
@@ -246,9 +260,9 @@ pub(crate) fn read_operator(
     let mut preload = Vec::new();
     for (key, value) in entries {
         match *key {
-            "resolver" => {
+            "resolver" | "account_resolver" | "accounts_resolver" => {
                 resolver = Some(match value {
-                    Value::Map(entries) => {
+                    Value::Map(entries, _) => {
                         let mut dir = None;
                         for (k, v) in entries {
                             match k.as_str() {
@@ -308,7 +322,7 @@ pub(crate) fn read_responses(
         expires: Duration::ZERO,
     };
     match value {
-        Value::Map(entries) => {
+        Value::Map(entries, _) => {
             for (key, value) in entries {
                 match key.as_str() {
                     "max" | "max_msgs" | "max_messages" | "max_responses" => {

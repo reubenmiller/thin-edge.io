@@ -41,7 +41,7 @@ pub(crate) const SYSTEM_ACCOUNT: &str = "$SYS";
 /// Prefix of the reply subjects of requests to imported services
 const RESPONSE_PREFIX: &[u8] = b"_R_.";
 
-/// Pending responses an account keeps before dropping expired ones
+/// Pending responses an account keeps before looking for expired ones
 const RESPONSE_SWEEP_ABOVE: usize = 256;
 
 pub(crate) struct Accounts {
@@ -67,7 +67,14 @@ pub(crate) struct Account {
     pub service_imports: Vec<Route>,
     /// Reply subjects of requests sent to this account's services, and where
     /// the responses go
-    responses: Mutex<HashMap<Bytes, PendingResponse>>,
+    responses: Mutex<PendingResponses>,
+}
+
+#[derive(Default)]
+struct PendingResponses {
+    by_subject: HashMap<Bytes, PendingResponse>,
+    /// How many there are when the expired ones are next looked for
+    sweep_at: usize,
 }
 
 /// Messages on `from` (a subject pattern in this account) go to account
@@ -296,7 +303,7 @@ impl Account {
             generation: AtomicU64::new(0),
             stream_routes: Vec::new(),
             service_imports: Vec::new(),
-            responses: Mutex::new(HashMap::new()),
+            responses: Mutex::default(),
         }
     }
 
@@ -312,10 +319,12 @@ impl Account {
         let subject = Bytes::from(subject);
         let now = Instant::now();
         let mut responses = self.responses.lock().unwrap();
-        if responses.len() >= RESPONSE_SWEEP_ABOVE {
-            responses.retain(|_, r| r.deadline > now);
+        if responses.by_subject.len() >= responses.sweep_at.max(RESPONSE_SWEEP_ABOVE) {
+            responses.by_subject.retain(|_, r| r.deadline > now);
+            // Not again with the next request if most of them are still valid
+            responses.sweep_at = responses.by_subject.len() * 2;
         }
-        responses.insert(
+        responses.by_subject.insert(
             subject.clone(),
             PendingResponse {
                 to_account,
@@ -333,7 +342,7 @@ impl Account {
         if !subject.starts_with(RESPONSE_PREFIX) {
             return None;
         }
-        let mut responses = self.responses.lock().unwrap();
+        let responses = &mut self.responses.lock().unwrap().by_subject;
         let pending = responses.get(subject)?;
         if pending.deadline <= Instant::now() {
             responses.remove(subject);
@@ -348,12 +357,12 @@ impl Account {
 
     /// Forgets a response subject that no responder got
     pub fn forget_response(&self, subject: &[u8]) {
-        self.responses.lock().unwrap().remove(subject);
+        self.responses.lock().unwrap().by_subject.remove(subject);
     }
 
     #[cfg(test)]
     pub fn pending_responses(&self) -> usize {
-        self.responses.lock().unwrap().len()
+        self.responses.lock().unwrap().by_subject.len()
     }
 }
 
@@ -606,6 +615,31 @@ mod tests {
         assert_eq!(account.take_response(&expired), None);
         assert_eq!(account.take_response(b"_INBOX.c"), None);
         assert_eq!(account.pending_responses(), 0);
+    }
+
+    #[test]
+    fn pending_responses_are_not_looked_through_with_every_request() {
+        let account = Account::new(1, "B");
+        let request = |threshold| {
+            let route = Route {
+                from: Bytes::from("svc"),
+                to_account: 2,
+                to: None,
+                response_type: ResponseType::Singleton,
+                response_threshold: threshold,
+            };
+            account.response_subject(&route, 2, Bytes::from("_INBOX.a"));
+        };
+        let sweep_at = || account.responses.lock().unwrap().sweep_at;
+        for _ in 0..=RESPONSE_SWEEP_ABOVE {
+            request(Duration::from_secs(60));
+        }
+        assert_eq!(sweep_at(), 2 * RESPONSE_SWEEP_ABOVE);
+        // The expired ones still go, just later
+        for _ in 0..RESPONSE_SWEEP_ABOVE {
+            request(Duration::ZERO);
+        }
+        assert_eq!(account.pending_responses(), RESPONSE_SWEEP_ABOVE + 2);
     }
 
     #[test]

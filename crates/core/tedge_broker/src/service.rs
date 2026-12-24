@@ -206,6 +206,8 @@ pub async fn start_with_tedge_config(
             .max_packet_size
             .clamp(1024, config::MQTT_MAX_PAYLOAD as u32)
             as usize;
+        broker_config.0.max_pending =
+            usize::try_from(config.broker.nats.max_pending).unwrap_or(usize::MAX);
         broker_config.0.websocket = nats_websocket(config);
         // A mistake in the leaf settings must not keep the local broker down.
         broker_config.1 = leaf_from_tedge_config(config).unwrap_or_else(|err| {
@@ -408,6 +410,7 @@ and broker.mqtt.listener.key_file, and broker.mqtt.listener.ca_path needs TLS"
             token: None,
             timeout: config::DEFAULT_AUTH_TIMEOUT,
             password_file: Some(file.clone().into()),
+            default_permissions: Default::default(),
         });
     Some(config::ExternalMqttConfig {
         listen: SocketAddr::new(listener.bind.address, port),
@@ -830,6 +833,26 @@ mod tests {
         tokio::net::TcpStream::connect(("127.0.0.1", mqtt))
             .await
             .unwrap();
+        broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_pending_is_set_in_tedge_toml() {
+        let state = tempfile::tempdir().unwrap();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.nats.max_pending = 1000000\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = false\n\
+             mqtt.bind.port = {}\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+        ));
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        assert_eq!(broker.broker.config.max_pending, 1_000_000);
         broker.stop().await.unwrap();
     }
 

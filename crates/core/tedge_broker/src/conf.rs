@@ -3,14 +3,16 @@
 //! The format is a relaxed JSON: keys and values separated by `:`, `=` or
 //! whitespace, entries separated by newlines, commas or semicolons, `{}` maps,
 //! `[]` lists, quoted or bare strings, and `#` or `//` comments. Includes and
-//! variables are not supported.
+//! variables are not supported, and refused: without them, the configuration
+//! would not mean what it says.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
     /// A string, number or boolean, as written, with its line number
     Scalar(String, usize),
-    Map(Vec<(String, Value)>),
-    List(Vec<Value>),
+    /// With the line it starts on, as for a list
+    Map(Vec<(String, Value)>, usize),
+    List(Vec<Value>, usize),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -20,14 +22,25 @@ pub(crate) enum SyntaxError {
 
     #[error("Syntax error on line {line}: {message}")]
     Syntax { line: usize, message: &'static str },
+
+    #[error(
+        "{key} on line {line} is the variable {name}, but variables are not supported: \
+         write its value instead, or put it in quotes if it is not a variable"
+    )]
+    Variable {
+        key: String,
+        line: usize,
+        name: String,
+    },
+
+    #[error("include on line {line} is not supported: put the settings in one file")]
+    Include { line: usize },
 }
 
 impl Value {
-    /// The line of a scalar, or 0
     pub fn line(&self) -> usize {
         match self {
-            Value::Scalar(_, line) => *line,
-            _ => 0,
+            Value::Scalar(_, line) | Value::Map(_, line) | Value::List(_, line) => *line,
         }
     }
 }
@@ -123,13 +136,17 @@ impl Parser {
                 }
                 Some('}' | ']') => return Err(SyntaxError::UnbalancedBraces),
                 Some(_) => {
+                    let line = self.line;
                     let key = self.key()?;
+                    if key == "include" {
+                        return Err(SyntaxError::Include { line });
+                    }
                     self.skip(false);
                     if matches!(self.peek(), Some(':' | '=')) {
                         self.bump();
                         self.skip(false);
                     }
-                    let value = self.value()?;
+                    let value = self.value(&key)?;
                     entries.push((key, value));
                 }
             }
@@ -155,7 +172,8 @@ impl Parser {
         Ok(key)
     }
 
-    fn value(&mut self) -> Result<Value, SyntaxError> {
+    /// The value of `key`, or an item of the list it has
+    fn value(&mut self, key: &str) -> Result<Value, SyntaxError> {
         let line = self.line;
         match self.peek() {
             Some('{' | '[') if self.depth >= MAX_DEPTH => Err(self.error("nested too deeply")),
@@ -164,7 +182,7 @@ impl Parser {
                 self.depth += 1;
                 let entries = self.entries(Some('}'))?;
                 self.depth -= 1;
-                Ok(Value::Map(entries))
+                Ok(Value::Map(entries, line))
             }
             Some('[') => {
                 self.bump();
@@ -176,11 +194,11 @@ impl Parser {
                         Some(']') => {
                             self.bump();
                             self.depth -= 1;
-                            return Ok(Value::List(items));
+                            return Ok(Value::List(items, line));
                         }
                         None => return Err(SyntaxError::UnbalancedBraces),
                         Some('}') => return Err(SyntaxError::UnbalancedBraces),
-                        Some(_) => items.push(self.value()?),
+                        Some(_) => items.push(self.value(key)?),
                     }
                 }
             }
@@ -204,7 +222,16 @@ impl Parser {
                     text.push(c);
                     self.bump();
                 }
-                Ok(Value::Scalar(text.trim_end().to_string(), line))
+                let text = text.trim_end();
+                // As nats-server, a bcrypt hash needs no quotes
+                if text.starts_with('$') && !text.starts_with("$2") {
+                    return Err(SyntaxError::Variable {
+                        key: key.to_string(),
+                        line,
+                        name: text.to_string(),
+                    });
+                }
+                Ok(Value::Scalar(text.to_string(), line))
             }
         }
     }
@@ -258,26 +285,70 @@ mod tests {
                 ("name".into(), s("edge", 3)),
                 (
                     "authorization".into(),
-                    Value::Map(vec![(
-                        "users".into(),
-                        Value::List(vec![
-                            Value::Map(vec![
-                                ("user".into(), s("alice", 6)),
-                                ("password".into(), s("a b#c", 6)),
-                                (
-                                    "permissions".into(),
-                                    Value::Map(vec![(
-                                        "publish".into(),
-                                        Value::List(vec![s("x.>", 6), s("y", 6)])
-                                    )])
-                                ),
-                            ]),
-                            Value::Map(vec![("user".into(), s("bob", 7))]),
-                        ])
-                    )])
+                    Value::Map(
+                        vec![(
+                            "users".into(),
+                            Value::List(
+                                vec![
+                                    Value::Map(
+                                        vec![
+                                            ("user".into(), s("alice", 6)),
+                                            ("password".into(), s("a b#c", 6)),
+                                            (
+                                                "permissions".into(),
+                                                Value::Map(
+                                                    vec![(
+                                                        "publish".into(),
+                                                        Value::List(
+                                                            vec![s("x.>", 6), s("y", 6)],
+                                                            6
+                                                        )
+                                                    )],
+                                                    6
+                                                )
+                                            ),
+                                        ],
+                                        6
+                                    ),
+                                    Value::Map(vec![("user".into(), s("bob", 7))], 7),
+                                ],
+                                5
+                            )
+                        )],
+                        4
+                    )
                 ),
                 ("url".into(), s("nats://host:4222", 10)),
             ]
+        );
+    }
+
+    #[test]
+    fn refuses_variables_and_includes_rather_than_reading_them_as_text() {
+        let variable = |key: &str, line, name: &str| {
+            Err(SyntaxError::Variable {
+                key: key.into(),
+                line,
+                name: name.into(),
+            })
+        };
+        assert_eq!(
+            parse("PW: s3cret\nauthorization {\n  password: $PW # from above\n}"),
+            variable("password", 3, "$PW")
+        );
+        assert_eq!(parse("allow: [a, $X]"), variable("allow", 1, "$X"));
+        assert_eq!(
+            parse("a: 1\nauthorization {\n  include \"users.conf\"\n}"),
+            Err(SyntaxError::Include { line: 3 })
+        );
+        // Neither of these is a variable to nats-server
+        assert_eq!(
+            parse("a: '$X', b: $2a$11$abc, c: \"$JS.API.>\""),
+            Ok(vec![
+                ("a".into(), s("$X", 1)),
+                ("b".into(), s("$2a$11$abc", 1)),
+                ("c".into(), s("$JS.API.>", 1)),
+            ])
         );
     }
 

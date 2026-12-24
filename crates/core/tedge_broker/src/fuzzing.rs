@@ -77,7 +77,7 @@ fn check_op(op: &ClientOp, max_payload: usize) {
             assert!(size <= max_payload);
             // Delivered as it came: the MSG line has the sizes of what follows it.
             let mut out = BytesMut::new();
-            encode_msg(&mut out, msg, b"1");
+            encode_msg(&mut out, msg, b"1", true);
             assert!(out.ends_with(b"\r\n"));
             assert!(out.len() > size);
         }

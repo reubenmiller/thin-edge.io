@@ -39,7 +39,10 @@ It does not have the following.
   - `compression` is accepted, but messages are stored uncompressed;
   - mirrors and sources only from streams of the same server.
 - **Accounts and operator mode**: no activation tokens, no account or user limits, and account updates
-  need a restart (no `nats push`).
+  need a restart (no `nats push`). Users whose JWT restricts the source address, the time of day or the connection type can not log in,
+  as the broker can not enforce it.
+- **Permissions for a queue group** (`"subject queue"`) are not supported: the broker does not start with them.
+- **Configuration file**: no `include` and no variables.
 - **Subjects have at most 256 tokens.**
 - **Lame duck mode** and cluster `connect_urls` are not supported: clients reconnect after a restart.
 - **Websockets**: no compression (clients fall back to uncompressed frames), and a client certificate is never mapped to a user.

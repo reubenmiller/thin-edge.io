@@ -13,7 +13,7 @@ What clients can expect from `tedge-broker` compared with
 | Reference nats-server | behaviour is tested against nats-server **2.15.3**, and weekly against the latest release |
 | MQTT | **5.0** (protocol level 5), **3.1.1** (level 4) and **3.1** (level 3), on the same listeners and sessions |
 | Reference MQTT broker | mosquitto from Ubuntu 24.04 (2.0.x) for MQTT 3.1.1 and MQTT 5 behaviour (nats-server has no MQTT 5); nats-server for the MQTT/NATS mapping |
-| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); keys that are not read are logged and ignored |
+| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); keys that are not read are logged and ignored, except those that restrict what clients may do (such as `auth_callout`, or a misspelled key in `authorization`, `permissions` or `tls`): with one of these the broker does not start. `include` and `$VARIABLES` are refused too; `max_payload`, `max_pending` and `max_connections` take units (`64K`, `16MB`) |
 | Clients | tested with the official clients: nats.go (and so the `nats` CLI), Eclipse Paho Go (MQTT 3.1.1) and Eclipse paho.golang (MQTT 5); other official NATS clients choose the same API variants from the reported server version |
 
 The server version tells client libraries which API variants they can use, so
@@ -36,8 +36,9 @@ until it lands, treat it as not supported.
 | Request/reply, no-responders status | supported | tier `core` |
 | Headers (`HPUB`, `HMSG`) | supported | tier `core` |
 | `max_payload` | supported | default 1 MiB, as nats-server |
-| Slow consumer handling | supported | a client whose outbound queue fills is disconnected with `-ERR 'Slow Consumer'` |
-| Malformed or hostile input | supported | the client gets nats-server's `-ERR` and loses only its own connection; tier `robust`, and the fuzz targets below |
+| Slow consumer handling | supported | a client with more than `max_pending` bytes waiting for it (16 MiB by default, nats-server 64 MiB; one message always fits), or 65,536 messages, is disconnected with `-ERR 'Slow Consumer'`; publishers are slowed down before that; tier `robust` |
+| `max_connections` | supported | for the clients of all listeners together; by default as many as the open file limit allows, less some for the broker's own files (nats-server: 65,536). NATS clients above it get `-ERR 'maximum connections exceeded'`; others are disconnected. A listener has at most 128 clients that have not logged in; more wait to be accepted; tier `robust` |
+| Malformed or hostile input | supported | the client gets nats-server's `-ERR` and loses only its own connection. A message to an invalid subject, such as `a..b`, is dropped, with an error for `pedantic` clients only (nats-server delivers it to `>` for others); one with a reply subject of the broker (`$JS.`, `_R_.` or `$MQTT.`) is refused; tier `robust`, and the fuzz targets below |
 | Lame duck mode, `connect_urls` | not supported | single server; clients reconnect after a restart |
 | Monitoring endpoints (`/varz`, `/connz`, ...) | not supported | |
 | `$SYS` system account events | not supported | |
@@ -54,11 +55,15 @@ until it lands, treat it as not supported.
 | `no_auth_user` | supported | |
 | Publish/subscribe permissions (allow/deny) | supported | NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
 | bcrypt-hashed passwords and tokens | supported | `$2a$`, `$2b$`, `$2x$`, `$2y$`, as `nats server passwd` and `htpasswd -B` write them; NATS and MQTT; tier `auth` |
+| `default_permissions` | supported | for users without their own permissions, also those of a password file |
+| Permissions with a queue group (`"foo queue"`) | not supported | refused at start |
+| `authorization` without users | differs | nobody can log in, also with an empty `password_file` (as mosquitto); nats-server lets everybody in |
+| `$MQTT.>` | differs | clients may not publish to it |
 | `allow_responses` | supported | `true` or `{max, expires}`, nats-server defaults (1 response within 2 minutes); tier `auth` |
 | NKEY users | supported | ed25519 signature of the INFO nonce; tier `auth` |
 | Accounts (`accounts`, `system_account`) | partial | subject isolation, stream and service exports and imports (`prefix`, `to`, `accounts`, `response_type`, `response_threshold`), `no_auth_user` in an account; tier `accounts`. Missing: activation tokens, `$N` subject mapping references, `share`, service latency tracking, account limits, `$SYS` services |
 | JetStream per account | partial | JetStream serves at most one account: `$G` without accounts, otherwise the account with `jetstream: enabled` (several such accounts are refused at start). Other accounts get error 10039, or reach it through a service import of `$JS.API.>`; streams store imported subjects. MQTT clients use that account; users of other accounts are refused on MQTT; tier `accounts` |
-| Operator mode (JWTs) | partial | operator, account and user JWTs, operator and account signing keys (also scoped), revocations, bearer tokens (also as the MQTT password), expiry, exports and imports and JetStream from account JWTs; `resolver: MEMORY` with `resolver_preload`, or `resolver { dir }` read at start; tier `jwt`. Missing: account updates through `$SYS` (`nats push`; restart to apply), activation tokens, account and user limits, `src`/`times`/connection type restrictions, ML-DSA keys |
+| Operator mode (JWTs) | partial | operator, account and user JWTs, operator and account signing keys (also scoped), revocations, bearer tokens (also as the MQTT password), expiry (also of connections that are open, and of accounts), exports and imports and JetStream from account JWTs; `resolver: MEMORY` with `resolver_preload`, or `resolver { dir }` read at start; tier `jwt`. Missing: account updates through `$SYS` (`nats push`; restart to apply), activation tokens, account and user limits, ML-DSA keys. Users whose JWT restricts `src`, `times` or connection types, or has permissions with a queue group, can not log in |
 | Auth callout | not supported | |
 
 ## JetStream

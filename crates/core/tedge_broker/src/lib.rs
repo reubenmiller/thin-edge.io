@@ -14,6 +14,7 @@ mod auth;
 pub mod client;
 mod conf;
 mod config;
+mod connections;
 mod files;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -226,7 +227,8 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
                 &accounts,
                 security::Scope::MqttOwn,
             )
-            .with_context(|| format!("Invalid password file for {what}"))?;
+            .with_context(|| format!("Invalid password file for {what}"))?
+            .for_extra_listener();
             anyhow::Ok((bound, tls, auth, what))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

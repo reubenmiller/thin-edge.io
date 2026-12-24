@@ -96,6 +96,19 @@ func mqttLogin(url, user, pass string) (mqtt.Client, error) {
 	return c, tok.Error()
 }
 
+// A password file without users lets nobody in, rather than everybody.
+func TestMQTTPasswd_EmptyFileLetsNobodyIn(t *testing.T) {
+	requireTier(t, "mqtt-passwd")
+	url := startWithPasswordFile(t, "# no users yet\n")
+	for _, user := range []string{"", "alice"} {
+		c, err := mqttLogin(url, user, "s3cret")
+		if err == nil {
+			c.Disconnect(0)
+			t.Errorf("user %q was let in", user)
+		}
+	}
+}
+
 func TestMQTTPasswd_HashedPasswords(t *testing.T) {
 	requireTier(t, "mqtt-passwd")
 	url := startWithPasswordFile(t, "# test users\n"+alicePBKDF2+"\n\n"+sha512Line("bob", "b0b")+"\n"+davePBKDF2+"\n")

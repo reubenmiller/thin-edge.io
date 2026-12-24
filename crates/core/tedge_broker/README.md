@@ -176,11 +176,12 @@ The binary can also run as `tedge-broker` through a symlink to `tedge`.
 Any NATS client works against it, for example `nats sub '>'` and `nats pub te.demo hello` with the `nats` CLI.
 
 Configuration file keys that are read: `listen`, `host`, `port`, `server_name`,
-`max_payload`, in a `jetstream { }` block `store_dir`, `runtime_dir` and `sync_interval`
+`max_payload`, `max_pending`, `max_connections`, in a `jetstream { }` block `store_dir`, `runtime_dir` and `sync_interval`
 (`always`, or a duration such as `1m`; default `1m`), and in an `mqtt { }` block
 `listen`, `host`, `port` (default 1883), `tls` and `authorization`. MQTT is off
 without an `mqtt` block. Top level `tls`, `authorization` and `no_auth_user` are
-described below. Other keys are logged and ignored.
+described below. Other keys are logged and ignored, but the broker does not start
+with one that restricts what clients may do, such as `auth_callout`.
 
 ```
 listen: 127.0.0.1:4222

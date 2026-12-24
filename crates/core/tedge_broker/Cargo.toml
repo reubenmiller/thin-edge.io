@@ -33,7 +33,6 @@ camino = { workspace = true }
 clap = { workspace = true, optional = true }
 crc32fast = { workspace = true }
 fastrand = { workspace = true }
-futures-util = { workspace = true }
 httparse = { workspace = true }
 mqtt_channel = { workspace = true, optional = true }
 # 64-bit atomics on targets without them, such as armv5te
@@ -60,22 +59,24 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 tokio-rustls = { workspace = true }
-# Already linked by tedge (c8y_auth_proxy); only the websocket framing is used
-tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 x509-parser = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# getifaddrs (mqtt.external.bind.interface), madvise (pages), statfs (the runtime directory)
-nix = { workspace = true, features = ["fs", "mman", "net"] }
+# getifaddrs (mqtt.external.bind.interface), madvise (pages), statfs (the runtime directory),
+# getrlimit (the default of max_connections)
+nix = { workspace = true, features = ["fs", "mman", "net", "resource"] }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 pretty_assertions = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 # To pause the time in tests of timeouts
 tokio = { workspace = true, features = ["test-util"] }
+# A websocket client to test the listeners with
+tokio-tungstenite = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Only where the `service` feature builds

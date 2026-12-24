@@ -27,10 +27,15 @@ mod session_tests;
 mod snapshot;
 mod topic;
 
+use crate::connections;
+use crate::connections::Acceptor;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::Router;
+use crate::protocol::is_internal;
+use crate::protocol::is_reserved_reply;
 use crate::protocol::Message;
 use crate::security::certificate_identities;
+use crate::security::expired;
 use crate::security::Authenticator;
 use crate::security::Credentials;
 use crate::security::Tls;
@@ -129,9 +134,9 @@ const WRITE_BUFFER: usize = 64 * 1024;
 const MAX_UNREAD_ANSWERS: usize = 256 * 1024;
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
-/// Largest packet read from a client before it is let in. A CONNECT has a few
-/// strings and a will payload, of at most 64 KiB each.
-const MAX_CONNECT: usize = 1024 * 1024;
+/// Largest packet read from a client before it is let in: room for a will of
+/// 64 KiB, the largest there is, and as much again (mosquitto allows 100 kB)
+const MAX_CONNECT: usize = 128 * 1024;
 /// Publish acks from JetStream waiting to be read, per connection
 const STORE_ACK_QUEUE: usize = 65_536;
 
@@ -592,6 +597,9 @@ pub(crate) enum MqttError {
     /// when it reconnects
     #[error("Its messages cannot be stored")]
     NotStored,
+
+    #[error("The JWT it logged in with has expired")]
+    AuthenticationExpired,
 }
 
 impl MqttError {
@@ -609,6 +617,7 @@ impl MqttError {
             MqttError::KeepAlive => Some(reason::KEEP_ALIVE_TIMEOUT),
             MqttError::TakenOver => Some(reason::SESSION_TAKEN_OVER),
             MqttError::NotStored => Some(reason::QUOTA_EXCEEDED),
+            MqttError::AuthenticationExpired => Some(reason::NOT_AUTHORIZED),
         }
     }
 }
@@ -1039,11 +1048,6 @@ impl Mqtt {
         &self.security.auth
     }
 
-    /// The largest packet accepted from a client
-    pub(crate) fn max_packet(&self) -> usize {
-        self.max_packet
-    }
-
     /// Serves the main listener, and saves the MQTT state periodically
     pub async fn serve(self: Arc<Self>, listener: TcpListener, shutdown: CancellationToken) {
         let security = self.security.clone();
@@ -1081,28 +1085,21 @@ impl Mqtt {
             // Not in the loop below, as nobody could connect while the disk is slow
             tokio::spawn(self.clone().save_periodically(shutdown.clone()));
         }
+        let acceptor = Acceptor::new(listener, self.broker.connections(), "an MQTT");
         loop {
-            let accepted = tokio::select! {
-                accepted = listener.accept() => accepted,
+            let (stream, peer, admission) = tokio::select! {
+                accepted = acceptor.accept() => accepted,
                 _ = shutdown.cancelled() => return,
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        debug!("Cannot set TCP_NODELAY for {peer}: {e}");
+            // Without one, there are too many: the connection is closed
+            if let Some(admission) = admission {
+                let mqtt = self.clone();
+                let security = security.clone();
+                tokio::spawn(admission.serve(async move {
+                    if let Err(e) = mqtt.serve_socket(stream, &security).await {
+                        debug!("MQTT client {peer} closed: {e}");
                     }
-                    let mqtt = self.clone();
-                    let security = security.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = mqtt.serve_socket(stream, &security).await {
-                            debug!("MQTT client {peer} closed: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    warn!("Failed to accept an MQTT connection: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                }));
             }
         }
     }
@@ -1254,6 +1251,7 @@ impl Mqtt {
                 return Self::refuse(&mut writer, level, reason::NOT_AUTHORIZED).await;
             }
         };
+        connections::logged_in();
         let will = match connect.will.take() {
             Some(will) => self.check_will(&connect.client_id, &user, will),
             None => None,
@@ -1438,16 +1436,19 @@ impl Mqtt {
             None => None,
         };
         match topic::topic_to_subject(&will.topic) {
-            Ok(subject) if !may_publish(user, &subject) => {
-                warn!("Ignoring the will of MQTT client {client_id}: not allowed to publish to it");
-                None
+            Ok(subject) => {
+                let subject = self.broker.local_subject(subject);
+                if !may_publish(user, &subject, &reply) {
+                    warn!("Ignoring the will of MQTT client {client_id}: not allowed to publish to it");
+                    return None;
+                }
+                Some(Box::new(Will {
+                    publish: will,
+                    subject,
+                    reply,
+                    at: None,
+                }))
             }
-            Ok(subject) => Some(Box::new(Will {
-                publish: will,
-                subject,
-                reply,
-                at: None,
-            })),
             Err(e) => {
                 warn!("Ignoring the will of MQTT client {client_id}: {e}");
                 None
@@ -1768,6 +1769,7 @@ impl Mqtt {
                 _ = std::future::ready(()), if room && saving.is_none() && session.can_pump() => {}
                 _ = &mut deadline, if keep_alive > 0 && reading => return Err(MqttError::KeepAlive),
                 _ = kick.cancelled() => return Err(MqttError::TakenOver),
+                _ = expired(&session.user) => return Err(MqttError::AuthenticationExpired),
                 _ = self.stopping.cancelled() => {
                     // The subscribers are going offline too, so it does not take long
                     if let Some(waiting) = waiting {
@@ -1946,7 +1948,8 @@ impl Mqtt {
         };
         // MQTT 3.1.1 cannot refuse a publish: like mosquitto, the broker
         // acknowledges it and drops it. MQTT 5 is told.
-        let allowed = may_publish(&session.user, &subject);
+        let subject = self.broker.local_subject(subject);
+        let allowed = may_publish(&session.user, &subject, &reply);
         if !allowed {
             debug!("Dropping a publish to {subject:?}: not allowed");
         }
@@ -2361,8 +2364,11 @@ fn expires_at(now: Instant, expiry: u32) -> Option<Instant> {
     (expiry != NEVER).then(|| now + Duration::from_secs(u64::from(expiry)))
 }
 
-fn may_publish(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
-    user.as_ref().is_none_or(|u| u.may_publish(subject))
+/// `subject` is the one the message is routed on, see [Broker::local_subject]
+fn may_publish(user: &Option<Arc<User>>, subject: &[u8], reply: &Option<Bytes>) -> bool {
+    !is_internal(subject)
+        && !reply.as_ref().is_some_and(|r| is_reserved_reply(r))
+        && user.as_ref().is_none_or(|u| u.may_publish(subject))
 }
 
 fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
@@ -3475,6 +3481,103 @@ mod tests {
             None,
             Authenticator::open(),
         )
+    }
+
+    #[tokio::test]
+    async fn clients_can_not_acknowledge_in_the_name_of_the_broker() {
+        let mqtt = in_memory(BrokerConfig::default(), Authenticator::open());
+        let mut sub = TestClient::connect(&mqtt, "sub", true).await;
+        sub.read().await;
+        sub.subscribe(1, "$MQTT/#", 0).await;
+        sub.subscribe(2, "ok", 0).await;
+        sub.read().await;
+        sub.read().await;
+        let mut client = TestClient::connect5(&mqtt, "dev", true, 0, None).await;
+        client.read().await;
+        client.publish("$MQTT/ack/1/1", "x", 1, false, 7).await;
+        assert_eq!(
+            client.read().await,
+            Packet::Ack5(4, 7, reason::NOT_AUTHORIZED)
+        );
+        // As a response topic
+        for (topic, reply, want) in [
+            ("a", "$MQTT/ack/1/1", reason::NOT_AUTHORIZED),
+            ("a", "$JS/API/STREAM/DELETE/X", reason::NOT_AUTHORIZED),
+            ("ok", "answers/here", 0),
+        ] {
+            let mut out = BytesMut::new();
+            let props = Properties {
+                response_topic: Some(Bytes::from(reply)),
+                ..Properties::default()
+            };
+            codec::encode_publish(
+                &mut out,
+                topic.as_bytes(),
+                b"x",
+                1,
+                false,
+                false,
+                8,
+                Some(&props),
+            );
+            client.send(&out).await;
+            match client.read().await {
+                Packet::Ack5(4, 8, code) => assert_eq!(code, want, "{reply}"),
+                // Without a reason code for a success
+                other => assert_eq!((other, want), (Packet::PubAck(8), 0)),
+            }
+        }
+        assert_eq!(
+            sub.read().await,
+            Packet::Publish("ok".into(), "x".into(), 0, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_domain_does_not_get_around_a_denied_api() {
+        let auth = Authenticator::open().for_extra_listener();
+        let mqtt = in_memory(BrokerConfig::default(), auth);
+        mqtt.broker.set_leaf(crate::leaf::Leaf::new(
+            crate::leaf::LeafConfig {
+                domain: Some("dev".into()),
+                ..Default::default()
+            },
+            true,
+            || 100,
+        ));
+        let mut client = TestClient::connect5(&mqtt, "dev", true, 0, None).await;
+        client.read().await;
+        for topic in [
+            "$JS/API/STREAM/DELETE/X",
+            "$JS/dev/API/STREAM/DELETE/X",
+            "$JS/hub/API/STREAM/DELETE/X",
+        ] {
+            client.publish(topic, "", 1, false, 7).await;
+            assert_eq!(
+                client.read().await,
+                Packet::Ack5(4, 7, reason::NOT_AUTHORIZED),
+                "{topic}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_is_disconnected_when_its_login_expires() {
+        let expires = crate::auth::jwt::now() + 1;
+        let mqtt = in_memory(BrokerConfig::default(), Authenticator::expiring_at(expires));
+        let will: (&[u8], &[u8], u32) = (b"gone", b"dev", 0);
+        let mut client = TestClient::connect5(&mqtt, "dev", true, 0, Some(will)).await;
+        assert!(matches!(client.read().await, Packet::ConnAck5(_, 0, _)));
+        assert_eq!(
+            client.read().await,
+            Packet::Disconnect(reason::NOT_AUTHORIZED)
+        );
+        assert!(client.closed().await);
+    }
+
+    fn in_memory(config: BrokerConfig, auth: Authenticator) -> Arc<Mqtt> {
+        let broker = Broker::new(config);
+        Mqtt::new(broker, None, Duration::from_secs(1), None, auth)
     }
 
     /// Packets a client receives, simplified for comparison

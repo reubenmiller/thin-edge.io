@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse/paho.golang/packets"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
@@ -250,6 +251,35 @@ func TestExternalListener_BindInterface(t *testing.T) {
 		refused(t, other, port)
 	} else {
 		t.Log("no non-loopback IPv4 address on this host: not checking that it is refused")
+	}
+}
+
+// Child devices can not delete streams or read what is stored through the API
+// of JetStream, which MQTT clients of the main listener can use.
+func TestExternalListener_NoJetStreamAPI(t *testing.T) {
+	requireTier(t, "external-listener")
+	if broker.Kind == KindMosquitto {
+		t.Skip("mosquitto has no JetStream")
+	}
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startWithExternalListener(t, port, "127.0.0.1", "", "127.0.0.1")
+	c, _ := connectV5(t, &Broker{MQTTPort: port}, uniq("child"), true, nil)
+	for i, tc := range []struct {
+		topic   string
+		refused bool
+	}{
+		{"$JS/API/STREAM/DELETE/TEDGE", true},
+		{"$JS/hub/API/STREAM/DELETE/TEDGE", true},
+		{"$SYS/REQ/SERVER/PING", true},
+		{"te/device/child/x/m/temperature", false},
+	} {
+		code := c.pub(&packets.Publish{Topic: tc.topic, QoS: 1, PacketID: uint16(i + 1)})
+		if (code == packets.PubackNotAuthorized) != tc.refused {
+			t.Errorf("publish to %s: reason code %#x", tc.topic, code)
+		}
 	}
 }
 

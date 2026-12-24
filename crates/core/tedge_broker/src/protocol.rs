@@ -34,6 +34,8 @@ pub(crate) enum ClientOp {
     },
     Ping,
     Pong,
+    /// An operation the client is told is invalid, without ending the connection
+    Invalid(ProtocolError),
 }
 
 /// A message as published by a client, shared by every subscriber it is delivered to
@@ -49,6 +51,9 @@ pub(crate) struct Message {
 #[serde(default)]
 pub(crate) struct ConnectOptions {
     pub verbose: bool,
+    /// Wants an error for a message published to an invalid subject; `None`
+    /// means yes, as for nats-server
+    pub pedantic: Option<bool>,
     pub headers: bool,
     pub no_responders: bool,
     #[serde(default = "default_echo")]
@@ -82,11 +87,21 @@ pub(crate) enum ProtocolError {
     #[error("Invalid Subject")]
     InvalidSubject,
 
+    #[error("Invalid Publish Subject")]
+    InvalidPublishSubject,
+
     #[error("Invalid {0} Arguments")]
     InvalidArguments(&'static str),
 
     #[error("Invalid CONNECT Options: {0}")]
     InvalidConnect(String),
+}
+
+/// Whether what a client sent first is a `CONNECT`, or could become one
+pub(crate) fn starts_with_connect(buf: &[u8]) -> bool {
+    let connect = b"CONNECT ";
+    let len = buf.len().min(connect.len());
+    buf[..len].eq_ignore_ascii_case(&connect[..len]) || buf.starts_with(b"CONNECT\t")
 }
 
 pub(crate) struct Parser {
@@ -200,12 +215,12 @@ impl Parser {
         let body = frame.slice(line_len..line_len + total);
 
         let subject = frame.slice(subject_range);
-        if !is_valid_publish_subject(&subject) {
-            return Err(ProtocolError::InvalidSubject);
-        }
         let reply = reply_range.map(|r| frame.slice(r));
-        if reply.as_ref().is_some_and(|r| !is_valid_publish_subject(r)) {
-            return Err(ProtocolError::InvalidSubject);
+        if !is_valid_publish_subject(&subject)
+            || reply.as_ref().is_some_and(|r| !is_valid_publish_subject(r))
+        {
+            let error = ProtocolError::InvalidPublishSubject;
+            return Ok(Some(ClientOp::Invalid(error)));
         }
         let (headers, payload) = match header_len {
             Some(len) => (Some(body.slice(..len)), body.slice(len..)),
@@ -240,7 +255,7 @@ fn parse_control(frame: &Bytes, op_len: usize) -> Result<ClientOp, ProtocolError
                 _ => return Err(ProtocolError::InvalidArguments("SUB")),
             };
             if !is_valid_subscribe_subject(&subject) {
-                return Err(ProtocolError::InvalidSubject);
+                return Ok(ClientOp::Invalid(ProtocolError::InvalidSubject));
             }
             Ok(ClientOp::Sub {
                 subject,
@@ -266,10 +281,12 @@ fn parse_control(frame: &Bytes, op_len: usize) -> Result<ClientOp, ProtocolError
     }
 }
 
-/// Appends a `MSG` or `HMSG` for one subscriber to `out`
-pub(crate) fn encode_msg(out: &mut BytesMut, msg: &Message, sid: &[u8]) {
+/// Appends a `MSG` or `HMSG` for one subscriber to `out`. A client that did
+/// not ask for `headers` gets the message without them, as from nats-server.
+pub(crate) fn encode_msg(out: &mut BytesMut, msg: &Message, sid: &[u8], headers: bool) {
     let payload_len = msg.payload.len();
-    match &msg.headers {
+    let headers = msg.headers.as_ref().filter(|_| headers);
+    match headers {
         Some(_) => out.put_slice(b"HMSG "),
         None => out.put_slice(b"MSG "),
     }
@@ -280,7 +297,7 @@ pub(crate) fn encode_msg(out: &mut BytesMut, msg: &Message, sid: &[u8]) {
         out.put_u8(b' ');
         out.put_slice(reply);
     }
-    match &msg.headers {
+    match headers {
         Some(headers) => {
             put_decimal(out, headers.len());
             put_decimal(out, headers.len() + payload_len);
@@ -325,6 +342,18 @@ pub(crate) const MAX_TOKENS: usize = 256;
 /// may hold `*` or `>`.
 pub(crate) fn is_valid_publish_subject(subject: &[u8]) -> bool {
     is_valid_subject(subject)
+}
+
+/// Whether a client may not have responses sent to `reply`: they would reach
+/// JetStream, the acknowledgements of MQTT publishes, or the requester of
+/// another account in the name of whoever responds
+pub(crate) fn is_reserved_reply(reply: &[u8]) -> bool {
+    reply.starts_with(b"$JS.") || reply.starts_with(b"_R_.") || is_internal(reply)
+}
+
+/// Whether only the broker itself publishes to `subject`
+pub(crate) fn is_internal(subject: &[u8]) -> bool {
+    subject.starts_with(b"$MQTT.")
 }
 
 /// Checks a subscription subject: `*` matches one token, `>` the rest and must come last
@@ -451,9 +480,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_tokens_in_publish_subjects() {
-        let mut buf = BytesMut::from(&b"PUB a..b 0\r\n\r\n"[..]);
-        assert_eq!(parser().parse(&mut buf), Err(ProtocolError::InvalidSubject));
+    fn rejects_empty_tokens_in_subjects_and_goes_on() {
+        let mut buf = BytesMut::from(&b"PUB a..b 0\r\n\r\nSUB a. 1\r\nPING\r\n"[..]);
+        for want in [
+            ClientOp::Invalid(ProtocolError::InvalidPublishSubject),
+            ClientOp::Invalid(ProtocolError::InvalidSubject),
+            ClientOp::Ping,
+        ] {
+            assert_eq!(parser().parse(&mut buf), Ok(Some(want)));
+        }
     }
 
     #[test]
@@ -515,8 +550,12 @@ mod tests {
             payload: Bytes::from_static(b"xy"),
         };
         let mut out = BytesMut::new();
-        encode_msg(&mut out, &msg, b"7");
+        encode_msg(&mut out, &msg, b"7", true);
         assert_eq!(&out[..], b"HMSG a 7 r 12 14\r\nNATS/1.0\r\n\r\nxy\r\n");
+        // for a client that takes them
+        out.clear();
+        encode_msg(&mut out, &msg, b"7", false);
+        assert_eq!(&out[..], b"MSG a 7 r 2\r\nxy\r\n");
     }
 
     #[test]

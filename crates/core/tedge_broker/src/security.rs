@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
+use tracing::warn;
 
 /// TLS settings of a listener
 #[derive(Clone)]
@@ -138,10 +139,22 @@ pub(crate) fn certificate_identities(der: &[u8]) -> Vec<String> {
         .map(|rdn| {
             rdn.iter()
                 .map(|attr| {
-                    let name = x509_parser::objects::oid2abbrev(attr.attr_type(), registry)
-                        .map(str::to_string)
-                        .unwrap_or_else(|_| attr.attr_type().to_id_string());
-                    format!("{name}={}", attr.as_str().unwrap_or_default())
+                    let oid = attr.attr_type();
+                    let abbrev = x509_parser::objects::oid2abbrev(oid, registry);
+                    match (abbrev, attribute_text(attr.attr_value())) {
+                        (Ok(name), Some(value)) => format!("{name}={}", escape_rfc2253(&value)),
+                        // Never matches a readable name by accident
+                        (name, _) => {
+                            let hex: String = attr
+                                .attr_value()
+                                .as_bytes()
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect();
+                            let oid = oid.to_id_string();
+                            format!("{}=#{hex}", name.unwrap_or(&oid))
+                        }
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("+")
@@ -153,6 +166,44 @@ pub(crate) fn certificate_identities(der: &[u8]) -> Vec<String> {
         names.push(rdns.join(","));
     }
     names
+}
+
+/// The text of a subject attribute, if it is one of the string types that
+/// certificates use for names
+fn attribute_text(value: &x509_parser::asn1_rs::Any) -> Option<String> {
+    use x509_parser::asn1_rs::Tag;
+    match value.tag() {
+        Tag::Utf8String | Tag::PrintableString | Tag::Ia5String | Tag::NumericString => {
+            std::str::from_utf8(value.data).ok().map(str::to_string)
+        }
+        // As Go, and so nats-server: Latin-1
+        Tag::T61String => Some(value.data.iter().map(|b| char::from(*b)).collect()),
+        Tag::BmpString => {
+            let (units, []) = value.data.as_chunks() else {
+                return None;
+            };
+            let units = units.iter().map(|unit| u16::from_be_bytes(*unit));
+            char::decode_utf16(units).collect::<Result<_, _>>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Escapes an attribute value as in RFC 2253, so that a value such as
+/// `x,O=Acme` does not read as two attributes
+fn escape_rfc2253(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    let last = value.len().saturating_sub(1);
+    for (i, c) in value.char_indices() {
+        if matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';')
+            || (c == ' ' && (i == 0 || i == last))
+            || (c == '#' && i == 0)
+        {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// A password or token: compared, never logged
@@ -188,6 +239,8 @@ pub(crate) struct User {
     password: Option<Password>,
     pub permissions: Permissions,
     pub account: Arc<Account>,
+    /// When the JWT of the user or its account expires, in seconds since 1970
+    expires: Option<i64>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -202,9 +255,12 @@ pub(crate) struct Authenticator {
     token: Option<Password>,
     no_auth_user: Option<Arc<User>>,
     map_certificates: bool,
-    /// Set by [Self::without_certificate_mapping] when certificates could
-    /// log in: authentication stays required
-    unmapped_certificates: bool,
+    /// There is an `authorization` block or a password file, even if it has
+    /// no users, or certificates could log in before
+    /// [Self::without_certificate_mapping]: authentication is required
+    configured: bool,
+    /// Set by [Self::for_extra_listener]
+    extra_listener: bool,
     accounts: Arc<Accounts>,
     scope: Scope,
     /// Only users of [Accounts::home] may connect (MQTT)
@@ -236,8 +292,26 @@ impl Authenticator {
         Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats).unwrap()
     }
 
+    /// Lets every client in until `expires`, in seconds since 1970
+    #[cfg(test)]
+    pub fn expiring_at(expires: i64) -> Authenticator {
+        let accounts = Accounts::single();
+        let user = User {
+            name: String::new(),
+            password: None,
+            permissions: Permissions::default(),
+            account: accounts.home().clone(),
+            expires: Some(expires),
+        };
+        Authenticator {
+            configured: true,
+            no_auth_user: Some(Arc::new(user)),
+            ..Authenticator::open()
+        }
+    }
+
     /// The users of `config` and, depending on `scope`, those of the
-    /// accounts. Without any users, clients need no credentials.
+    /// accounts. Without `config` and any users, clients need no credentials.
     pub fn new(
         config: Option<&AuthConfig>,
         no_auth_user: Option<&str>,
@@ -272,6 +346,7 @@ impl Authenticator {
             password: u.password.as_deref().map(Password::from_config),
             permissions: u.permissions.clone(),
             account: account.clone(),
+            expires: None,
         };
         let config_account = match scope {
             Scope::Nats | Scope::Mqtt => accounts.global(),
@@ -281,14 +356,16 @@ impl Authenticator {
             for u in &config.users {
                 add(from_config(u, config_account), u.nkey.as_deref())?;
             }
-            // As mosquitto: users of a password file may do anything
+            // As mosquitto: users of a password file may do anything, unless the
+            // block has default permissions
             if let Some(path) = &config.password_file {
                 for (name, password) in read_password_file(path)? {
                     let user = User {
                         name,
                         password: Some(password),
-                        permissions: Permissions::default(),
+                        permissions: config.default_permissions.clone(),
                         account: accounts.home().clone(),
+                        expires: None,
                     };
                     add(user, None)?;
                 }
@@ -313,7 +390,7 @@ impl Authenticator {
             None => None,
         };
         let timeout = config.map_or(Duration::from_secs(2), |c| c.timeout);
-        Ok(Authenticator {
+        let auth = Authenticator {
             users,
             nkeys,
             token: config
@@ -321,14 +398,35 @@ impl Authenticator {
                 .map(Password::from_config),
             no_auth_user,
             map_certificates,
-            unmapped_certificates: false,
+            configured: config.is_some(),
+            extra_listener: false,
             accounts: accounts.clone(),
             scope,
             home_only: scope != Scope::Nats,
             nonces: Arc::new(Nonces::new()),
             verifier: Arc::new(Verifier::new(timeout)?),
             timeout,
-        })
+        };
+        if auth.required()
+            && auth.users.is_empty()
+            && auth.nkeys.is_empty()
+            && auth.token.is_none()
+            && !auth.operator_mode()
+        {
+            warn!(
+                "Authentication is configured{}, but without any user or token: \
+                 no {} client can connect",
+                match config.and_then(|c| c.password_file.as_ref()) {
+                    Some(file) => format!(" with the password file {file}"),
+                    None => String::new(),
+                },
+                match scope {
+                    Scope::Nats => "NATS",
+                    Scope::Mqtt | Scope::MqttOwn => "MQTT",
+                }
+            );
+        }
+        Ok(auth)
     }
 
     pub fn accounts(&self) -> &Arc<Accounts> {
@@ -347,8 +445,19 @@ impl Authenticator {
     pub fn without_certificate_mapping(&self) -> Authenticator {
         Authenticator {
             map_certificates: false,
-            unmapped_certificates: self.map_certificates || self.unmapped_certificates,
+            configured: self.map_certificates || self.configured,
             ..self.clone()
+        }
+    }
+
+    /// The same users, for an MQTT listener besides the main one, such as the
+    /// one for child devices. Its clients may not publish to the API of
+    /// JetStream or to `$SYS`, with which they could delete streams, unless
+    /// they log in as a user whose permissions name these subjects.
+    pub fn for_extra_listener(self) -> Authenticator {
+        Authenticator {
+            extra_listener: true,
+            ..self
         }
     }
 
@@ -358,7 +467,7 @@ impl Authenticator {
             || !self.nkeys.is_empty()
             || self.token.is_some()
             || self.map_certificates
-            || self.unmapped_certificates
+            || self.configured
             || self.operator_mode()
     }
 
@@ -386,15 +495,50 @@ impl Authenticator {
         &self,
         creds: &Credentials<'_>,
     ) -> Result<Option<Arc<User>>, AuthError> {
-        let user = self.find_user(creds).await?;
-        // Without any users, every client is let in, in the home account
+        let mut user = self.find_user(creds).await?;
+        // Without authentication, every client is let in, in the home account
         if self.home_only && self.required() {
             let account = user.as_ref().map_or(self.accounts.global(), |u| &u.account);
             if !Arc::ptr_eq(account, self.accounts.home()) {
                 return Err(AuthError);
             }
         }
+        if self.extra_listener {
+            user = Some(Arc::new(self.without_administration(user)));
+        }
         Ok(user)
+    }
+
+    /// See [Self::for_extra_listener]
+    fn without_administration(&self, user: Option<Arc<User>>) -> User {
+        let mut user = match user {
+            Some(user) => User {
+                name: user.name.clone(),
+                password: None,
+                permissions: user.permissions.clone(),
+                account: user.account.clone(),
+                expires: user.expires,
+            },
+            None => User {
+                name: String::new(),
+                password: None,
+                permissions: Permissions::default(),
+                account: self.accounts.home().clone(),
+                expires: None,
+            },
+        };
+        let publish = &mut user.permissions.publish;
+        for (namespace, subjects) in [
+            // Also that of other domains, such as a leafnode hub's
+            ("$JS.", &["$JS.API.>", "$JS.*.API.>"][..]),
+            ("$SYS.", &["$SYS.>"]),
+        ] {
+            let mut allowed = publish.allow.iter().flatten();
+            if !allowed.any(|subject| subject.starts_with(namespace)) {
+                publish.deny.extend(subjects.iter().map(|s| s.to_string()));
+            }
+        }
+        user
     }
 
     async fn find_user(&self, creds: &Credentials<'_>) -> Result<Option<Arc<User>>, AuthError> {
@@ -465,13 +609,14 @@ impl Authenticator {
             return Err(AuthError);
         };
         match operator.authenticate(jwt, creds.nonce, creds.signature) {
-            Ok((name, account, permissions)) => {
-                let account = self.accounts.by_name(&account).ok_or(AuthError)?;
+            Ok(login) => {
+                let account = self.accounts.by_name(&login.account).ok_or(AuthError)?;
                 Ok(Arc::new(User {
-                    name,
+                    name: login.user,
                     password: None,
-                    permissions,
+                    permissions: login.permissions,
                     account: account.clone(),
+                    expires: login.expires,
                 }))
             }
             Err(e) => {
@@ -495,10 +640,34 @@ impl User {
         allows(&self.permissions.subscribe, subject)
     }
 
+    /// Completes when the JWT of the user or its account expires, by the
+    /// system's clock. The clock can jump, as on a device that sets it from the
+    /// network after booting in 1970, so it is looked at every minute.
+    async fn expired(&self) {
+        let Some(expires) = self.expires else {
+            return std::future::pending().await;
+        };
+        loop {
+            let left = expires - crate::auth::jwt::now();
+            if left <= 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(left.min(60) as u64)).await;
+        }
+    }
+
     /// Subjects this user must not receive, even through a subscription
     /// that was allowed (`foo.*` when `foo.secret` is denied)
     pub fn subscribe_deny(&self) -> &[String] {
         &self.permissions.subscribe.deny
+    }
+}
+
+/// Completes when the login of `user` expires, if it ever does
+pub(crate) async fn expired(user: &Option<Arc<User>>) {
+    match user {
+        Some(user) => user.expired().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -597,6 +766,7 @@ mod tests {
             token: token.map(str::to_string),
             timeout: Duration::from_secs(2),
             password_file: None,
+            default_permissions: Permissions::default(),
         };
         Authenticator::new(
             Some(&config),
@@ -680,6 +850,7 @@ mod tests {
             token: None,
             timeout: Duration::from_secs(2),
             password_file: None,
+            default_permissions: Permissions::default(),
         };
         let auth = Authenticator::new(Some(&config), None, true, &Accounts::single(), Scope::Nats)
             .unwrap();
@@ -815,6 +986,7 @@ mod tests {
             ],
             token: None,
             password_file: None,
+            default_permissions: Permissions::default(),
             timeout: Duration::from_secs(2),
         };
         let mapping =
@@ -854,6 +1026,114 @@ mod tests {
             name(only_mapping.authenticate(&Credentials::default()).await),
             Err(AuthError)
         );
+    }
+
+    #[tokio::test]
+    async fn authentication_without_users_lets_nobody_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Utf8Path::from_path(dir.path()).unwrap().join("passwd");
+        std::fs::write(&empty, "# no users yet\n").unwrap();
+        for (text, scope) in [
+            (
+                format!("authorization {{ password_file: '{empty}' }}"),
+                Scope::MqttOwn,
+            ),
+            ("authorization { }".into(), Scope::Nats),
+            ("authorization { users: [] }".into(), Scope::Mqtt),
+            // The user is missing
+            ("authorization { password: s3cret }".into(), Scope::Nats),
+        ] {
+            let config: crate::config::BrokerConfig = text.parse().unwrap();
+            let accounts = Accounts::single();
+            let auth =
+                Authenticator::new(config.auth.as_ref(), None, false, &accounts, scope).unwrap();
+            assert!(auth.required(), "{text}");
+            assert_eq!(
+                name(auth.authenticate(&Credentials::default()).await),
+                Err(AuthError),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_of_extra_listeners_may_not_administrate_the_broker() {
+        let config: crate::config::BrokerConfig = r#"authorization { users: [
+            {user: plain, password: x}
+            {user: any, password: x, permissions: {publish: ">"}}
+            {user: admin, password: x, permissions: {publish: ["te.>", "$JS.API.INFO"]}}
+        ]}"#
+        .parse()
+        .unwrap();
+        let accounts = Accounts::single();
+        let auth = |config| {
+            Authenticator::new(config, None, false, &accounts, Scope::MqttOwn)
+                .unwrap()
+                .for_extra_listener()
+        };
+        let may = |user: &User| {
+            ["te.a", "$JS.API.INFO", "$JS.API.STREAM.DELETE.X", "$SYS.a"]
+                .map(|s| user.may_publish(s.as_bytes()))
+        };
+        let anyone = auth(None).authenticate(&Credentials::default()).await;
+        assert_eq!(may(&anyone.unwrap().unwrap()), [true, false, false, false]);
+
+        let auth = auth(config.auth.as_ref());
+        for (name, want) in [
+            ("plain", [true, false, false, false]),
+            ("any", [true, false, false, false]),
+            ("admin", [true, true, false, false]),
+        ] {
+            let creds = Credentials {
+                user: Some(name),
+                password: Some("x"),
+                ..Credentials::default()
+            };
+            let user = auth.authenticate(&creds).await.unwrap().unwrap();
+            assert_eq!(may(&user), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_subject_is_escaped_as_in_rfc_2253() {
+        use rcgen::DnType;
+        use rcgen::DnValue;
+        let subject = |attributes: Vec<(DnType, DnValue)>| {
+            let mut params = rcgen::CertificateParams::default();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            for (kind, value) in attributes {
+                params.distinguished_name.push(kind, value);
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            certificate_identities(cert.der())
+        };
+        let text = |s: &str| DnValue::Utf8String(s.into());
+        assert_eq!(
+            subject(vec![
+                (DnType::OrganizationName, text("Acme")),
+                (DnType::CommonName, text("alice")),
+            ]),
+            ["CN=alice,O=Acme"]
+        );
+        // Not the same as the one above
+        assert_eq!(
+            subject(vec![(DnType::CommonName, text("alice,O=Acme"))]),
+            [r"CN=alice\,O=Acme"]
+        );
+        assert_eq!(
+            subject(vec![(DnType::CommonName, text(" #a+b\"\\<c>; "))]),
+            [r##"CN=\ #a\+b\"\\\<c\>\;\ "##]
+        );
+        assert_eq!(subject(vec![(DnType::CommonName, text("#a"))]), [r"CN=\#a"]);
+        // Text in other encodings is read rather than taken as empty
+        let bmp = rcgen::string::BmpString::try_from("ålice").unwrap();
+        assert_eq!(
+            subject(vec![(DnType::CommonName, DnValue::BmpString(bmp))]),
+            ["CN=ålice"]
+        );
+        let unknown = DnType::CustomDnType(vec![1, 2, 3, 4]);
+        assert_eq!(subject(vec![(unknown, text("ab"))]), ["1.2.3.4=#6162"]);
     }
 
     #[tokio::test]

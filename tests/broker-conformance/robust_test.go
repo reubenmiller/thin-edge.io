@@ -170,6 +170,162 @@ func TestRobust_OverlongControlLineIsRefused(t *testing.T) {
 	natsStillServes(t)
 }
 
+func TestRobust_InvalidSubjectsAreRefusedAndTheConnectionStays(t *testing.T) {
+	requireTier(t, "robust")
+	c := natsHandshake(t)
+	// nats.go closes the connection for good on the error a pedantic client gets
+	c.send([]byte("PUB robust..empty 1\r\nx\r\nPING\r\n"))
+	if l := c.line(); l != "PONG" {
+		t.Fatalf("PUB with an empty token: got %q", l)
+	}
+	c.send([]byte("CONNECT {\"verbose\":false,\"pedantic\":true}\r\nPUB robust..empty 1\r\nx\r\nPING\r\n"))
+	if l := c.line(); l != "-ERR 'Invalid Publish Subject'" {
+		t.Fatalf("PUB with an empty token: got %q", l)
+	}
+	if l := c.line(); l != "PONG" {
+		t.Fatalf("after an invalid PUB: expected PONG, got %q", l)
+	}
+	c.send([]byte("SUB robust..empty 1\r\nPING\r\n"))
+	if l := c.line(); l != "-ERR 'Invalid Subject'" {
+		t.Fatalf("SUB with an empty token: got %q", l)
+	}
+	if l := c.line(); l != "PONG" {
+		t.Fatalf("after an invalid SUB: expected PONG, got %q", l)
+	}
+}
+
+// Replies to the JetStream API and to requests between accounts are the
+// broker's: as a reply subject they would make it publish there.
+func TestRobust_ReservedReplySubjectsAreRefused(t *testing.T) {
+	requireTier(t, "robust")
+	c := natsHandshake(t)
+	for _, reply := range []string{"$JS.ACK.x", "_R_.x"} {
+		c.send([]byte("PUB robust.reply " + reply + " 1\r\nx\r\nPING\r\n"))
+		if l := c.line(); !strings.Contains(l, "Permissions Violation for Publish with Reply of") {
+			t.Fatalf("reply %s: got %q", reply, l)
+		}
+		if l := c.line(); l != "PONG" {
+			t.Fatalf("expected PONG, got %q", l)
+		}
+	}
+}
+
+// A client that did not announce support for headers gets the message without
+// them, rather than an HMSG it can not parse.
+func TestRobust_HeadersAreRemovedForClientsWithoutThem(t *testing.T) {
+	requireTier(t, "robust")
+	c := natsHandshake(t) // its CONNECT has no "headers"
+	subject := uniq("robust.headers.")
+	c.send([]byte("SUB " + subject + " 1\r\nPING\r\n"))
+	if l := c.line(); l != "PONG" {
+		t.Fatalf("expected PONG, got %q", l)
+	}
+	nc := connectNATS(t)
+	m := nats.NewMsg(subject)
+	m.Header.Set("A", "b")
+	m.Data = []byte("hi")
+	if err := nc.PublishMsg(m); err != nil {
+		t.Fatal(err)
+	}
+	nc.Flush()
+	if l := c.line(); l != "MSG "+subject+" 1 2" {
+		t.Fatalf("got %q", l)
+	}
+	if l := c.line(); l != "hi" {
+		t.Fatalf("got payload %q", l)
+	}
+}
+
+// UNSUB with a limit counts the messages delivered before it.
+func TestRobust_UnsubscribeLimitCountsEarlierMessages(t *testing.T) {
+	requireTier(t, "robust")
+	c := natsHandshake(t)
+	s := uniq("robust.unsub.")
+	pub := "PUB " + s + " 1\r\nx\r\n"
+	c.send([]byte("SUB " + s + " 1\r\n" + pub + pub + "UNSUB 1 2\r\n" + pub +
+		"SUB " + s + " 2\r\n" + pub + "UNSUB 2 2\r\n" + pub + pub + "PING\r\n"))
+	got := map[string]int{}
+	for {
+		l := c.line()
+		if l == "PONG" {
+			break
+		}
+		if strings.HasPrefix(l, "MSG ") {
+			got[strings.Fields(l)[2]]++
+		}
+	}
+	if got["1"] != 2 || got["2"] != 2 {
+		t.Fatalf("expected 2 messages for each subscription, got %v", got)
+	}
+}
+
+// A subscriber that does not read is disconnected once max_pending bytes wait
+// for it, and does not take the memory for more.
+func TestRobust_SubscriberThatDoesNotReadIsDisconnected(t *testing.T) {
+	requireTier(t, "robust")
+	b := startBroker(t, "max_pending: 4MB\n", "")
+	c := dialRaw(t, b.Port)
+	c.line()
+	c.send([]byte("CONNECT {\"verbose\":false}\r\nSUB robust.slow 1\r\nPING\r\n"))
+	if l := c.line(); l != "PONG" {
+		t.Fatalf("expected PONG, got %q", l)
+	}
+	nc := mustNATS(t, b)
+	payload := make([]byte, 100_000)
+	const count = 500
+	for i := 0; i < count; i++ {
+		if err := nc.Publish("robust.slow", payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nc.FlushTimeout(20 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The connection may also be reset, as it was closed with data unread
+	c.conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	n, err := io.Copy(io.Discard, c.r)
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("still connected after %d bytes", n)
+	}
+	if n >= count*int64(len(payload)) {
+		t.Fatalf("all messages were kept for the subscriber")
+	}
+}
+
+// Clients above max_connections are told so, and let in once others leave.
+func TestRobust_ConnectionsAboveTheLimitAreRefused(t *testing.T) {
+	requireTier(t, "robust")
+	b := startBroker(t, "max_connections: 3\n", "")
+	var clients []*nats.Conn
+	deadline := time.Now().Add(10 * time.Second)
+	// The connection that checked whether the broker is up may still count
+	for len(clients) < 3 {
+		nc, err := tryNATS(b)
+		if err == nil {
+			clients = append(clients, nc)
+			t.Cleanup(nc.Close)
+		} else if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tryNATS(b); err == nil || !strings.Contains(err.Error(), "maximum connections exceeded") {
+		t.Fatalf("client above the limit: got %v", err)
+	}
+	clients[0].Close()
+	for {
+		nc, err := tryNATS(b)
+		if err == nil {
+			nc.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not let in after another client left: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestRobust_UnfinishedPublishesAreNotDelivered(t *testing.T) {
 	requireTier(t, "robust")
 	nc := connectNATS(t)

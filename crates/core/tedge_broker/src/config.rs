@@ -1,12 +1,13 @@
 //! The subset of the nats-server configuration that the broker understands
 //!
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
-//! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
+//! `max_pending`, `max_connections`, `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
 //! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`, and a `websocket` block
 //! as the top-level one). Other keys are reported back so the caller can warn
-//! that they are ignored.
+//! that they are ignored, but those that restrict who may connect, or what they
+//! may do, are refused: ignoring them would leave the broker open.
 
 use crate::auth::config::AccountConfig;
 use crate::auth::config::ResponsePermission;
@@ -20,6 +21,9 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+/// As for an MQTT session (`broker.mqtt.max_queued_bytes`); nats-server's
+/// 64 MiB is much for a device
+pub(crate) const DEFAULT_MAX_PENDING: usize = 16 * 1024 * 1024;
 /// The largest MQTT packet (the maximum remaining length), as mosquitto and the
 /// thin-edge.io MQTT clients allow
 pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
@@ -35,6 +39,12 @@ pub(crate) struct BrokerConfig {
     pub listen: SocketAddr,
     pub server_name: String,
     pub max_payload: usize,
+    /// Bytes queued for a NATS client before it is disconnected as a slow
+    /// consumer; one message always fits
+    pub max_pending: usize,
+    /// Clients connected at a time, to all listeners; `None` leaves some of the
+    /// file descriptors the process may open for the broker itself
+    pub max_connections: Option<usize>,
     pub jetstream: Option<JetStreamConfig>,
     pub tls: Option<TlsConfig>,
     pub auth: Option<AuthConfig>,
@@ -61,6 +71,8 @@ impl Default for BrokerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
+            max_pending: DEFAULT_MAX_PENDING,
+            max_connections: None,
             jetstream: None,
             tls: None,
             auth: None,
@@ -123,6 +135,8 @@ pub(crate) struct AuthConfig {
     pub timeout: Duration,
     /// A mosquitto password file with more users
     pub password_file: Option<Utf8PathBuf>,
+    /// For the users of the password file; those in `users` have them already
+    pub default_permissions: Permissions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,8 +251,12 @@ pub(crate) enum ConfigError {
     #[error("{block} needs {key}")]
     Missing { block: String, key: String },
 
-    #[error("{key} is not supported: {reason}")]
-    Unsupported { key: String, reason: &'static str },
+    #[error("{key} on line {line} is not supported: {reason}")]
+    Unsupported {
+        key: String,
+        line: usize,
+        reason: &'static str,
+    },
 
     #[error("Unbalanced braces in configuration")]
     UnbalancedBraces,
@@ -271,7 +289,7 @@ impl std::str::FromStr for BrokerConfig {
         for (key, value) in &entries {
             match key.as_str() {
                 "jetstream" => match value {
-                    Value::Map(js) => config.read_jetstream(js)?,
+                    Value::Map(js, _) => config.read_jetstream(js)?,
                     _ => match scalar(key, value)? {
                         "enabled" | "true" | "on" => {
                             config.jetstream.get_or_insert_with(Default::default);
@@ -281,14 +299,17 @@ impl std::str::FromStr for BrokerConfig {
                     },
                 },
                 "tls" => config.tls = Some(read_tls(key, value, &mut config.ignored)?),
-                "authorization" => config.auth = Some(read_auth(key, value, &mut config.ignored)?),
+                "authorization" => config.auth = Some(read_auth(key, value)?),
                 "accounts" => {
                     config.accounts =
                         crate::auth::config::read_accounts(key, value, &mut config.ignored)?
                 }
-                "system_account" => config.system_account = Some(scalar(key, value)?.to_string()),
-                "operator" | "operators" | "trusted_operators" | "resolver"
-                | "resolver_preload" => operator.push((key.as_str(), value)),
+                "system_account" | "system" => {
+                    config.system_account = Some(scalar(key, value)?.to_string())
+                }
+                "operator" | "operators" | "trusted_operators" | "root" | "roots"
+                | "root_operator" | "root_operators" | "resolver" | "account_resolver"
+                | "accounts_resolver" | "resolver_preload" => operator.push((key.as_str(), value)),
                 "mqtt" => mqtt = Some(map(key, value)?),
                 "websocket" | "ws" => websocket = Some(map(key, value)?),
                 "no_auth_user" => config.no_auth_user = Some(scalar(key, value)?.to_string()),
@@ -300,8 +321,10 @@ impl std::str::FromStr for BrokerConfig {
                 "host" | "net" => host = Some(scalar(key, value)?.to_string()),
                 "port" => port = Some(parse(key, value)?),
                 "server_name" => config.server_name = scalar(key, value)?.to_string(),
-                "max_payload" => config.max_payload = parse(key, value)?,
-                _ => config.ignored.push(key.to_string()),
+                "max_payload" => config.max_payload = size(key, value)?,
+                "max_pending" => config.max_pending = size(key, value)?,
+                "max_connections" | "max_conn" => config.max_connections = Some(size(key, value)?),
+                _ => ignore("", key, value, &mut config.ignored)?,
             }
         }
 
@@ -345,7 +368,7 @@ impl BrokerConfig {
                     js.sync_interval = parse_sync_interval(scalar(key, value)?)
                         .ok_or_else(|| invalid(key, value))?
                 }
-                _ => self.ignored.push(format!("jetstream.{key}")),
+                _ => ignore("jetstream.", key, value, &mut self.ignored)?,
             }
         }
         Ok(())
@@ -375,7 +398,9 @@ fn read_mqtt(
             "host" => host = Some(scalar(key, value)?.to_string()),
             "port" => port = parse(key, value)?,
             "tls" => tls = Some(read_tls("mqtt.tls", value, ignored)?),
-            "authorization" => auth = Some(read_auth("mqtt.authorization", value, ignored)?),
+            "authorization" | "authentication" => {
+                auth = Some(read_auth("mqtt.authorization", value)?)
+            }
             "websocket" | "ws" => websocket = Some(map(key, value)?),
             "max_keepalive" => match parse(key, value)? {
                 0 => return Err(invalid(key, value)),
@@ -389,7 +414,7 @@ fn read_mqtt(
             "max_queued_bytes" => {
                 max_queued_bytes = Some(parse(key, value)?).filter(|max| *max > 0)
             }
-            _ => ignored.push(format!("mqtt.{key}")),
+            _ => ignore("mqtt.", key, value, ignored)?,
         }
     }
     let host = host.unwrap_or_else(|| nats_host.to_string());
@@ -437,6 +462,7 @@ fn read_websocket(
                 if tls.verify_and_map {
                     return Err(ConfigError::Unsupported {
                         key: format!("{block}.tls.verify_and_map"),
+                        line: value.line(),
                         reason: "use verify, and users with passwords or tokens",
                     });
                 }
@@ -459,14 +485,15 @@ fn read_websocket(
             "handshake_timeout" => ws.handshake_timeout = seconds(key, value)?,
             // Websocket clients would get other credentials than the
             // configuration asks for: refuse rather than ignore them.
-            "authorization" | "no_auth_user" => {
+            "authorization" | "authentication" | "no_auth_user" => {
                 return Err(ConfigError::Unsupported {
                     key: format!("{block}.{key}"),
+                    line: value.line(),
                     reason: "websocket clients use the credentials of the listener's protocol",
                 })
             }
             // Compression is negotiated per connection; refusing it is allowed.
-            _ => ignored.push(format!("{block}.{key}")),
+            _ => ignore(&format!("{block}."), key, value, ignored)?,
         }
     }
     let port = port.ok_or_else(|| ConfigError::Missing {
@@ -507,7 +534,10 @@ fn read_tls(
             "verify" => tls.verify = parse(key, value)?,
             "verify_and_map" => tls.verify_and_map = parse(key, value)?,
             "timeout" => tls.timeout = seconds(key, value)?,
-            _ => ignored.push(format!("{block}.{key}")),
+            "handshake_first" | "first" | "immediate" | "connection_rate_limit" => {
+                ignored.push(format!("{block}.{key}"))
+            }
+            _ => return Err(restriction(block, key, value)),
         }
     }
     let missing = |key: &str| ConfigError::Missing {
@@ -522,16 +552,13 @@ fn read_tls(
     Ok(tls)
 }
 
-fn read_auth(
-    block: &str,
-    value: &Value,
-    ignored: &mut Vec<String>,
-) -> Result<AuthConfig, ConfigError> {
+fn read_auth(block: &str, value: &Value) -> Result<AuthConfig, ConfigError> {
     let mut auth = AuthConfig {
         users: Vec::new(),
         token: None,
         timeout: DEFAULT_AUTH_TIMEOUT,
         password_file: None,
+        default_permissions: Permissions::default(),
     };
     let mut single = UserConfig {
         name: String::new(),
@@ -546,30 +573,98 @@ fn read_auth(
             "token" => auth.token = Some(scalar(key, value)?.to_string()),
             "timeout" => auth.timeout = seconds(key, value)?,
             "password_file" => auth.password_file = Some(scalar(key, value)?.into()),
-            "permissions" => single.permissions = read_permissions(key, value, ignored)?,
-            "users" | "nkeys" => auth.users.extend(read_users(key, value, ignored)?),
-            _ => ignored.push(format!("{block}.{key}")),
+            "permissions" | "default_permissions" | "default_permission" => {
+                auth.default_permissions = read_permissions(key, value)?
+            }
+            "users" | "nkeys" => auth.users.extend(read_users(key, value)?),
+            _ => return Err(restriction(block, key, value)),
         }
     }
     if !single.name.is_empty() {
         auth.users.insert(0, single);
     }
+    apply_default_permissions(&mut auth.users, &auth.default_permissions);
     Ok(auth)
 }
 
-/// A list of users, as in `authorization` and `accounts`
-pub(crate) fn read_users(
+/// Gives `permissions` to the users without permissions of their own
+pub(crate) fn apply_default_permissions(users: &mut [UserConfig], permissions: &Permissions) {
+    for user in users {
+        if user.permissions == Permissions::default() {
+            user.permissions = permissions.clone();
+        }
+    }
+}
+
+/// Keys that restrict who may connect or what they may do, or that protect
+/// what is stored, in blocks where the broker does not read them. Without them
+/// it would do less than its configuration says
+const RESTRICTIONS: &[&str] = &[
+    "allow_anonymous",
+    "auth_callout",
+    "auth_hook",
+    "authentication",
+    "authorization",
+    "cipher",
+    "default_permission",
+    "default_permissions",
+    "ek",
+    "encryption_key",
+    "key",
+    "nkeys",
+    "no_auth_user",
+    "ocsp_peer",
+    "pass",
+    "password",
+    "password_file",
+    "permissions",
+    "proxy_required",
+    "resolver_pinned_accounts",
+    "token",
+    "tpm",
+    "trusted",
+    "trusted_keys",
+    "user",
+    "username",
+    "users",
+];
+
+/// Notes a key that is not read, to warn about it; `block` ends with a dot.
+/// One of the [RESTRICTIONS] is an error.
+fn ignore(
+    block: &str,
     key: &str,
     value: &Value,
     ignored: &mut Vec<String>,
-) -> Result<Vec<UserConfig>, ConfigError> {
-    let Value::List(users) = value else {
-        return Err(invalid(key, value));
-    };
-    users.iter().map(|user| read_user(user, ignored)).collect()
+) -> Result<(), ConfigError> {
+    if RESTRICTIONS.contains(&key) {
+        return Err(restriction(block.trim_end_matches('.'), key, value));
+    }
+    ignored.push(format!("{block}{key}"));
+    Ok(())
 }
 
-fn read_user(value: &Value, ignored: &mut Vec<String>) -> Result<UserConfig, ConfigError> {
+/// The error for a key that is not read, and that must not be ignored
+pub(crate) fn restriction(block: &str, key: &str, value: &Value) -> ConfigError {
+    ConfigError::Unsupported {
+        key: match block {
+            "" => key.to_string(),
+            _ => format!("{block}.{key}"),
+        },
+        line: value.line(),
+        reason: "ignoring it could give clients more access than intended, so remove it",
+    }
+}
+
+/// A list of users, as in `authorization` and `accounts`
+pub(crate) fn read_users(key: &str, value: &Value) -> Result<Vec<UserConfig>, ConfigError> {
+    let Value::List(users, _) = value else {
+        return Err(invalid(key, value));
+    };
+    users.iter().map(read_user).collect()
+}
+
+fn read_user(value: &Value) -> Result<UserConfig, ConfigError> {
     let mut user = UserConfig {
         name: String::new(),
         password: None,
@@ -581,8 +676,8 @@ fn read_user(value: &Value, ignored: &mut Vec<String>) -> Result<UserConfig, Con
             "user" | "username" => user.name = scalar(key, value)?.to_string(),
             "password" | "pass" => user.password = Some(scalar(key, value)?.to_string()),
             "nkey" => user.nkey = Some(scalar(key, value)?.to_string()),
-            "permissions" => user.permissions = read_permissions(key, value, ignored)?,
-            _ => ignored.push(format!("authorization.users.{key}")),
+            "permissions" | "permission" => user.permissions = read_permissions(key, value)?,
+            _ => return Err(restriction("users", key, value)),
         }
     }
     if let Some(nkey) = &user.nkey {
@@ -604,11 +699,7 @@ fn read_user(value: &Value, ignored: &mut Vec<String>) -> Result<UserConfig, Con
     Ok(user)
 }
 
-fn read_permissions(
-    key: &str,
-    value: &Value,
-    ignored: &mut Vec<String>,
-) -> Result<Permissions, ConfigError> {
+pub(crate) fn read_permissions(key: &str, value: &Value) -> Result<Permissions, ConfigError> {
     let mut permissions = Permissions::default();
     for (key, value) in map(key, value)? {
         match key.as_str() {
@@ -617,7 +708,7 @@ fn read_permissions(
             "allow_responses" | "allow_response" => {
                 permissions.responses = crate::auth::config::read_responses(key, value)?
             }
-            _ => ignored.push(format!("permissions.{key}")),
+            _ => return Err(restriction("permissions", key, value)),
         }
     }
     // As nats-server: with allow_responses, a user without publish
@@ -631,38 +722,54 @@ fn read_permissions(
 /// `"subject"`, `["a", "b"]`, or `{allow: ..., deny: ...}`
 fn read_rules(key: &str, value: &Value) -> Result<Rules, ConfigError> {
     match value {
-        Value::Map(entries) => {
+        Value::Map(entries, _) => {
             let mut rules = Rules::default();
             for (key, value) in entries {
                 match key.as_str() {
-                    "allow" => rules.allow = Some(subjects(key, value)?),
-                    "deny" => rules.deny = subjects(key, value)?,
+                    "allow" => rules.allow = Some(permission_subjects(key, value)?),
+                    "deny" => rules.deny = permission_subjects(key, value)?,
                     _ => return Err(invalid(key, value)),
                 }
             }
             Ok(rules)
         }
         _ => Ok(Rules {
-            allow: Some(subjects(key, value)?),
+            allow: Some(permission_subjects(key, value)?),
             deny: Vec::new(),
         }),
+    }
+}
+
+/// The subjects of a permission. Those of nats-server for a queue group only
+/// (`"foo workers"`) are not supported: they would never match, so that a
+/// denied one would be allowed.
+fn permission_subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
+    let subjects = subjects(key, value)?;
+    let invalid = |s: &&String| !crate::protocol::is_valid_subscribe_subject(s.as_bytes());
+    match subjects.iter().find(invalid) {
+        Some(subject) => Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            line: value.line(),
+            value: format!("{subject:?} (not a subject; queue groups are not supported here)"),
+        }),
+        None => Ok(subjects),
     }
 }
 
 pub(crate) fn subjects(key: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
     match value {
         Value::Scalar(s, _) => Ok(vec![s.clone()]),
-        Value::List(items) => items
+        Value::List(items, _) => items
             .iter()
             .map(|i| scalar(key, i).map(str::to_string))
             .collect(),
-        Value::Map(_) => Err(invalid(key, value)),
+        Value::Map(_, _) => Err(invalid(key, value)),
     }
 }
 
 pub(crate) fn map<'a>(key: &str, value: &'a Value) -> Result<&'a [(String, Value)], ConfigError> {
     match value {
-        Value::Map(entries) => Ok(entries),
+        Value::Map(entries, _) => Ok(entries),
         _ => Err(ConfigError::NotABlock {
             key: key.to_string(),
         }),
@@ -678,6 +785,30 @@ pub(crate) fn scalar<'a>(key: &str, value: &'a Value) -> Result<&'a str, ConfigE
 
 pub(crate) fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T, ConfigError> {
     scalar(key, value)?.parse().map_err(|_| invalid(key, value))
+}
+
+/// A number above 0, which can have a unit as for nats-server (`64K`, `16MB`)
+fn size(key: &str, value: &Value) -> Result<usize, ConfigError> {
+    let text = scalar(key, value)?;
+    let digits = text.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
+    let unit = match unit.trim().to_ascii_lowercase().as_str() {
+        "" => Some(1),
+        "k" => Some(1000),
+        "m" => Some(1000 * 1000),
+        "g" => Some(1000 * 1000 * 1000),
+        "kb" | "ki" | "kib" => Some(1024),
+        "mb" | "mi" | "mib" => Some(1024 * 1024),
+        "gb" | "gi" | "gib" => Some(1024 * 1024 * 1024),
+        _ => None,
+    };
+    number
+        .parse::<usize>()
+        .ok()
+        .zip(unit)
+        .and_then(|(n, unit)| n.checked_mul(unit))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid(key, value))
 }
 
 /// A number of seconds (`2`, `0.5`) or a duration (`500ms`, `2s`)
@@ -707,8 +838,8 @@ pub(crate) fn invalid(key: &str, value: &Value) -> ConfigError {
         line: value.line(),
         value: match value {
             Value::Scalar(s, _) => s.clone(),
-            Value::Map(_) => "{...}".to_string(),
-            Value::List(_) => "[...]".to_string(),
+            Value::Map(_, _) => "{...}".to_string(),
+            Value::List(_, _) => "[...]".to_string(),
         },
     }
 }
@@ -824,6 +955,20 @@ mod tests {
                 ),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn reads_sizes_with_units() {
+        let config: BrokerConfig = "max_payload: 64K\nmax_pending: 32MB\nmax_connections: 100"
+            .parse()
+            .unwrap();
+        assert_eq!(config.max_payload, 64_000);
+        assert_eq!(config.max_pending, 32 * 1024 * 1024);
+        assert_eq!(config.max_connections, Some(100));
+        for bad in ["0", "-1", "K", "1X", "99999999999G"] {
+            let text = format!("max_pending: {bad}");
+            assert!(text.parse::<BrokerConfig>().is_err(), "{bad}");
         }
     }
 
@@ -948,6 +1093,7 @@ mod tests {
                 token: Some("t0ken".into()),
                 timeout: Duration::from_secs(3),
                 password_file: None,
+                default_permissions: Permissions::default(),
             })
         );
         assert_eq!(config.no_auth_user.as_deref(), Some("device"));
@@ -1058,6 +1204,93 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(&err, ConfigError::InvalidValue { value, .. } if value == "example.com"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuses_settings_whose_absence_would_leave_the_broker_open() {
+        for (text, unsupported, at) in [
+            ("port: 4222\nauth_callout { issuer: A }", "auth_callout", 2),
+            ("password_file: /etc/passwd", "password_file", 1),
+            ("mqtt { allow_anonymous: false }", "mqtt.allow_anonymous", 1),
+            ("mqtt { no_auth_user: x }", "mqtt.no_auth_user", 1),
+            ("jetstream {\n key: s3cret }", "jetstream.key", 2),
+            ("trusted_keys: [OABC]", "trusted_keys", 1),
+            (
+                "authorization {\n auth_callout { issuer: A } }",
+                "authorization.auth_callout",
+                2,
+            ),
+            // A typing mistake
+            ("authorization {\n user: a\n pasword: b }", "authorization.pasword", 3),
+            (
+                "authorization { users: [\n {user: a, allowed_connection_types: [MQTT]}] }",
+                "users.allowed_connection_types",
+                2,
+            ),
+            (
+                "tls { cert_file: a, key_file: b\n pinned_certs: [\"ab\"] }",
+                "tls.pinned_certs",
+                2,
+            ),
+            (
+                "mqtt { tls { cert_file: a, key_file: b, verify_cert_and_check_known_urls: true } }",
+                "mqtt.tls.verify_cert_and_check_known_urls",
+                1,
+            ),
+            (
+                "accounts { A { exports: [\n{service: a, account_token_position: 2}] } }",
+                "exports.account_token_position",
+                2,
+            ),
+        ] {
+            match text.parse::<BrokerConfig>() {
+                Err(ConfigError::Unsupported { key, line, .. }) => {
+                    assert_eq!((key.as_str(), line), (unsupported, at), "{text}")
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let harmless = "http_port: 8222\ntls { cert_file: a, key_file: b, handshake_first: true }";
+        let config: BrokerConfig = harmless.parse().unwrap();
+        assert_eq!(config.ignored, vec!["http_port", "tls.handshake_first"]);
+    }
+
+    #[test]
+    fn default_permissions_apply_to_users_without_their_own() {
+        let config: BrokerConfig = r#"
+            authorization {
+              default_permissions: { publish: "a.>" }
+              users: [{user: a}, {user: b, permissions: {publish: "b.>"}}]
+            }
+            accounts { A {
+              default_permissions: { subscribe: "c" }
+              users: [{user: c}]
+            } }
+        "#
+        .parse()
+        .unwrap();
+        let auth = config.auth.unwrap();
+        let publish = |allow: &str| Rules {
+            allow: Some(vec![allow.to_string()]),
+            deny: vec![],
+        };
+        assert_eq!(auth.users[0].permissions.publish, publish("a.>"));
+        assert_eq!(auth.users[1].permissions.publish, publish("b.>"));
+        assert_eq!(auth.default_permissions.publish, publish("a.>"));
+        let user = &config.accounts[0].users[0];
+        assert_eq!(user.permissions.subscribe, publish("c"));
+    }
+
+    #[test]
+    fn refuses_permissions_for_a_queue_group() {
+        let err =
+            "authorization { users: [{user: a, permissions: {\n subscribe: {deny: \"foo q\"}}}] }"
+                .parse::<BrokerConfig>()
+                .unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::InvalidValue { key, line: 2, value } if key == "deny" && value.contains("foo q")),
             "{err}"
         );
     }
