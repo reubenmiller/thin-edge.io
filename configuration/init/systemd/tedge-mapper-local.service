@@ -1,6 +1,6 @@
 [Unit]
 Description=thin-edge.io user-defined flows to transform and aggregate data
-After=syslog.target network.target mosquitto.service
+After=syslog.target network.target mosquitto.service tedge-broker.service
 
 [Service]
 User=tedge
