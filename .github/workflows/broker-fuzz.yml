@@ -14,6 +14,14 @@ on:
   schedule:
     # Every night, 02:41 UTC
     - cron: "41 2 * * *"
+  # Fork runs, as a workflow can only be started by hand, and runs on a
+  # schedule, once it is on the default branch
+  push:
+    branches: ["spike/**"]
+    paths:
+      - "crates/core/tedge_broker/src/**"
+      - "crates/core/tedge_broker/fuzz/**"
+      - ".github/workflows/broker-fuzz.yml"
   workflow_dispatch:
     inputs:
       seconds:
@@ -31,13 +39,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
   FUZZ_DIR: crates/core/tedge_broker/fuzz
-  # Seconds per target: 5 minutes at night, 30 seconds on pull requests
-  SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'pull_request' && 30) || 300 }}
+  # Seconds per target: 5 minutes at night and on pushes, 30 seconds on pull
+  # requests, an hour on a push whose commit message has [long]
+  SECONDS_PER_TARGET: ${{ inputs.seconds || (github.event_name == 'pull_request' && 30) || (contains(github.event.head_commit.message, '[long]') && 3600) || 300 }}
 
 jobs:
   build:

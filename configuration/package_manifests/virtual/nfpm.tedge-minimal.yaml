@@ -27,7 +27,7 @@ overrides:
   apk:
     depends:
         # Note: use the approximate apk version due to issues with the '+' sign
-        # apk has no alternative dependencies, so mosquitto is always installed
+        # mosquitto, unless the tedge-broker package is installed, which provides it
         - mosquitto
         - tedge~=${APK_VERSION_APPROXIMATE}
         - tedge-mapper~=${APK_VERSION_APPROXIMATE}

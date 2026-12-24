@@ -17,9 +17,19 @@ vendor: "thin-edge.io"
 homepage: "https://thin-edge.io"
 license: "Apache-2.0"
 
+apk:
+  # Use noarch instead of "all"
+  arch: noarch
+
 # The deb and rpm variants of tedge-full and tedge-minimal accept tedge-broker in place of
-# mosquitto. apk has no alternative dependencies, so this package is not built for apk.
+# mosquitto. apk has no alternative dependencies, so there this package provides mosquitto.
+# Without a version, apk only picks it when it is asked for by name, so mosquitto stays the default.
 overrides:
+  apk:
+    provides:
+        - mosquitto
+    depends:
+        - tedge~=${APK_VERSION_APPROXIMATE}
   rpm:
     depends:
         - tedge = ${RPM_VERSION}-1

@@ -10,7 +10,8 @@ name: broker-evidence
 #   messages: it shows the procedure detects a loss.
 # - benchmark: footprint and speed next to nats-server and mosquitto
 #   (tests/broker-bench), natively on amd64 and arm64.
-# - soak: the load of a busy gateway for an hour (20 minutes on pushes):
+# - soak: the load of a busy gateway for an hour (20 minutes on pushes,
+#   over 5 hours if the commit message has [long]):
 #   every command must reach its device, sessions of devices that go offline
 #   included, and memory, open files, threads and the store must not keep
 #   growing (tests/broker-bench/cmd/soak). mosquitto runs it too, as the
@@ -52,7 +53,7 @@ concurrency:
 env:
   NATS_SERVER_VERSION: v2.15.3
   CYCLES: ${{ inputs.cycles || '20' }}
-  SOAK: ${{ inputs.soak || (github.event_name == 'push' && '20m') || '60m' }}
+  SOAK: ${{ inputs.soak || (contains(github.event.head_commit.message, '[long]') && '320m') || (github.event_name == 'push' && '20m') || '60m' }}
 
 jobs:
   build:
@@ -302,7 +303,7 @@ jobs:
     name: Soak (${{ matrix.kind }})
     needs: [build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:

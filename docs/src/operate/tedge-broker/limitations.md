@@ -62,4 +62,3 @@ The limit `max_bytes` counts the same way.
 
 - The `tedge-broker` and `tedge` services are packaged for systemd only; definitions for other init systems are provided but not packaged.
   See [switching to tedge-broker](install.md#other-init-systems).
-- On Alpine (apk), `tedge-full` and `tedge-minimal` always install mosquitto. See [packages](install.md#packages).

@@ -135,10 +135,14 @@ Installing the `tedge-broker` package does not switch the broker: follow the ste
 mosquitto is the first alternative, so apt installs it by default: on a new device, install `tedge-broker` before `tedge-full` to do without mosquitto.
 The rpm dependency is a boolean dependency, which needs rpm 4.13 or later (RHEL 8 and later).
 
+```sh tab={"label":"Alpine"}
+sudo apk add tedge-broker
+```
+
 :::note
-Alpine (apk) packages have no alternative dependencies, so `tedge-full` and `tedge-minimal` always install mosquitto there,
-and the `tedge-broker` package is not built for apk.
-You can still run `tedge-broker` on Alpine: stop and disable mosquitto, and use the OpenRC definitions described above.
+On Alpine, installing the `tedge-broker` package removes mosquitto at once, if it was only installed for `tedge-full` or `tedge-minimal`.
+Install the OpenRC definition of `tedge-broker` described above first, and start it right after,
+as the device has no broker in between. `sudo apk del tedge-broker` installs mosquitto again.
 :::
 
 ## Switching back to mosquitto {#switch-back}

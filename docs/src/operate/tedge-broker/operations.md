@@ -168,4 +168,4 @@ With `broker.config_file`, the external listener has to be defined in that file.
 
 ### Retained messages are missing after switching from mosquitto
 
-They are not migrated. See [migrating from mosquitto](migrate-from-mosquitto.md#what-does-not-carry-over).
+Only `tedge broker use` moves them, not switching the services by hand. See [migrating from mosquitto](migrate-from-mosquitto.md#what-does-not-carry-over).
