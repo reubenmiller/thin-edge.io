@@ -69,7 +69,7 @@ As with mosquitto, an MQTT listener for clients outside the device, such as chil
 |---|---|
 | `mqtt.external.bind.port` | Port of the external listener; not set means no external listener |
 | `mqtt.external.bind.address` | Address to listen on; `0.0.0.0` when not set |
-| `mqtt.external.bind.interface` | Network interface to listen on: the broker listens on an address of this interface, found when it starts |
+| `mqtt.external.bind.interface` | Network interface to listen on: the broker listens on an address of this interface. If it has none when the broker starts, the broker warns and opens the listener once it has one |
 | `mqtt.external.cert_file`, `mqtt.external.key_file` | Server certificate and private key: clients connect over TLS when both are set |
 | `mqtt.external.ca_path` | CA certificates (a file or a directory): only clients with a certificate signed by one of them can connect. Needs TLS |
 

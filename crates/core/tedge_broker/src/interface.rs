@@ -1,7 +1,7 @@
 //! The address of a network interface, for `mqtt.external.bind.interface`
 //!
 //! As mosquitto's `bind_interface`, the listener is bound to an address the interface
-//! has when the broker starts: it serves only clients that reach the device on that
+//! has when the broker starts, or later if it has none then: it serves only clients that reach the device on that
 //! interface, and is not moved if the address changes later.
 
 use std::net::IpAddr;
