@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+use tracing::warn;
 
 /// The `operator` and `resolver` settings
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,10 +213,46 @@ pub(crate) struct UserClaims {
     bearer_token: bool,
     #[serde(default)]
     issuer_account: String,
+    // Not supported, so users with one of these are refused
+    #[serde(default)]
+    src: Vec<String>,
+    #[serde(default)]
+    times: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    allowed_connection_types: Vec<String>,
+}
+
+/// The period a JWT is valid in, in seconds since 1970; 0 means no limit
+#[derive(Debug, Clone, Copy)]
+struct Validity {
+    exp: i64,
+    nbf: i64,
+}
+
+impl Validity {
+    fn check(&self) -> Result<(), JwtError> {
+        let now = now();
+        if self.exp > 0 && self.exp <= now {
+            return Err(JwtError::Expired);
+        }
+        if self.nbf > 0 && self.nbf > now {
+            return Err(JwtError::NotYetValid);
+        }
+        Ok(())
+    }
+}
+
+impl<T> Claims<T> {
+    fn validity(&self) -> Validity {
+        Validity {
+            exp: self.exp,
+            nbf: self.nbf,
+        }
+    }
 }
 
 /// Decodes a JWT and checks its signature by its issuer, which must be a
-/// key of one of `issuers`, and its validity period
+/// key of one of `issuers`; its [Validity] is left to the caller
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(
     token: &str,
     issuers: &[KeyKind],
@@ -247,17 +284,10 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(
     if !issuer.verify(signed.as_bytes(), &signature) {
         return Err(JwtError::Signature);
     }
-    let now = now();
-    if claims.exp > 0 && claims.exp <= now {
-        return Err(JwtError::Expired);
-    }
-    if claims.nbf > 0 && claims.nbf > now {
-        return Err(JwtError::NotYetValid);
-    }
     Ok((claims, issuer))
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -291,6 +321,19 @@ struct TrustedAccount {
     /// keys, with the permissions of scoped keys
     keys: Vec<(PublicKey, Option<Permissions>)>,
     claims: AccountClaims,
+    /// Checked at each login: the broker may start before the clock is set
+    validity: Validity,
+}
+
+/// Who a user JWT lets in
+#[derive(Debug)]
+pub(crate) struct JwtLogin {
+    /// The user's public key
+    pub user: String,
+    pub account: String,
+    pub permissions: Permissions,
+    /// When the JWT of the user or the account expires, in seconds since 1970
+    pub expires: Option<i64>,
 }
 
 impl Operator {
@@ -302,6 +345,10 @@ impl Operator {
         for value in &config.operators {
             let jwt = read_jwt(value)?;
             let (claims, issuer) = decode::<OperatorClaims>(&jwt, &[KeyKind::Operator])
+                .with_context(|| format!("Invalid operator JWT {value}"))?;
+            claims
+                .validity()
+                .check()
                 .with_context(|| format!("Invalid operator JWT {value}"))?;
             anyhow::ensure!(
                 claims.nats.kind == "operator",
@@ -337,6 +384,10 @@ impl Operator {
         for (name, jwt) in jwts {
             let (claims, issuer) = decode::<AccountClaims>(&jwt, &[KeyKind::Operator])
                 .with_context(|| format!("Invalid account JWT for {name}"))?;
+            let validity = claims.validity();
+            if let Err(e) = validity.check() {
+                warn!("Users of account {name} cannot connect for now: {e}");
+            }
             anyhow::ensure!(
                 operator.keys.contains(&issuer),
                 "The JWT of account {name} is not signed by a trusted operator"
@@ -365,21 +416,22 @@ impl Operator {
                 TrustedAccount {
                     keys,
                     claims: claims.nats,
+                    validity,
                 },
             );
         }
         Ok((operator, configs))
     }
 
-    /// Checks a user JWT and the signature of the nonce; returns the user's
-    /// public key, account and permissions
+    /// Checks a user JWT and the signature of the nonce
     pub fn authenticate(
         &self,
         jwt: &str,
         nonce: Option<&str>,
         signature: Option<&str>,
-    ) -> anyhow::Result<(String, String, Permissions)> {
+    ) -> anyhow::Result<JwtLogin> {
         let (claims, issuer) = decode::<UserClaims>(jwt, &[KeyKind::Account])?;
+        claims.validity().check()?;
         anyhow::ensure!(claims.nats.kind == "user", "not a user JWT");
         let account_name = if claims.nats.issuer_account.is_empty() {
             &claims.iss
@@ -390,6 +442,8 @@ impl Operator {
             .accounts
             .get(account_name)
             .with_context(|| format!("unknown account {account_name}"))?;
+        let validity = account.validity;
+        validity.check().context("the account")?;
         let (_, scope) = account
             .keys
             .iter()
@@ -428,7 +482,31 @@ impl Operator {
             }
             None => claims.nats.permissions.to_permissions(),
         };
-        Ok((claims.sub, account_name.clone(), permissions))
+        // Letting the user in without these would allow more than the JWT does
+        let nats = &claims.nats;
+        anyhow::ensure!(
+            nats.src.is_empty()
+                && nats.times.is_empty()
+                && nats.allowed_connection_types.is_empty(),
+            "restrictions by address, time or connection type are not supported"
+        );
+        let (publish, subscribe) = (&permissions.publish, &permissions.subscribe);
+        let queue_group = [publish, subscribe]
+            .into_iter()
+            .flat_map(|r| r.allow.iter().flatten().chain(&r.deny))
+            .find(|s| s.contains(char::is_whitespace));
+        if let Some(subject) = queue_group {
+            anyhow::bail!("permissions for a queue group are not supported: {subject:?}");
+        }
+        Ok(JwtLogin {
+            account: account_name.clone(),
+            expires: [claims.exp, validity.exp]
+                .into_iter()
+                .filter(|exp| *exp > 0)
+                .min(),
+            user: claims.sub,
+            permissions,
+        })
     }
 }
 
@@ -605,6 +683,10 @@ pub(crate) mod tests {
     }
 
     fn setup(account_nats: serde_json::Value) -> Setup {
+        setup_with(account_nats, json!({}))
+    }
+
+    fn setup_with(account_nats: serde_json::Value, account_extra: serde_json::Value) -> Setup {
         let op = Key::new(KeyKind::Operator);
         let op_jwt = op.jwt(
             &op.public,
@@ -612,7 +694,7 @@ pub(crate) mod tests {
             json!({}),
         );
         let account = Key::new(KeyKind::Account);
-        let acc_jwt = op.jwt(&account.public, account_nats, json!({}));
+        let acc_jwt = op.jwt(&account.public, account_nats, account_extra);
         let config = OperatorConfig {
             operators: vec![op_jwt],
             resolver: Resolver::Memory(vec![(account.public.clone(), acc_jwt)]),
@@ -636,12 +718,14 @@ pub(crate) mod tests {
         );
         let nonce = "abcdefghijklmno";
         let sig = s.user.sign(nonce.as_bytes());
-        let (user, account, permissions) = s
+        let login = s
             .operator
             .authenticate(&jwt, Some(nonce), Some(&sig))
             .unwrap();
-        assert_eq!(user, s.user.public);
-        assert_eq!(account, s.account.public);
+        assert_eq!(login.user, s.user.public);
+        assert_eq!(login.account, s.account.public);
+        assert_eq!(login.expires, None);
+        let permissions = login.permissions;
         assert_eq!(permissions.publish.allow, Some(vec!["te.>".to_string()]));
         assert_eq!(permissions.subscribe.allow, None);
         assert_eq!(permissions.subscribe.deny, vec!["x".to_string()]);
@@ -702,6 +786,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_expired_account_keeps_only_its_own_users_out() {
+        let bearer = json!({"type": "user", "bearer_token": true});
+        for (extra, want) in [
+            (json!({"exp": now() - 1}), JwtError::Expired),
+            (json!({"nbf": now() + 1000}), JwtError::NotYetValid),
+        ] {
+            // Loads, as setup_with checks
+            let s = setup_with(json!({"type": "account"}), extra);
+            let jwt = s.account.jwt(&s.user.public, bearer.clone(), json!({}));
+            let err = s.operator.authenticate(&jwt, None, None).unwrap_err();
+            assert_eq!(err.downcast_ref(), Some(&want));
+        }
+
+        // The earlier of the two ends the login
+        let soon = now() + 100;
+        for (account, user) in [(soon, soon + 100), (soon + 100, soon), (soon, 0), (0, soon)] {
+            let s = setup_with(json!({"type": "account"}), json!({"exp": account}));
+            let jwt = s
+                .account
+                .jwt(&s.user.public, bearer.clone(), json!({"exp": user}));
+            let login = s.operator.authenticate(&jwt, None, None).unwrap();
+            assert_eq!(login.expires, Some(soon));
+        }
+    }
+
+    #[test]
+    fn refuses_users_with_restrictions_that_are_not_supported() {
+        let s = setup(json!({"type": "account"}));
+        for restriction in [
+            json!({"src": ["10.0.0.0/8"]}),
+            json!({"times": [{"start": "08:00:00", "end": "17:00:00"}]}),
+            json!({"allowed_connection_types": ["WEBSOCKET"]}),
+            json!({"sub": {"allow": ["a"], "deny": ["foo q"]}}),
+        ] {
+            let mut claims = json!({"type": "user", "bearer_token": true});
+            claims
+                .as_object_mut()
+                .unwrap()
+                .extend(restriction.as_object().unwrap().clone());
+            let jwt = s.account.jwt(&s.user.public, claims, json!({}));
+            let err = s.operator.authenticate(&jwt, None, None).unwrap_err();
+            assert!(err.to_string().contains("not supported"), "{err}");
+        }
+    }
+
+    #[test]
     fn signing_keys_and_bearer_tokens() {
         let signer = Key::new(KeyKind::Account);
         let scoped = Key::new(KeyKind::Account);
@@ -715,9 +845,9 @@ pub(crate) mod tests {
             json!({"type": "user", "issuer_account": issuer, "bearer_token": true}),
             json!({}),
         );
-        let (_, account, permissions) = s.operator.authenticate(&jwt, None, None).unwrap();
-        assert_eq!(account, issuer);
-        assert_eq!(permissions, Permissions::default());
+        let login = s.operator.authenticate(&jwt, None, None).unwrap();
+        assert_eq!(login.account, issuer);
+        assert_eq!(login.permissions, Permissions::default());
 
         // A scoped key's template wins over the user's own permissions
         let jwt = scoped.jwt(
@@ -725,7 +855,11 @@ pub(crate) mod tests {
             json!({"type": "user", "issuer_account": issuer, "bearer_token": true, "sub": {"allow": [">"]}}),
             json!({}),
         );
-        let (_, _, permissions) = s.operator.authenticate(&jwt, None, None).unwrap();
+        let permissions = s
+            .operator
+            .authenticate(&jwt, None, None)
+            .unwrap()
+            .permissions;
         assert_eq!(
             permissions.subscribe.allow,
             Some(vec!["only.>".to_string()])

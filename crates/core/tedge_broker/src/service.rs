@@ -408,6 +408,7 @@ and broker.mqtt.listener.key_file, and broker.mqtt.listener.ca_path needs TLS"
             token: None,
             timeout: config::DEFAULT_AUTH_TIMEOUT,
             password_file: Some(file.clone().into()),
+            default_permissions: Default::default(),
         });
     Some(config::ExternalMqttConfig {
         listen: SocketAddr::new(listener.bind.address, port),

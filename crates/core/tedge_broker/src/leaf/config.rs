@@ -87,7 +87,7 @@ impl LeafConfig {
             match key.as_str() {
                 "leafnodes" | "leaf" => config.read_leafnodes(&value)?,
                 "jetstream" => {
-                    if let Value::Map(entries) = &value {
+                    if let Value::Map(entries, _) = &value {
                         for (key, value) in entries {
                             if key == "domain" {
                                 config.domain = Some(domain(scalar("jetstream.domain", value)?)?);
@@ -105,7 +105,7 @@ impl LeafConfig {
         for (key, value) in map("leafnodes", value)? {
             match key.as_str() {
                 "remotes" => {
-                    let Value::List(remotes) = value else {
+                    let Value::List(remotes, _) = value else {
                         bail!("leafnodes.remotes must be a list");
                     };
                     for remote in remotes {
@@ -297,7 +297,7 @@ pub(crate) fn domain(name: &str) -> anyhow::Result<String> {
 
 fn map<'a>(key: &str, value: &'a Value) -> anyhow::Result<&'a [(String, Value)]> {
     match value {
-        Value::Map(entries) => Ok(entries),
+        Value::Map(entries, _) => Ok(entries),
         _ => bail!("{key} must be a block"),
     }
 }
@@ -312,11 +312,11 @@ fn scalar<'a>(key: &str, value: &'a Value) -> anyhow::Result<&'a str> {
 fn strings(key: &str, value: &Value) -> anyhow::Result<Vec<String>> {
     match value {
         Value::Scalar(s, _) => Ok(vec![s.clone()]),
-        Value::List(items) => items
+        Value::List(items, _) => items
             .iter()
             .map(|i| scalar(key, i).map(str::to_string))
             .collect(),
-        Value::Map(_) => bail!("{key} must be a value or a list"),
+        Value::Map(_, _) => bail!("{key} must be a value or a list"),
     }
 }
 
