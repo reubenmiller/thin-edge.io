@@ -84,7 +84,7 @@ Tests are grouped into tiers by feature; each test starts with
 | `mqtt` | `TestMQTT_` | all | MQTT 3.1.1 QoS 0/1/2, retained, persistent sessions, wills |
 | `mqtt-restart` | `TestMQTTRestart_` | all | acknowledged QoS 1 messages and retained messages survive a crash |
 | `mqtt-flow` | `TestMQTTFlow_` | all | a slow subscriber slows the publisher instead of losing messages |
-| `robust` | `TestRobust_` | nats, tedge-broker | a NATS client sending garbage, oversized or unfinished operations loses only its own connection |
+| `robust` | `TestRobust_` | nats, tedge-broker | a NATS client sending garbage, oversized or unfinished operations, or not reading, loses only its own connection; `max_connections`, reserved subjects |
 | `mqtt-robust` | `TestMQTTRobust_` | all | an MQTT client sending malformed or unfinished packets loses only its own connection |
 | `mqtt5` | `TestMQTT5_` | mosquitto, tedge-broker | MQTT 5: properties, reason codes, session and message expiry, topic aliases, flow control, subscription options and identifiers, shared subscriptions, will delay, MQTT 5 properties as NATS headers (tedge-broker only, it needs NATS) |
 | `leaf` | `TestLeaf_` | nats, tedge-broker | the broker as a leaf node of a nats-server hub: interest both ways, queue groups, deny lists, hub permissions, a stalled hub, reconnect, TLS, credentials, JetStream domain |

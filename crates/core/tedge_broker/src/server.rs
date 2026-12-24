@@ -17,6 +17,9 @@ use crate::jetstream::JetStream;
 use crate::jetstream::Router;
 use crate::leaf::Leaf;
 use crate::protocol::encode_msg;
+use crate::protocol::is_internal;
+use crate::protocol::is_reserved_reply;
+use crate::protocol::starts_with_connect;
 use crate::protocol::ClientOp;
 use crate::protocol::ConnectOptions;
 use crate::protocol::Message;
@@ -24,6 +27,7 @@ use crate::protocol::Parser;
 use crate::protocol::ProtocolError;
 use crate::protocol::NO_RESPONDERS_HEADER;
 use crate::security::certificate_identities;
+use crate::security::expired;
 use crate::security::Authenticator;
 use crate::security::Credentials;
 use crate::security::Tls;
@@ -53,7 +57,8 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
-/// Messages queued for one client before it is disconnected as a slow consumer
+/// Messages queued for one client before it is disconnected as a slow
+/// consumer, as it is for `max_pending` bytes
 ///
 /// The channel allocates its slots lazily, so a large bound costs nothing
 /// until a client actually falls behind.
@@ -90,6 +95,8 @@ const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// connection keeps a small buffer.
 const READ_BUFFER: usize = 512;
 const MAX_READ: usize = 64 * 1024;
+/// Messages are written to a client in batches of about this size
+const WRITE_BATCH: usize = 64 * 1024;
 const SHRINK_ABOVE: usize = 16 * 1024;
 
 const PING_INTERVAL: Duration = Duration::from_secs(120);
@@ -108,7 +115,7 @@ const SERVER_CLIENT_ID: u64 = 0;
 const MAX_ACCOUNT_HOPS: u8 = 4;
 
 /// Reply subjects a client with `allow_responses` may answer, kept before
-/// the expired ones are dropped (nats-server's limit)
+/// the expired ones are looked for (nats-server's limit)
 const MAX_TRACKED_REPLIES: usize = 4096;
 
 pub(crate) struct Broker {
@@ -165,6 +172,12 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
+    /// Whether it got as many messages as it was limited to
+    fn is_finished(&self) -> bool {
+        let max = self.max.load(Ordering::SeqCst);
+        max > 0 && self.delivered.load(Ordering::SeqCst) >= max
+    }
+
     /// A plain subscription without queue group or auto-unsubscribe limit
     pub(crate) fn new(
         client: Arc<ClientHandle>,
@@ -245,6 +258,9 @@ pub(crate) struct ClientHandle {
     /// Bytes this client's queue takes at most; counted only if limited
     max_queued_bytes: usize,
     queued_bytes: AtomicUsize,
+    /// Subscriptions that reached their auto-unsubscribe limit, which the
+    /// connection still has in its list
+    finished_subs: AtomicUsize,
 }
 
 impl ClientHandle {
@@ -271,6 +287,7 @@ impl ClientHandle {
             dropping: AtomicBool::new(false),
             max_queued_bytes,
             queued_bytes: AtomicUsize::new(0),
+            finished_subs: AtomicUsize::new(0),
         })
     }
 
@@ -322,15 +339,22 @@ impl ClientHandle {
     /// Whether messages pile up in the queue of a client that is offline or
     /// cannot keep up
     fn keeps_long(&self) -> bool {
-        self.max_queued_bytes != usize::MAX
+        self.drop_when_full
+            && self.max_queued_bytes != usize::MAX
             && !self.backpressure.load(Ordering::Relaxed)
             && queued(self) >= COMPACT_BACKLOG
     }
 
     /// A message was taken out of the queue
     pub(crate) fn received(&self, out: &Outbound) {
+        self.received_bytes(out.size());
+    }
+
+    /// Messages of this size in all were taken out of the queue. Told once for
+    /// a batch, as publishers use the same counter.
+    fn received_bytes(&self, size: usize) {
         if self.max_queued_bytes != usize::MAX {
-            self.queued_bytes.fetch_sub(out.size(), Ordering::Relaxed);
+            self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
         }
     }
 
@@ -432,8 +456,7 @@ impl Held {
     }
 }
 
-/// Waits up to [STALL] in all for subscribers to get their queues down to
-/// [STALL_QUEUE] messages, as nats-server slows a fast producer down instead
+/// Waits up to [STALL] in all until no subscriber [is_behind], as nats-server slows a fast producer down instead
 /// of disconnecting a subscriber that falls behind at once. The messages
 /// are queued already. Like nats-server, which stops stalling a producer
 /// once its stalls in one read add up to 10 ms, the bound is for the whole
@@ -441,9 +464,7 @@ impl Held {
 async fn stall(clients: &[Arc<ClientHandle>]) {
     let deadline = tokio::time::Instant::now() + STALL;
     let lagging = |client: &Arc<ClientHandle>| {
-        queued(client) > stall_queue(client)
-            && !client.tx.is_closed()
-            && !client.closed.is_cancelled()
+        is_behind(client) && !client.tx.is_closed() && !client.closed.is_cancelled()
     };
     while clients.iter().any(lagging) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -464,9 +485,16 @@ fn add_stall(blocked: &mut Vec<Blocked>, client: &Arc<ClientHandle>) {
 }
 
 /// Whether a publisher should give this subscriber a moment to catch up:
-/// a connected subscriber with more than [STALL_QUEUE] messages queued
+/// a connected subscriber that [is_behind]
 fn should_stall(client: &ClientHandle) -> bool {
-    !client.drop_when_full && queued(client) > stall_queue(client)
+    !client.drop_when_full && is_behind(client)
+}
+
+/// Whether more than [STALL_QUEUE] messages, or half of the bytes it may
+/// have, are queued for a client
+fn is_behind(client: &ClientHandle) -> bool {
+    queued(client) > stall_queue(client)
+        || client.queued_bytes.load(Ordering::Relaxed) > client.max_queued_bytes / 2
 }
 
 fn queued(client: &ClientHandle) -> usize {
@@ -724,11 +752,29 @@ impl Broker {
     ) where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let mut conn = self.connection(id, certificate, auth);
+        if conn.authenticated {
+            connections::logged_in();
+        }
+        debug!("Client {id} connected from {peer}");
+        let info = send_info.then(|| self.info(id, &peer));
+        match conn.run(stream, info).await {
+            Ok(()) => debug!("Client {id} ({peer}) disconnected"),
+            Err(e) => debug!("Client {id} ({peer}) closed: {e}"),
+        }
+        conn.remove_all_subscriptions();
+    }
+
+    fn connection(
+        self: &Arc<Self>,
+        id: u64,
+        certificate: Vec<String>,
+        auth: Arc<Authenticator>,
+    ) -> Connection {
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
-        let client = ClientHandle::new(id, tx, false);
-        let mut conn = Connection {
+        Connection {
             broker: self.clone(),
-            client: client.clone(),
+            client: ClientHandle::limited(id, tx, false, self.config.max_pending),
             options: ConnectOptions::default(),
             subs: HashMap::new(),
             rx,
@@ -741,18 +787,9 @@ impl Broker {
             certificate,
             nonce: self.auth.nonce_required().then(|| self.auth.nonce(id)),
             replies: HashMap::new(),
+            sweep_replies_at: MAX_TRACKED_REPLIES,
             blocked: Vec::new(),
-        };
-        if conn.authenticated {
-            connections::logged_in();
         }
-        debug!("Client {id} connected from {peer}");
-        let info = send_info.then(|| self.info(id, &peer));
-        match conn.run(stream, info).await {
-            Ok(()) => debug!("Client {id} ({peer}) disconnected"),
-            Err(e) => debug!("Client {id} ({peer}) closed: {e}"),
-        }
-        conn.remove_all_subscriptions();
     }
 
     /// Routes a message; `qos` is the MQTT QoS it was published with (0 for NATS)
@@ -815,12 +852,30 @@ impl Broker {
         );
     }
 
+    /// Gives a request to the JetStream domain, published in `account`, its
+    /// local subject
+    fn map_domain(&self, account: &Account, msg: &mut Message) {
+        if let Some(leaf) = self.leaf.get().filter(|_| self.is_home(account)) {
+            if let Some(subject) = leaf.map_domain_subject(&msg.subject) {
+                msg.subject = subject;
+            }
+        }
+    }
+
+    /// The subject that a message of an MQTT client on `subject` is routed on
+    pub(crate) fn local_subject(&self, subject: Bytes) -> Bytes {
+        self.leaf
+            .get()
+            .and_then(|leaf| leaf.map_domain_subject(&subject))
+            .unwrap_or(subject)
+    }
+
     /// Routes a message published in `account`, as [Broker::publish_and_store]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_in(
         &self,
         account: &Account,
-        msg: Message,
+        mut msg: Message,
         from: u64,
         from_wants_no_responders: bool,
         qos: u8,
@@ -828,10 +883,7 @@ impl Broker {
         blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
     ) -> bool {
-        let msg = match self.leaf.get().filter(|_| self.is_home(account)) {
-            Some(leaf) => leaf.map_domain(msg),
-            None => msg,
-        };
+        self.map_domain(account, &mut msg);
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
@@ -1133,15 +1185,15 @@ impl Broker {
                 return false;
             }
         }
-        let max = sub.max.load(Ordering::Relaxed);
-        if max > 0 {
-            let n = sub.delivered.fetch_add(1, Ordering::Relaxed) + 1;
+        // Counted before the limit is read, see Connection::unsubscribe
+        let n = sub.delivered.fetch_add(1, Ordering::SeqCst) + 1;
+        let max = sub.max.load(Ordering::SeqCst);
+        if max > 0 && n >= max {
+            self.index_remove(account, sub);
             if n > max {
                 return false;
             }
-            if n == max {
-                self.index_remove(account, sub);
-            }
+            sub.client.finished_subs.fetch_add(1, Ordering::Relaxed);
         }
         let qos = qos.min(sub.qos);
         // A client offline for long: nothing is recorded for a full queue,
@@ -1205,8 +1257,10 @@ impl Broker {
             Err(mpsc::error::TrySendError::Full(_)) if sub.client.closed.is_cancelled() => false,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 warn!(
-                    "Client {} is a slow consumer ({OUTBOUND_QUEUE} messages pending); disconnecting",
-                    sub.client.id
+                    "Client {} is a slow consumer ({} messages, {} bytes pending); disconnecting",
+                    client.id,
+                    queued(client),
+                    client.queued_bytes.load(Ordering::Relaxed)
                 );
                 sub.client.closed.cancel();
                 false
@@ -1360,6 +1414,8 @@ struct Connection {
     /// With `allow_responses`: the reply subjects of the requests the
     /// client received, with how many responses it sent and when
     replies: HashMap<Bytes, (i64, Instant)>,
+    /// How many `replies` there are when the expired ones are next looked for
+    sweep_replies_at: usize,
     /// Published messages waiting for room in a subscriber's queue
     blocked: Vec<Blocked>,
 }
@@ -1383,6 +1439,9 @@ enum ConnectionError {
 
     #[error("Authentication Timeout")]
     AuthenticationTimeout,
+
+    #[error("User Authentication Expired")]
+    AuthenticationExpired,
 }
 
 impl Connection {
@@ -1411,16 +1470,23 @@ impl Connection {
                 rbuf.reserve(read_size.0.max(rbuf.len()));
             }
             tokio::select! {
-                read = reader.read_buf(&mut rbuf) => {
+                // First what is queued for a client that is behind: what it
+                // sends, such as requests, may add to it
+                read = reader.read_buf(&mut rbuf), if !is_behind(&self.client) => {
                     let read = read?;
                     if read == 0 {
                         break Ok(());
                     }
                     read_size.after_read(read);
-                    let processed = self.process(&parser, &mut rbuf, &mut wbuf).await;
+                    let processed = self
+                        .process(&parser, &mut rbuf, &mut wbuf, &mut writer)
+                        .await;
                     // Read no more until the subscribers have room
                     for blocked in std::mem::take(&mut self.blocked) {
                         blocked.wait().await;
+                    }
+                    if let Err(ConnectionError::SlowConsumer) = processed {
+                        break processed;
                     }
                     if let Err(e) = processed {
                         wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
@@ -1431,12 +1497,15 @@ impl Connection {
                     }
                 }
                 Some(out) = self.rx.recv() => {
+                    let mut received = out.size();
                     self.write_out(&mut wbuf, &out);
                     // Batch whatever else is already queued into the same write.
-                    while wbuf.len() < 64 * 1024 {
+                    while wbuf.len() < WRITE_BATCH {
                         let Ok(out) = self.rx.try_recv() else { break };
+                        received += out.size();
                         self.write_out(&mut wbuf, &out);
                     }
+                    self.client.received_bytes(received);
                 }
                 _ = ping.tick() => {
                     // A connection quiet since the last ping goes back to a small buffer
@@ -1459,21 +1528,16 @@ impl Connection {
                     wbuf.extend_from_slice(b"-ERR 'Authentication Timeout'\r\n");
                     break Err(ConnectionError::AuthenticationTimeout);
                 }
+                _ = expired(&self.user) => {
+                    info!("The JWT of client {} has expired; disconnecting", self.client.id);
+                    wbuf.extend_from_slice(b"-ERR 'User Authentication Expired'\r\n");
+                    break Err(ConnectionError::AuthenticationExpired);
+                }
             }
             if !wbuf.is_empty() {
-                match tokio::time::timeout(WRITE_DEADLINE, writer.write_all(&wbuf)).await {
-                    Ok(written) => written?,
-                    Err(_) => {
-                        warn!(
-                            "Client {} is a slow consumer (could not write to it for {WRITE_DEADLINE:?}); disconnecting",
-                            self.client.id
-                        );
-                        self.client.closed.cancel();
-                        wbuf.clear();
-                        break Err(ConnectionError::SlowConsumer);
-                    }
+                if let Err(e) = self.flush(&mut writer, &mut wbuf).await {
+                    break Err(e);
                 }
-                wbuf.clear();
                 if wbuf.capacity() > SHRINK_ABOVE {
                     wbuf = BytesMut::new();
                 }
@@ -1497,16 +1561,42 @@ impl Connection {
         result
     }
 
-    async fn process(
+    /// Writes `wbuf` to the client, and empties it
+    async fn flush<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        wbuf: &mut BytesMut,
+    ) -> Result<(), ConnectionError> {
+        let written = tokio::time::timeout(WRITE_DEADLINE, writer.write_all(wbuf)).await;
+        wbuf.clear();
+        match written {
+            Ok(written) => Ok(written?),
+            Err(_) => {
+                warn!(
+                    "Client {} is a slow consumer (could not write to it for {WRITE_DEADLINE:?}); disconnecting",
+                    self.client.id
+                );
+                self.client.closed.cancel();
+                Err(ConnectionError::SlowConsumer)
+            }
+        }
+    }
+
+    async fn process<W: AsyncWrite + Unpin>(
         &mut self,
         parser: &Parser,
         rbuf: &mut BytesMut,
         wbuf: &mut BytesMut,
+        writer: &mut W,
     ) -> Result<(), ConnectionError> {
-        while let Some(op) = parser.parse(rbuf)? {
-            if !self.authenticated && !matches!(op, ClientOp::Connect(_)) {
+        loop {
+            // Before anything else is buffered for a client that is not logged in
+            if !self.authenticated && !starts_with_connect(rbuf) {
                 return Err(ConnectionError::Authorization);
             }
+            let Some(op) = parser.parse(rbuf)? else {
+                return Ok(());
+            };
             let ok = self.options.verbose && !matches!(op, ClientOp::Ping | ClientOp::Pong);
             match op {
                 ClientOp::Connect(options) => {
@@ -1521,23 +1611,52 @@ impl Connection {
                     // Clients flush with PING and expect every message already
                     // routed to them, including their own publishes, to arrive
                     // before the PONG.
-                    while let Ok(out) = self.rx.try_recv() {
+                    for _ in 0..self.rx.len() {
+                        let Ok(out) = self.rx.try_recv() else { break };
+                        self.client.received(&out);
                         self.write_out(wbuf, &out);
+                        if wbuf.len() >= WRITE_BATCH {
+                            self.flush(writer, wbuf).await?;
+                        }
                     }
                     wbuf.extend_from_slice(b"PONG\r\n");
                 }
                 ClientOp::Pong => self.pings_out = 0,
-                ClientOp::Pub(msg) if !self.may_publish(&msg.subject) => {
-                    wbuf.extend_from_slice(
-                        format!(
-                            "-ERR 'Permissions Violation for Publish to \"{}\"'\r\n",
-                            String::from_utf8_lossy(&msg.subject)
-                        )
-                        .as_bytes(),
-                    );
+                // Client libraries, which are not pedantic, give up the
+                // connection for good on this error
+                ClientOp::Invalid(ProtocolError::InvalidPublishSubject)
+                    if self.options.pedantic == Some(false) =>
+                {
+                    debug!("Client {} published to an invalid subject", self.client.id);
                     continue;
                 }
-                ClientOp::Pub(msg) => {
+                ClientOp::Invalid(e) => {
+                    wbuf.extend_from_slice(format!("-ERR '{e}'\r\n").as_bytes());
+                    continue;
+                }
+                ClientOp::Pub(mut msg) => {
+                    // The subject it is routed on is the one that has to be allowed
+                    self.broker.map_domain(&self.account, &mut msg);
+                    if !self.may_publish(&msg.subject) {
+                        wbuf.extend_from_slice(
+                            format!(
+                                "-ERR 'Permissions Violation for Publish to \"{}\"'\r\n",
+                                String::from_utf8_lossy(&msg.subject)
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
+                    if let Some(reply) = msg.reply.as_ref().filter(|r| is_reserved_reply(r)) {
+                        wbuf.extend_from_slice(
+                            format!(
+                                "-ERR 'Permissions Violation for Publish with Reply of \"{}\"'\r\n",
+                                String::from_utf8_lossy(reply)
+                            )
+                            .as_bytes(),
+                        );
+                        continue;
+                    }
                     let no_responders = self.options.no_responders && self.options.headers;
                     self.broker.publish_from_nats(
                         &self.account,
@@ -1568,7 +1687,6 @@ impl Connection {
                 wbuf.extend_from_slice(b"+OK\r\n");
             }
         }
-        Ok(())
     }
 
     async fn authenticate(&mut self, options: &ConnectOptions) -> Result<(), ConnectionError> {
@@ -1629,6 +1747,9 @@ impl Connection {
     /// Whether the user may publish to `subject`: by its permissions, or
     /// as a response it is allowed to send (`allow_responses`)
     fn may_publish(&mut self, subject: &[u8]) -> bool {
+        if is_internal(subject) {
+            return false;
+        }
         let Some(user) = &self.user else {
             return true;
         };
@@ -1640,28 +1761,30 @@ impl Connection {
         };
         // As nats-server: count the response, then check the limits
         reply.0 += 1;
-        if (allowed.max > 0 && reply.0 > allowed.max)
-            || (!allowed.expires.is_zero() && reply.1.elapsed() > allowed.expires)
-        {
+        let allows = !(allowed.max > 0 && reply.0 > allowed.max)
+            && (allowed.expires.is_zero() || reply.1.elapsed() <= allowed.expires);
+        // Answered: not kept until it expires
+        if !allows || reply.0 == allowed.max {
             self.replies.remove(subject);
-            return false;
         }
-        true
+        allows
     }
 
     /// Writes a message to the client, and notes its reply subject if the
     /// client may respond to it
     fn write_out(&mut self, wbuf: &mut BytesMut, out: &Outbound) {
-        encode_msg(wbuf, &out.msg, &out.sid);
+        encode_msg(wbuf, &out.msg, &out.sid, self.options.headers);
         let Some(reply) = &out.msg.reply else {
             return;
         };
         let Some(allowed) = self.user.as_ref().and_then(|u| u.responses()) else {
             return;
         };
-        if self.replies.len() >= MAX_TRACKED_REPLIES {
+        if self.replies.len() >= self.sweep_replies_at {
             self.replies
                 .retain(|_, (_, at)| allowed.expires.is_zero() || at.elapsed() <= allowed.expires);
+            // Not again with the next message if most of them are still valid
+            self.sweep_replies_at = MAX_TRACKED_REPLIES.max(self.replies.len() * 2);
         }
         self.replies.insert(reply.clone(), (0, Instant::now()));
     }
@@ -1671,6 +1794,12 @@ impl Connection {
     }
 
     fn subscribe(&mut self, subject: Bytes, queue: Option<Bytes>, sid: Bytes) {
+        // Once half of them are, so that a client with many subscriptions
+        // does not look through all of them for each request it makes
+        if self.client.finished_subs.load(Ordering::Relaxed) > self.subs.len() / 2 {
+            self.client.finished_subs.store(0, Ordering::Relaxed);
+            self.subs.retain(|_, sub| !sub.is_finished());
+        }
         let sub = Arc::new(Subscription {
             client: self.client.clone(),
             subject: subject.clone(),
@@ -1695,8 +1824,9 @@ impl Connection {
             return;
         };
         if let Some(max) = max {
-            if sub.delivered.load(Ordering::Relaxed) < max {
-                sub.max.store(max, Ordering::Relaxed);
+            // A message delivered meanwhile is counted here, or sees the limit
+            sub.max.store(max, Ordering::SeqCst);
+            if sub.delivered.load(Ordering::SeqCst) < max {
                 return;
             }
         }
@@ -2185,6 +2315,283 @@ mod tests {
         // The publisher is unaffected
         publisher.send("PING\r\n").await;
         publisher.expect("PONG").await;
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_with_too_many_bytes_pending_is_disconnected() {
+        let broker = Broker::new(BrokerConfig {
+            max_pending: 10_000,
+            ..BrokerConfig::default()
+        });
+        let mut conn = broker.connection(1, Vec::new(), broker.auth().clone());
+        conn.subscribe(Bytes::from_static(b"s"), None, Bytes::from_static(b"1"));
+        let payload = |size| Message {
+            payload: Bytes::from(vec![0; size]),
+            ..message("s")
+        };
+        let mut blocked = Vec::new();
+        let mut publish = |size| {
+            broker.publish_from_nats(broker.home(), payload(size), 99, false, &mut blocked);
+            blocked.len()
+        };
+        assert_eq!(publish(4000), 0);
+        assert_eq!(publish(2000), 1, "no stall at half of the bytes");
+        publish(3000);
+        assert!(!conn.client.closed.is_cancelled());
+        publish(2000);
+        assert!(conn.client.closed.is_cancelled());
+
+        // Whatever its size, one message fits
+        let mut conn = broker.connection(2, Vec::new(), broker.auth().clone());
+        conn.subscribe(Bytes::from_static(b"s"), None, Bytes::from_static(b"1"));
+        publish(50_000);
+        assert!(!conn.client.closed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn everything_queued_arrives_before_the_pong() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        // The replies to one read are more than is written at once
+        let mut batch = "SUB s 1\r\n".to_string();
+        let payload = "x".repeat(WRITE_BATCH / 2);
+        for _ in 0..10 {
+            batch.push_str(&format!("PUB s {}\r\n{payload}\r\n", payload.len()));
+        }
+        batch.push_str("PING\r\n");
+        let mut writer = client.writer;
+        let writing = tokio::spawn(async move {
+            writer.write_all(batch.as_bytes()).await.unwrap();
+            writer
+        });
+        for _ in 0..10 {
+            let mut line = String::new();
+            client.reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("MSG s 1 {}\r\n", payload.len()));
+            line.clear();
+            client.reader.read_line(&mut line).await.unwrap();
+        }
+        let mut line = String::new();
+        client.reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "PONG\r\n");
+        writing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscriptions_that_reached_their_limit_are_forgotten() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut conn = broker.connection(1, Vec::new(), broker.auth().clone());
+        conn.subscribe(Bytes::from_static(b"keep"), None, Bytes::from_static(b"0"));
+        // As client libraries make requests
+        for n in 1..1000 {
+            let sid = Bytes::from(n.to_string());
+            conn.subscribe(Bytes::from_static(b"inbox"), None, sid.clone());
+            conn.unsubscribe(&sid, Some(1));
+            broker.publish(message("inbox"), 99, false, 0);
+            conn.rx.try_recv().unwrap();
+        }
+        assert!(conn.subs.len() <= 5, "{} are left", conn.subs.len());
+        assert!(conn.subs.contains_key(&b"0"[..]));
+        assert_eq!(broker.home().subs.read().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn messages_before_an_unsub_count_towards_its_limit() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send("SUB a 1\r\nPUB a 1\r\n1\r\nUNSUB 1 2\r\nPUB a 1\r\n2\r\nPUB a 1\r\n3\r\n")
+            .await;
+        client
+            .send("SUB b 2\r\nPUB b 1\r\n4\r\nUNSUB 2 1\r\nPUB b 1\r\n5\r\nPING\r\n")
+            .await;
+        for (subject, sid, payload) in [("a", 1, "1"), ("a", 1, "2"), ("b", 2, "4")] {
+            client.expect(&format!("MSG {subject} {sid} 1")).await;
+            client.expect(payload).await;
+        }
+        client.expect("PONG").await;
+        assert_eq!(broker.home().subs.read().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_without_headers_gets_messages_without_them() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut plain = TestClient::connect(&broker).await;
+        let mut with_headers = TestClient::connect(&broker).await;
+        plain.send("CONNECT {}\r\nSUB a 1\r\nPING\r\n").await;
+        plain.expect("PONG").await;
+        with_headers
+            .send("CONNECT {\"headers\":true}\r\nSUB a 1\r\nHPUB a 12 14\r\nNATS/1.0\r\n\r\nhi\r\n")
+            .await;
+        with_headers.expect("HMSG a 1 12 14").await;
+        plain.expect("MSG a 1 2").await;
+        plain.expect("hi").await;
+    }
+
+    #[tokio::test]
+    async fn an_invalid_subject_does_not_end_the_connection() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send("SUB > 1\r\nPUB a..b 1\r\nx\r\nSUB a..b 2\r\nPUB ok 1\r\ny\r\n")
+            .await;
+        client.expect("-ERR 'Invalid Publish Subject'").await;
+        client.expect("-ERR 'Invalid Subject'").await;
+        client.expect("MSG ok 1 1").await;
+        client.expect("y").await;
+        // As client libraries connect
+        client
+            .send("CONNECT {\"pedantic\":false}\r\nPUB a..b 1\r\nx\r\nPING\r\n")
+            .await;
+        client.expect("PONG").await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_buffered_for_a_client_that_has_not_logged_in() {
+        for sent in ["PUB a 1000000\r\n", "PUB", "\r\n", "CONNEXT {"] {
+            let broker = broker_with("authorization { token: t }");
+            let mut client = TestClient::connect(&broker).await;
+            client.send(sent).await;
+            client.expect("-ERR 'Authorization Violation'").await;
+        }
+        let broker = broker_with("authorization { token: t }");
+        let mut client = TestClient::connect(&broker).await;
+        client.send("con").await;
+        client.send("nect {\"auth_token\":\"t\"}\r\nPING\r\n").await;
+        client.expect("PONG").await;
+    }
+
+    #[tokio::test]
+    async fn requests_answered_are_forgotten() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut conn = broker.connection(1, Vec::new(), broker.auth().clone());
+        let auth = broker_with(
+            r#"authorization { users: [{user: a, password: a, permissions: {allow_responses: {max: 2}}}] }"#,
+        )
+        .auth()
+        .clone();
+        let creds = Credentials {
+            user: Some("a"),
+            password: Some("a"),
+            ..Credentials::default()
+        };
+        conn.user = auth.authenticate(&creds).await.unwrap();
+        let request = |n: usize| Outbound {
+            msg: Arc::new(Message {
+                reply: Some(Bytes::from(format!("r.{n}"))),
+                ..message("svc")
+            }),
+            sid: Bytes::from_static(b"1"),
+            qos: 0,
+            seq: 0,
+        };
+        let mut wbuf = BytesMut::new();
+        conn.write_out(&mut wbuf, &request(0));
+        assert!(conn.may_publish(b"r.0"));
+        assert!(conn.may_publish(b"r.0"));
+        assert!(conn.replies.is_empty());
+        assert!(!conn.may_publish(b"r.0"));
+
+        // Those without an answer are kept until they expire, and not looked
+        // through with every request in the meantime
+        for n in 0..=MAX_TRACKED_REPLIES {
+            conn.write_out(&mut wbuf, &request(n));
+        }
+        assert_eq!(conn.sweep_replies_at, 2 * MAX_TRACKED_REPLIES);
+    }
+
+    #[tokio::test]
+    async fn a_domain_does_not_get_around_a_denied_api() {
+        let broker = broker_with(
+            r#"authorization { users: [{user: a, password: a, permissions: {publish: {deny: "$JS.API.STREAM.DELETE.>"}}}] }"#,
+        );
+        broker.set_leaf(Leaf::new(
+            crate::leaf::LeafConfig {
+                domain: Some("dev".into()),
+                ..Default::default()
+            },
+            true,
+            || 100,
+        ));
+        let mut client = TestClient::connect(&broker).await;
+        client
+            .send("CONNECT {\"user\":\"a\",\"pass\":\"a\"}\r\nPUB $JS.dev.API.STREAM.DELETE.X 0\r\n\r\n")
+            .await;
+        client
+            .expect("-ERR 'Permissions Violation for Publish to \"$JS.API.STREAM.DELETE.X\"'")
+            .await;
+        client.send("PUB $JS.dev.API.INFO 0\r\n\r\nPING\r\n").await;
+        client.expect("PONG").await;
+    }
+
+    #[tokio::test]
+    async fn clients_can_not_acknowledge_in_the_name_of_the_broker() {
+        let broker = Broker::new(BrokerConfig::default());
+        let mut client = TestClient::connect(&broker).await;
+        client.send("SUB > 1\r\nPUB $MQTT.ack.1.1 0\r\n\r\n").await;
+        client
+            .expect("-ERR 'Permissions Violation for Publish to \"$MQTT.ack.1.1\"'")
+            .await;
+        for reply in ["$MQTT.ack.1.1", "$JS.API.STREAM.DELETE.X", "_R_.abc"] {
+            client.send(&format!("PUB a {reply} 0\r\n\r\n")).await;
+            client
+                .expect(&format!(
+                    "-ERR 'Permissions Violation for Publish with Reply of \"{reply}\"'"
+                ))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_above_max_connections_is_told_so() {
+        let broker = Broker::new(BrokerConfig {
+            max_connections: Some(1),
+            ..BrokerConfig::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(broker.serve(listener, CancellationToken::new()));
+        let connect = || async {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let info = lines.next_line().await.unwrap().unwrap();
+            assert!(info.starts_with("INFO {"), "{info}");
+            lines
+        };
+        let mut first = connect().await;
+        let mut second = connect().await;
+        assert_eq!(
+            second.next_line().await.unwrap().as_deref(),
+            Some("-ERR 'maximum connections exceeded'")
+        );
+        assert_eq!(second.next_line().await.unwrap(), None);
+        let ping = first.get_mut().write_all(b"PING\r\n").await;
+        ping.unwrap();
+        assert_eq!(first.next_line().await.unwrap().as_deref(), Some("PONG"));
+    }
+
+    #[tokio::test]
+    async fn a_client_is_disconnected_when_its_login_expires() {
+        let auth = Authenticator::expiring_at(crate::auth::jwt::now() + 1);
+        let broker = Broker::with_security(BrokerConfig::default(), None, auth);
+        let mut client = TestClient::connect(&broker).await;
+        client.send("CONNECT {}\r\nPING\r\n").await;
+        client.expect("PONG").await;
+        client.expect("-ERR 'User Authentication Expired'").await;
+    }
+
+    /// A broker with the `authorization` of a configuration file
+    fn broker_with(config: &str) -> Arc<Broker> {
+        let config: BrokerConfig = config.parse().unwrap();
+        let auth = Authenticator::new(
+            config.auth.as_ref(),
+            None,
+            false,
+            &Accounts::single(),
+            crate::security::Scope::Nats,
+        )
+        .unwrap();
+        Broker::with_security(config, None, auth)
     }
 
     struct TestClient {

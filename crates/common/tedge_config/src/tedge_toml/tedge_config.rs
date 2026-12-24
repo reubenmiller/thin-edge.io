@@ -1429,6 +1429,12 @@ define_tedge_config! {
                 port: NonZeroU16,
             },
 
+            /// Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer
+            /// (as nats-server's max_pending): bounds the memory that a client which does not read can
+            /// take. One message always fits
+            #[tedge_config(example = "1048576", default(value = 16777216u64))]
+            max_pending: u64,
+
             client: {
                 /// The host that `tedge nats` connects to
                 #[tedge_config(example = "127.0.0.1", default(from_key = "mqtt.client.host"))]

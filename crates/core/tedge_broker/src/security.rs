@@ -178,9 +178,11 @@ fn attribute_text(value: &x509_parser::asn1_rs::Any) -> Option<String> {
         }
         // As Go, and so nats-server: Latin-1
         Tag::T61String => Some(value.data.iter().map(|b| char::from(*b)).collect()),
-        Tag::BmpString if value.data.len() % 2 == 0 => {
-            let units = value.data.chunks_exact(2);
-            let units = units.map(|c| u16::from_be_bytes([c[0], c[1]]));
+        Tag::BmpString => {
+            let (units, []) = value.data.as_chunks() else {
+                return None;
+            };
+            let units = units.iter().map(|unit| u16::from_be_bytes(*unit));
             char::decode_utf16(units).collect::<Result<_, _>>().ok()
         }
         _ => None,
@@ -288,6 +290,24 @@ impl Authenticator {
     #[cfg(test)]
     pub fn open() -> Authenticator {
         Authenticator::new(None, None, false, &Accounts::single(), Scope::Nats).unwrap()
+    }
+
+    /// Lets every client in until `expires`, in seconds since 1970
+    #[cfg(test)]
+    pub fn expiring_at(expires: i64) -> Authenticator {
+        let accounts = Accounts::single();
+        let user = User {
+            name: String::new(),
+            password: None,
+            permissions: Permissions::default(),
+            account: accounts.home().clone(),
+            expires: Some(expires),
+        };
+        Authenticator {
+            configured: true,
+            no_auth_user: Some(Arc::new(user)),
+            ..Authenticator::open()
+        }
     }
 
     /// The users of `config` and, depending on `scope`, those of the
@@ -616,17 +636,10 @@ impl User {
         allows(&self.permissions.subscribe, subject)
     }
 
-    /// Whether a rule denies publishing to `subject`, as opposed to no rule
-    /// allowing it
-    pub fn publish_denied(&self, subject: &[u8]) -> bool {
-        let deny = &self.permissions.publish.deny;
-        deny.iter().any(|p| covers(p.as_bytes(), subject))
-    }
-
     /// Completes when the JWT of the user or its account expires, by the
     /// system's clock. The clock can jump, as on a device that sets it from the
     /// network after booting in 1970, so it is looked at every minute.
-    pub async fn expired(&self) {
+    async fn expired(&self) {
         let Some(expires) = self.expires else {
             return std::future::pending().await;
         };
@@ -643,6 +656,14 @@ impl User {
     /// that was allowed (`foo.*` when `foo.secret` is denied)
     pub fn subscribe_deny(&self) -> &[String] {
         &self.permissions.subscribe.deny
+    }
+}
+
+/// Completes when the login of `user` expires, if it ever does
+pub(crate) async fn expired(user: &Option<Arc<User>>) {
+    match user {
+        Some(user) => user.expired().await,
+        None => std::future::pending().await,
     }
 }
 

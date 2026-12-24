@@ -186,15 +186,16 @@ impl Leaf {
     /// Rewrites a request to `$JS.<domain>.API.x` as one to `$JS.API.x`,
     /// so the local JetStream answers it
     pub fn map_domain(&self, mut msg: Message) -> Message {
-        if let Some(prefix) = &self.domain_api {
-            if msg.subject.starts_with(prefix) {
-                let mut subject = Vec::with_capacity(msg.subject.len());
-                subject.extend_from_slice(JS_API_PREFIX);
-                subject.extend_from_slice(&msg.subject[prefix.len()..]);
-                msg.subject = Bytes::from(subject);
-            }
+        if let Some(subject) = self.map_domain_subject(&msg.subject) {
+            msg.subject = subject;
         }
         msg
+    }
+
+    /// The local subject of a request to the domain, if `subject` is one
+    pub fn map_domain_subject(&self, subject: &[u8]) -> Option<Bytes> {
+        let request = subject.strip_prefix(&self.domain_api.as_ref()?[..])?;
+        Some(Bytes::from([JS_API_PREFIX, request].concat()))
     }
 
     /// Whether a message from this client came from a hub

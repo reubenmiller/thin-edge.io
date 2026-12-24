@@ -1,7 +1,7 @@
 //! The subset of the nats-server configuration that the broker understands
 //!
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
-//! `max_connections`, `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
+//! `max_pending`, `max_connections`, `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
 //! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`, and a `websocket` block
@@ -21,6 +21,9 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
+/// As for an MQTT session (`broker.mqtt.max_queued_bytes`); nats-server's
+/// 64 MiB is much for a device
+pub(crate) const DEFAULT_MAX_PENDING: usize = 16 * 1024 * 1024;
 /// The largest MQTT packet (the maximum remaining length), as mosquitto and the
 /// thin-edge.io MQTT clients allow
 pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
@@ -36,6 +39,9 @@ pub(crate) struct BrokerConfig {
     pub listen: SocketAddr,
     pub server_name: String,
     pub max_payload: usize,
+    /// Bytes queued for a NATS client before it is disconnected as a slow
+    /// consumer; one message always fits
+    pub max_pending: usize,
     /// Clients connected at a time, to all listeners; `None` leaves some of the
     /// file descriptors the process may open for the broker itself
     pub max_connections: Option<usize>,
@@ -65,6 +71,7 @@ impl Default for BrokerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
+            max_pending: DEFAULT_MAX_PENDING,
             max_connections: None,
             jetstream: None,
             tls: None,
@@ -315,6 +322,7 @@ impl std::str::FromStr for BrokerConfig {
                 "port" => port = Some(parse(key, value)?),
                 "server_name" => config.server_name = scalar(key, value)?.to_string(),
                 "max_payload" => config.max_payload = size(key, value)?,
+                "max_pending" => config.max_pending = size(key, value)?,
                 "max_connections" | "max_conn" => config.max_connections = Some(size(key, value)?),
                 _ => ignore("", key, value, &mut config.ignored)?,
             }
@@ -952,13 +960,14 @@ mod tests {
 
     #[test]
     fn reads_sizes_with_units() {
-        let config: BrokerConfig = "max_payload: 64K\nmax_connections: 100"
+        let config: BrokerConfig = "max_payload: 64K\nmax_pending: 32MB\nmax_connections: 100"
             .parse()
             .unwrap();
         assert_eq!(config.max_payload, 64_000);
+        assert_eq!(config.max_pending, 32 * 1024 * 1024);
         assert_eq!(config.max_connections, Some(100));
         for bad in ["0", "-1", "K", "1X", "99999999999G"] {
-            let text = format!("max_payload: {bad}");
+            let text = format!("max_pending: {bad}");
             assert!(text.parse::<BrokerConfig>().is_err(), "{bad}");
         }
     }

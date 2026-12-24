@@ -136,6 +136,50 @@ func TestJWT_UserCredentials(t *testing.T) {
 	}
 }
 
+// A connection ends when the JWT it logged in with expires.
+func TestJWT_ExpiryEndsTheConnection(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	akp, ac := newAccount(t)
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+	errs := make(chan error, 8)
+	closed := make(chan struct{})
+	mustNATS(t, b, nats.NoReconnect(),
+		newUser(t, akp, func(uc *jwt.UserClaims) { uc.Expires = time.Now().Add(3 * time.Second).Unix() }),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errs <- err }),
+		nats.ClosedHandler(func(*nats.Conn) { close(closed) }))
+	select {
+	case <-closed:
+	case <-time.After(15 * time.Second):
+		t.Fatal("still connected after the user JWT expired")
+	}
+	select {
+	case err := <-errs:
+		if !errors.Is(err, nats.ErrAuthExpired) {
+			t.Fatalf("got %v", err)
+		}
+	default:
+		t.Fatal("closed without an error")
+	}
+}
+
+// An expired account keeps its own users out, not the broker from starting.
+func TestJWT_ExpiredAccount(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	expiredKP, expired := newAccount(t)
+	expired.Expires = time.Now().Add(-time.Hour).Unix()
+	o.addAccount(t, expired)
+	akp, ac := newAccount(t)
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+	if _, err := tryNATS(b, newUser(t, expiredKP, nil)); err == nil {
+		t.Fatal("user of an expired account accepted")
+	}
+	roundTrip(t, mustNATS(t, b, newUser(t, akp, nil)), uniq("valid"))
+}
+
 func TestJWT_SigningKeysAndBearerTokens(t *testing.T) {
 	requireTier(t, "jwt")
 	o := newOperator(t)
