@@ -180,3 +180,6 @@ sudo systemctl enable --now tedge-agent tedge-mapper-c8y
 
 If you removed mosquitto, install it again first. The messages, sessions and streams stored by `tedge-broker`
 stay in `broker.state.path` (`/var/tedge/broker` by default) and are not moved to mosquitto. Delete that directory once you no longer need them.
+
+On Debian and Ubuntu, purging the `tedge` package (`apt-get purge tedge`) deletes `/var/tedge/broker` and the saved retained messages in `/var/tedge`.
+Removing it does not, and neither deletes a `broker.state.path` or `data.path` of your own.

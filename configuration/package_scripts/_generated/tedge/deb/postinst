@@ -107,6 +107,8 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-decon
 	elif command -v systemctl >/dev/null 2>&1; then
 		# Use systemctl commands when deb-systemd-helper is not available
 		# Note: Yocto can have apt installed, but does not have the debian helper scripts
+		# Remove the mask that the postrm script leaves when the package is removed
+		systemctl unmask tedge.service >/dev/null || true
 		# Only refresh the links of a service that is already enabled, as deb-systemd-helper does:
 		# this service must not be enabled by the package
 		if systemctl --quiet is-enabled tedge.service 2>/dev/null; then
@@ -134,6 +136,8 @@ if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-decon
 	elif command -v systemctl >/dev/null 2>&1; then
 		# Use systemctl commands when deb-systemd-helper is not available
 		# Note: Yocto can have apt installed, but does not have the debian helper scripts
+		# Remove the mask that the postrm script leaves when the package is removed
+		systemctl unmask tedge-broker.service >/dev/null || true
 		# Only refresh the links of a service that is already enabled, as deb-systemd-helper does:
 		# this service must not be enabled by the package
 		if systemctl --quiet is-enabled tedge-broker.service 2>/dev/null; then

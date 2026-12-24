@@ -97,6 +97,13 @@ purge_var_log() {
     fi
 }
 
+purge_broker_state() {
+    # What tedge-broker stored, and the messages saved by tedge broker use. Only in
+    # the default directory: /var/tedge itself may hold files of the user
+    rm -rf /var/tedge/broker
+    rm -f /var/tedge/broker-retained-*.jsonl
+}
+
 remove_shell_completion_scripts() {
     rm -f /usr/share/zsh/vendor-completions/_tedge
     rm -f /usr/share/bash-completion/completions/tedge
@@ -112,6 +119,7 @@ case "$1" in
         remove_sudoers_file
         purge_configs
         purge_var_log
+        purge_broker_state
         remove_shell_completion_scripts
     ;;
 esac
