@@ -120,9 +120,11 @@ jobs:
           esac
           # Limits match the local runs in the README: a single allocation
           # above 256 MiB or 20 s for one input is reported as a bug.
+          # Several processes, replaced regularly: the address sanitizer keeps
+          # something of every thread that ever ran, about 1 KB per input here.
           # shellcheck disable=SC2086 # LENGTH holds separate options
           "../../../../fuzz-bin/$TARGET" "corpus/$TARGET" "seeds/$TARGET" $LENGTH \
-            -max_total_time="$SECONDS_PER_TARGET" \
+            -fork=3 -max_total_time="$SECONDS_PER_TARGET" \
             -malloc_limit_mb=256 -rss_limit_mb=2048 -timeout=20 \
             -artifact_prefix="artifacts/$TARGET/" -print_final_stats=1 \
             2>&1 | tee "artifacts/$TARGET/fuzz.log"
