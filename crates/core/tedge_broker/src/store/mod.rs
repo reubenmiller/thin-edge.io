@@ -448,6 +448,25 @@ impl StreamStore {
         Ok(store)
     }
 
+    /// A stand-in for a full disk: a handle that refuses every write, or not
+    /// any more
+    #[cfg(test)]
+    pub(crate) fn refuse_writes(&mut self, refuse: bool) {
+        self.writer = None;
+        self.open_writer().unwrap();
+        if let (true, Some(segment)) = (refuse, self.segments.last()) {
+            self.writer = Some(File::open(&segment.path).unwrap());
+        }
+    }
+
+    /// Removes everything stored, files and all
+    pub fn discard(mut self) {
+        self.wbuf.clear();
+        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
+            warn!("Failed to remove {}: {e}", self.dir);
+        }
+    }
+
     pub fn state(&self) -> StreamState {
         StreamState {
             msgs: self.msgs,

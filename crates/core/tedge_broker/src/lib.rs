@@ -35,6 +35,7 @@ mod security;
 mod server;
 #[cfg(feature = "service")]
 mod service;
+mod state_dir;
 #[cfg(feature = "service")]
 pub use service::*;
 pub mod store;
@@ -123,6 +124,8 @@ pub struct RunningBroker {
     websockets: Vec<tokio::task::JoinHandle<()>>,
     engine: Option<std::thread::JoinHandle<()>>,
     leaf: Vec<tokio::task::JoinHandle<()>>,
+    /// Locked until everything is stopped
+    _state_dir: Option<state_dir::StateDir>,
     #[cfg(feature = "service")]
     health: Option<health::HealthResponder>,
 }
@@ -200,6 +203,10 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
     .await?;
     let shutdown = CancellationToken::new();
     let js_config = config.jetstream.clone();
+    let state_dir = js_config
+        .as_ref()
+        .map(|js| state_dir::open(&js.store_dir))
+        .transpose()?;
     let tls = config
         .tls
         .as_ref()
@@ -291,15 +298,15 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         None => warn!("No JetStream: MQTT sessions and retained messages are kept in memory only"),
     }
     // With JetStream, MQTT state is saved next to the streams, and synced as they are.
-    let mqtt_state = js_store_dir(&broker).map(|dir| mqtt::Persistence {
-        recent: recent_dir(broker.config.jetstream.as_ref(), &dir),
-        dir,
-        sync_always: broker
-            .config
-            .jetstream
-            .as_ref()
-            .is_some_and(|js| js.sync_interval.is_none()),
-    });
+    let mqtt_state = broker
+        .config
+        .jetstream
+        .as_ref()
+        .map(|js| mqtt::Persistence {
+            recent: recent_dir(js),
+            dir: js.store_dir.clone(),
+            sync_always: js.sync_interval.is_none(),
+        });
     let mqtt_autosave = broker
         .config
         .jetstream
@@ -348,6 +355,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
         websockets,
         engine,
         leaf,
+        _state_dir: state_dir,
         #[cfg(feature = "service")]
         health: None,
     })
@@ -403,31 +411,16 @@ impl RunningBroker {
 
 /// The directory in RAM for the MQTT records that need not reach the disk
 /// before the next sync, if there is one
-fn recent_dir(
-    config: Option<&config::JetStreamConfig>,
-    state: &camino::Utf8Path,
-) -> Option<Utf8PathBuf> {
-    let config = config.filter(|js| js.sync_interval.is_some())?;
+fn recent_dir(config: &config::JetStreamConfig) -> Option<Utf8PathBuf> {
+    config.sync_interval?;
     let runtime = config.runtime_dir.as_ref()?;
-    match runtime_dir::open(runtime, state) {
+    match runtime_dir::open(runtime, &config.store_dir) {
         Ok(dir) => {
             info!("Keeping MQTT messages in {dir} until the next sync, to spare the disk");
             Some(dir)
         }
         Err(e) => {
             info!("Writing every queued and retained MQTT message to disk: {e:#}");
-            None
-        }
-    }
-}
-
-/// The JetStream store directory, created if needed
-fn js_store_dir(broker: &server::Broker) -> Option<Utf8PathBuf> {
-    let dir = broker.config.jetstream.as_ref()?.store_dir.clone();
-    match std::fs::create_dir_all(&dir) {
-        Ok(()) => Some(dir),
-        Err(e) => {
-            warn!("Cannot create {dir}; MQTT state will not be saved: {e}");
             None
         }
     }

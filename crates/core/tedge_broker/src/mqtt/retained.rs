@@ -76,7 +76,11 @@ impl RetainedStore {
             return self.remove(&subject);
         }
         let old = self.messages.get(&subject);
-        if old.is_some_and(|old| old.payload == payload && old.qos == qos && old.extra == extra) {
+        // One that could not be saved is not kept from being saved now
+        let saved = |old: &Retained| old.seq != 0 || self.log.is_none();
+        if old.is_some_and(|old| {
+            old.payload == payload && old.qos == qos && old.extra == extra && saved(old)
+        }) {
             return;
         }
         let old = old.map(|old| old.seq);
@@ -265,6 +269,20 @@ mod tests {
         let store = RetainedStore::open(path, None, false).unwrap();
         assert_eq!(store.len(), 2);
         assert_eq!(&store.messages[&Bytes::from("config")].payload[..], b"kept");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_was_not_saved_is_saved_when_it_is_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8Path::from_path(dir.path()).unwrap();
+        let mut store = RetainedStore::open(path, None, false).unwrap();
+        store.set("health".into(), "up".into(), 1, None);
+        // As after an append that failed
+        store.messages.get_mut(&Bytes::from("health")).unwrap().seq = 0;
+        let writes = store.log().unwrap().writes();
+        store.set("health".into(), "up".into(), 1, None);
+        assert!(store.log().unwrap().writes() > writes);
+        assert_ne!(store.messages[&Bytes::from("health")].seq, 0);
     }
 
     #[tokio::test]

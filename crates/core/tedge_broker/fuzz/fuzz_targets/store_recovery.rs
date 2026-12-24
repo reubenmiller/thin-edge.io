@@ -59,6 +59,7 @@ enum Record {
         order: Option<u64>,
     },
     Delete(u64),
+    Skip(u64),
     /// A record with any body, and a valid checksum
     Body(Vec<u8>),
     /// A record with any length and checksum
@@ -124,6 +125,9 @@ enum StoreOp {
     Append(Small, Option<Vec<u8>>, Vec<u8>, i64),
     Delete(u64),
     Purge,
+    PurgeBefore(u64),
+    Sync,
+    CountFrom(u64),
     Expire(i64),
     Reopen,
 }
@@ -244,6 +248,10 @@ fn encode(out: &mut Vec<u8>, record: &Record) {
             body.push(3);
             put_varint(&mut body, *seq);
         }
+        Record::Skip(count) => {
+            body.push(4);
+            put_varint(&mut body, *count);
+        }
         Record::Body(b) => body.extend_from_slice(b),
         Record::Raw(raw) => {
             out.extend_from_slice(raw);
@@ -322,6 +330,12 @@ libfuzzer_sys::fuzz_target!(|input: Input| {
                     }
                     StoreOp::Delete(seq) => store.delete(*seq).map(drop),
                     StoreOp::Purge => store.purge().map(drop),
+                    StoreOp::PurgeBefore(seq) => store.purge_before(*seq).map(drop),
+                    StoreOp::Sync => store.sync(),
+                    StoreOp::CountFrom(seq) => {
+                        assert!(store.count_from(*seq) <= store.state().msgs);
+                        Ok(())
+                    }
                     StoreOp::Expire(now) => store.expire(*now),
                     StoreOp::Reopen => {
                         drop(store);

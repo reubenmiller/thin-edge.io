@@ -15,11 +15,16 @@ or in the `store_dir` of the `jetstream` block of a [configuration file](configu
 | `mqtt-retained/` | Retained MQTT messages |
 | `mqtt.dat` | The subscriptions of persistent MQTT sessions |
 | `store_id` | Names this directory, for the messages held in `/run/tedge-broker` |
+| `format` | The version of the file format, see [after a downgrade](#downgrade) |
+| `lock` | Locked while a broker uses the directory: a second one refuses to start |
+
+Only the user of the broker can read the messages.
 
 Messages that are not synced to disk yet are in `/run/tedge-broker`, which is in RAM; see [flash wear](#flash-wear).
 
 Records are appended to segment files, each with a checksum. When the broker starts after a crash,
 it discards a record whose write was cut short, and restores everything before it.
+Files in which most messages are deleted are removed or rewritten, so the disk space used stays in proportion to what is stored.
 
 ## When a message is acknowledged
 
@@ -61,6 +66,28 @@ A power cut, a kernel crash or a reset of the device can lose what was not yet s
 
 The QoS 0 messages queued for a session are not stored, nor are QoS 0 deliveries in progress.
 Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
+
+## Full disk and disk errors {#full-disk}
+
+When the disk is full, or fails, the broker keeps running, and logs an error once when it starts and once when it is over.
+What is on the disk stays intact. Until writing works again:
+
+| | Default (`sync_interval` is a duration) | `sync_interval` is `always` |
+|---|---|---|
+| MQTT QoS 1 and 2 publishes | acknowledged, and kept in `/run/tedge-broker` or in memory | not acknowledged |
+| NATS publishes to a stream | answered with an error | answered with an error |
+
+With the default, messages are still delivered as usual, but those queued in the meantime would be lost in a power cut.
+This is what mosquitto does as well. The broker writes them to the disk by itself once there is space.
+
+If a file is damaged, only the messages in the damaged part are lost, and the broker logs an error that names the file.
+
+## After a downgrade {#downgrade}
+
+An earlier version of the broker may not be able to read the files of a later one.
+If so, it logs an error, moves them into a directory such as `/var/tedge/broker/format-2`, and starts without them:
+queued and retained messages, sessions and streams are then missing, but the device stays connected.
+To use them again, install the later version, stop the broker, and move them back.
 
 ## Flash wear {#flash-wear}
 
