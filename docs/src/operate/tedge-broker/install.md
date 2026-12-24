@@ -89,8 +89,8 @@ With `broker.enable true`:
 
 - `tedge connect` restarts and enables the `tedge` service, and never starts mosquitto.
   If you run `tedge run all` by hand instead of as a service, restart it yourself after `tedge connect`.
-- A restart of `tedge-agent` (from the cloud, or with `tedge service restart tedge-agent`) restarts only the agent:
-  the broker and the mappers stay up.
+- A restart of `tedge-agent` from the cloud restarts only the agent: the broker and the mappers stay up.
+  `tedge service restart tedge-agent` on the device restarts the whole `tedge` service, with the broker, so its clients have to reconnect.
 - Upgrading the `tedge` package does not restart the `tedge` service, since the agent inside it may be running the upgrade.
   Restart the service to use the new binary.
 
@@ -140,6 +140,8 @@ sudo dnf remove mosquitto
 Installing the `tedge-broker` package does not switch the broker: follow the steps above for that.
 mosquitto is the first alternative, so apt installs it by default: on a new device, install `tedge-broker` before `tedge-full` to do without mosquitto.
 The rpm dependency is a boolean dependency, which needs rpm 4.13 or later (RHEL 8 and later).
+When no repository has mosquitto, for example on RHEL without EPEL, `dnf` installs `tedge-broker` for it:
+the device then has no broker until you run `sudo tedge broker use tedge-broker`.
 
 ```sh tab={"label":"Alpine"}
 sudo apk add tedge-broker
