@@ -74,8 +74,19 @@ As with mosquitto, an MQTT listener for clients outside the device, such as chil
 | `mqtt.external.ca_path` | CA certificates (a file or a directory): only clients with a certificate signed by one of them can connect. Needs TLS |
 
 The external listener shares sessions and retained messages with the local one.
+Its clients can not [administrate the broker](#extra-listeners).
 When the TLS settings are incomplete (only one of `cert_file` and `key_file`, or `ca_path` without TLS),
 the broker logs a warning and does not open the external listener, rather than opening it with less protection than asked for.
+
+### What clients of the other listeners may not do {#extra-listeners}
+
+Clients of the main MQTT listener (`mqtt.bind.*`, on the loopback interface by default) can use the API of JetStream,
+for example to delete a stream by publishing to `$JS/API/STREAM/DELETE/<name>`.
+Clients of every other MQTT listener can not: the external listener, `broker.mqtt.listener.*` and MQTT over websockets.
+There, messages to `$JS/API/#`, `$JS/<domain>/API/#` and `$SYS/#` are refused.
+
+Only a user whose permissions name subjects starting with `$JS.` or `$SYS.` in `publish` can publish to those subjects there,
+which needs a [configuration file](#config-file). A general permission such as `>` is not enough.
 
 ### Websockets
 
@@ -111,6 +122,7 @@ See [persistence and durability](persistence.md) for what is stored, and when it
 |---|---|---|
 | `broker.mqtt.max_queued_messages` | `10000` | Messages queued for an MQTT session before new ones for it are dropped |
 | `broker.mqtt.max_queued_bytes` | `16777216` (16 MiB) | Bytes queued for an MQTT session before new messages for it are dropped; `0` for no limit |
+| `broker.nats.max_pending` | `16777216` (16 MiB) | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer. One message always fits |
 | `broker.mqtt.max_packet_size` | `268435455` (256 MiB) | Largest MQTT packet a client may send. The broker holds a packet in memory while it receives it, so lower this on a device with little memory |
 
 The process can take up to about twice `broker.mqtt.max_queued_bytes` for a session with a full queue,
@@ -119,6 +131,7 @@ On a device with 64 MiB of memory or less, lower the limits, for example:
 
 ```sh
 sudo tedge config set broker.mqtt.max_queued_bytes 2097152
+sudo tedge config set broker.nats.max_pending 2097152
 sudo tedge config set broker.mqtt.max_packet_size 1048576
 ```
 
@@ -181,6 +194,8 @@ The keys that are read are:
 |---|---|
 | `listen`, or `host` and `port` | NATS listener (default `127.0.0.1:4222`) |
 | `server_name`, `max_payload` | As in nats-server |
+| `max_pending` | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer (default `16MB`) |
+| `max_connections` | Clients connected at a time, to all listeners together. By default, as many as the open file limit allows |
 | `tls`, `authorization`, `no_auth_user` | TLS, users and permissions of the NATS listener, and of the MQTT listener unless its block has its own |
 | `accounts`, `system_account`, `operator`, `resolver`, `resolver_preload` | Accounts and operator mode (JWTs), as in nats-server |
 | `jetstream { store_dir, sync_interval, runtime_dir, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1m` (the default); `runtime_dir` is a directory in RAM for [messages not synced yet](persistence.md#flash-wear) (`/run/tedge-broker` by default for the service); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
@@ -188,7 +203,17 @@ The keys that are read are:
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
 | `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server |
 
-Other keys are logged as ignored when the broker starts.
+`max_payload` and `max_pending` can have a unit, as in nats-server: `64K` is 64,000 bytes, and `64KB` is 65,536.
+
+Other keys are logged as ignored when the broker starts, unless ignoring them could leave the broker more open than you intended.
+The broker does not start, and names the key and its line, when the file has:
+
+- a key it does not know in an `authorization`, `permissions`, `accounts` or `tls` block, which can be a typing mistake;
+- a security setting of nats-server that it does not support, such as `auth_callout`;
+- `include`, or a variable such as `$PASSWORD`. Put a value that starts with `$` in quotes.
+
+With an `authorization` block, clients have to log in. A block without users, or with an empty `password_file`, lets nobody in,
+and the broker logs a warning.
 
 ### Example: users and permissions
 
@@ -242,3 +267,14 @@ mqtt {
 
 With `verify_and_map: true` instead of `verify: true`, the client certificate also selects the user:
 its e-mail and DNS subject alternative names, then its subject (such as `CN=child1`), are matched against the user names.
+
+### Operator mode: when JWTs expire {#jwt-expiry}
+
+In operator mode, a user can log in while both the JWT of the user and that of its account are valid.
+When either expires, the broker disconnects the user. An expired account does not affect the users of other accounts,
+but the broker does not start with an expired operator JWT.
+
+This depends on the clock of the device. A device without a real-time clock can start with a date in 1970, until it gets the time from the network:
+
+- JWTs with a start date (`nbf`) are refused until the clock is set. This includes the operator JWT, so do not give it one.
+- Expired JWTs are accepted until the clock is set. Within a minute after that, the broker disconnects their users.

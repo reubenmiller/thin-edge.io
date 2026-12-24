@@ -35,6 +35,8 @@ The settings that %%te%% itself gives mosquitto carry over; anything added to mo
   [configuration file](configuration.md#config-file), where the feature exists.
   Access control lists become `permissions` of users, on NATS subjects.
 - **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)).
+- **Fewer rights on the other listeners.** Clients of a second listener, the external listener and websockets can not publish to
+  `$SYS/#` and `$JS/API/#` (see [configuration](configuration.md#extra-listeners)).
 - **`$SYS` topics.** They are not published (see [known limitations](limitations.md)).
 
 ## The listener for the thin-edge.io clients {#tls-listener}
@@ -84,6 +86,7 @@ jetstream {
 
 The `$7$` (PBKDF2-SHA512) and `$6$` hashes written by `mosquitto_passwd`, and bcrypt hashes, are accepted.
 `argon2id` hashes are refused when the broker starts.
+As with mosquitto, a password file without users lets nobody in.
 
 The broker runs as the `tedge` user (see [operations](operations.md#user)),
 so copy the file to a place that user can read, as mosquitto's own files are usually readable only by the `mosquitto` user:
