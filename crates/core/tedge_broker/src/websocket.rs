@@ -107,7 +107,11 @@ impl Listener {
             Protocols::Nats { mqtt } => mqtt.as_ref(),
             Protocols::Mqtt(mqtt) => Some(mqtt),
         }
-        .map(|mqtt| mqtt.auth().without_certificate_mapping());
+        .map(|mqtt| {
+            mqtt.auth()
+                .without_certificate_mapping()
+                .for_extra_listener()
+        });
         Ok(Arc::new(Listener {
             config,
             tls,

@@ -528,10 +528,14 @@ impl Authenticator {
             },
         };
         let publish = &mut user.permissions.publish;
-        for (namespace, subjects) in [("$JS.", "$JS.API.>"), ("$SYS.", "$SYS.>")] {
+        for (namespace, subjects) in [
+            // Also that of other domains, such as a leafnode hub's
+            ("$JS.", &["$JS.API.>", "$JS.*.API.>"][..]),
+            ("$SYS.", &["$SYS.>"]),
+        ] {
             let mut allowed = publish.allow.iter().flatten();
             if !allowed.any(|subject| subject.starts_with(namespace)) {
-                publish.deny.push(subjects.to_string());
+                publish.deny.extend(subjects.iter().map(|s| s.to_string()));
             }
         }
         user

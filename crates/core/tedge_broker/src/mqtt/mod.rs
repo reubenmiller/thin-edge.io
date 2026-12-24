@@ -2975,6 +2975,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_domain_does_not_get_around_a_denied_api() {
+        let auth = Authenticator::open().for_extra_listener();
+        let mqtt = in_memory(BrokerConfig::default(), auth);
+        mqtt.broker.set_leaf(crate::leaf::Leaf::new(
+            crate::leaf::LeafConfig {
+                domain: Some("dev".into()),
+                ..Default::default()
+            },
+            true,
+            || 100,
+        ));
+        let mut client = TestClient::connect5(&mqtt, "dev", true, 0, None).await;
+        client.read().await;
+        for topic in [
+            "$JS/API/STREAM/DELETE/X",
+            "$JS/dev/API/STREAM/DELETE/X",
+            "$JS/hub/API/STREAM/DELETE/X",
+        ] {
+            client.publish(topic, "", 1, false, 7).await;
+            assert_eq!(
+                client.read().await,
+                Packet::Ack5(4, 7, reason::NOT_AUTHORIZED),
+                "{topic}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_client_is_disconnected_when_its_login_expires() {
         let expires = crate::auth::jwt::now() + 1;
         let mqtt = in_memory(BrokerConfig::default(), Authenticator::expiring_at(expires));
