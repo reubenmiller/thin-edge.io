@@ -150,6 +150,86 @@ func TestMQTT_PersistentSession(t *testing.T) {
 	}
 }
 
+// receive subscribes to a filter and returns the messages that arrive.
+func receive(t *testing.T, c mqtt.Client, filter string, qos byte) <-chan mqtt.Message {
+	t.Helper()
+	ch := make(chan mqtt.Message, 100)
+	wait(t, c.Subscribe(filter, qos, func(_ mqtt.Client, m mqtt.Message) { ch <- m }))
+	return ch
+}
+
+func TestMQTT_TopicsWithSpaces(t *testing.T) {
+	requireTier(t, "mqtt")
+	skipKnownDeviation(t, "nats-server refuses topics with spaces", KindNATS)
+	root := uniq("spaces")
+	topic := root + "/my child/a.b c "
+	pub := connectMQTT(t, uniq("pub"))
+	wait(t, pub.Publish(topic, 1, true, "retained"))
+	sub := connectMQTT(t, uniq("sub"))
+	for _, filter := range []string{topic, root + "/my child/+", root + "/#"} {
+		ch := receive(t, sub, filter, 1)
+		if m := recv(t, ch); m.Topic() != topic || string(m.Payload()) != "retained" {
+			t.Fatalf("%q: got %q on %q", filter, m.Payload(), m.Topic())
+		}
+		wait(t, pub.Publish(topic, 1, false, "live"))
+		if m := recv(t, ch); m.Topic() != topic || string(m.Payload()) != "live" {
+			t.Fatalf("%q: got %q on %q", filter, m.Payload(), m.Topic())
+		}
+		wait(t, sub.Unsubscribe(filter))
+	}
+}
+
+func TestMQTT_WildcardsDoNotMatchDollarTopics(t *testing.T) {
+	requireTier(t, "mqtt")
+	name := uniq("dollar")
+	hidden, shown := "$"+name+"/x", name+"/x"
+	pub := connectMQTT(t, uniq("pub"))
+	for _, topic := range []string{hidden, shown} {
+		wait(t, pub.Publish(topic, 1, true, "retained"))
+	}
+	sub := connectMQTT(t, uniq("sub"))
+	// A filter for some `$` topics does not make the others match `+/x`.
+	receive(t, sub, "$"+name+"/other", 1)
+	ch := receive(t, sub, "+/x", 1)
+	for _, topic := range []string{hidden, shown} {
+		wait(t, pub.Publish(topic, 1, false, "live"))
+	}
+	for live := false; !live; {
+		m := recv(t, ch)
+		if m.Topic() == hidden {
+			t.Fatalf("+/x got a message (retained: %v) on %s", m.Retained(), hidden)
+		}
+		live = m.Topic() == shown && !m.Retained()
+	}
+	if m := recv(t, receive(t, sub, "$"+name+"/#", 1)); m.Topic() != hidden {
+		t.Fatalf("got %q", m.Topic())
+	}
+	for _, topic := range []string{hidden, shown} {
+		wait(t, pub.Publish(topic, 1, true, ""))
+	}
+}
+
+func TestMQTT_QoS0IsNotKeptForOfflineClients(t *testing.T) {
+	requireTier(t, "mqtt")
+	id, topic := uniq("dev"), uniq("offline")+"/t"
+	ch := make(chan mqtt.Message, 100)
+	persistent := func(o *mqtt.ClientOptions) {
+		o.SetCleanSession(false).SetDefaultPublishHandler(func(_ mqtt.Client, m mqtt.Message) { ch <- m })
+	}
+	dev := connectMQTT(t, id, persistent)
+	wait(t, dev.Subscribe(topic, 1, nil))
+	dev.Disconnect(100)
+	pub := connectMQTT(t, uniq("pub"))
+	for i := 0; i < 10; i++ {
+		wait(t, pub.Publish(topic, 0, false, "qos 0"))
+	}
+	wait(t, pub.Publish(topic, 1, false, "qos 1"))
+	connectMQTT(t, id, persistent)
+	if m := recv(t, ch); string(m.Payload()) != "qos 1" {
+		t.Fatalf("got %q", m.Payload())
+	}
+}
+
 func TestMQTT_LastWill(t *testing.T) {
 	requireTier(t, "mqtt")
 	topic := uniq("will") + "/dev"
