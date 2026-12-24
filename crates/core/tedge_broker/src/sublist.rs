@@ -9,6 +9,14 @@ use std::sync::Arc;
 /// Most tokens matched without allocating; longer subjects use the heap
 const STACK_TOKENS: usize = 16;
 
+/// Tokens of the deepest subject the index takes. Matching, removing and
+/// dropping subscriptions recurse once per token, so without a limit one
+/// subscription could overflow the stack, which ends the process.
+///
+/// The limits on what clients may send ([crate::protocol::MAX_TOKENS] and
+/// [crate::mqtt] topics) are lower; this one holds whoever calls.
+pub(crate) const MAX_DEPTH: usize = 512;
+
 /// FNV-1a with a per-process random seed
 ///
 /// Subject tokens are short, and SipHash (the std default) was a fifth of the
@@ -97,8 +105,13 @@ impl<T> Default for Sublist<T> {
 }
 
 impl<T> Sublist<T> {
-    /// Adds a subscription for `subject`, which must be a valid subscribe subject
+    /// Adds a subscription for `subject`, which must be a valid subscribe
+    /// subject. One of more than [MAX_DEPTH] tokens is not added.
     pub fn insert(&mut self, subject: &Bytes, sub: Arc<T>) {
+        if subject.iter().filter(|b| **b == b'.').count() >= MAX_DEPTH {
+            tracing::warn!("Ignoring a subscription to a subject of more than {MAX_DEPTH} tokens");
+            return;
+        }
         let mut level = &mut self.root;
         let mut tokens = split(subject).peekable();
         while let Some(token) = tokens.next() {
@@ -372,6 +385,36 @@ mod tests {
         assert!(list.remove(&subject, &one));
         assert!(!list.remove(&subject, &one));
         assert_eq!(ids(&list, "a.b"), vec![2]);
+    }
+
+    #[test]
+    fn a_subject_of_many_tokens_cannot_overflow_the_stack() {
+        let subject = |tokens: usize| Bytes::from(vec!["a"; tokens].join("."));
+        // A quarter of the stack of a tokio worker, also in a debug build
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let deepest = subject(MAX_DEPTH);
+                let mut list = Sublist::default();
+                let sub = Arc::new(1);
+                list.insert(&deepest, sub.clone());
+                assert_eq!(list.matches(&deepest).len(), 1);
+                assert!(list.remove(&deepest, &sub));
+                list.insert(&deepest, sub.clone());
+                drop(list);
+
+                let mut list = Sublist::default();
+                for tokens in [MAX_DEPTH + 1, 200_000] {
+                    list.insert(&subject(tokens), sub.clone());
+                    assert_eq!(list.len(), 0);
+                    assert!(!list.remove(&subject(tokens), &sub));
+                }
+                list.insert(&deepest, sub);
+                assert!(list.matches(&subject(200_000)).is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn ids(list: &Sublist<i32>, subject: &str) -> Vec<i32> {
