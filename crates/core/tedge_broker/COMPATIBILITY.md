@@ -105,16 +105,20 @@ until it lands, treat it as not supported.
 | Feature | Status | Notes |
 |---|---|---|
 | MQTT 3.1.1 and 3.1 | supported | tier `mqtt` |
-| QoS 0, 1 and 2 | supported | QoS 2 exactly-once to the subscriber |
+| QoS 0, 1 and 2 | supported | QoS 2 is exactly-once for a session that is kept, in both directions, also when the client reconnects or the broker is stopped and started. The packet ids in use are saved only on a clean stop, to spare the flash: after a crash, a QoS 2 message whose exchange was not finished, or only just before the crash, can be delivered twice, but is not lost. mosquitto has the same limit; tier `mqtt` |
 | Retained messages | supported | survive a crash once acknowledged; tier `mqtt-restart` |
-| Last will | supported | |
-| Persistent sessions (`clean session` 0), session takeover | supported | queued QoS 1/2 messages survive a crash; tier `mqtt-restart` |
+| Last will | supported | also sent for the clients that are connected when the broker stops, as by mosquitto; tier `mqtt-restart` |
+| Persistent sessions (`clean session` 0), session takeover | supported | queued QoS 1/2 messages survive a crash; QoS 0 messages are not kept for an offline client, as in mosquitto by default (`queue_qos0_messages false`). When a session is resumed, the permissions of the user who connects apply: subscriptions and queued messages that it may not have are dropped; tier `mqtt-restart` |
 | Keep alive | supported | `max_keepalive` in the `mqtt` block, as mosquitto's: MQTT 5 clients get it as Server Keep Alive, MQTT 3.1.1 clients asking for more are refused; tier `mqtt5` |
-| Flow control towards slow subscribers | supported | the publisher is slowed instead of losing QoS 1 messages; tier `mqtt-flow` (mosquitto drops beyond `max_queued_messages`) |
+| Flow control towards slow subscribers | supported | the publisher is slowed, for 5 seconds at most, instead of losing QoS 1 messages; tier `mqtt-flow` (mosquitto drops beyond `max_queued_messages`). A client that takes no data at all for 60 seconds is disconnected, or earlier by its keep alive |
 | MQTT and NATS sharing one namespace (`a/b` = `a.b`) | supported | mapping as nats-server; tier `interop` |
 | Streams storing MQTT publishes, PUBACK after storage | supported | tier `interop`, `mqtt-restart` |
 | Maximum packet size | supported | 256 MiB, as mosquitto; with a smaller `max_payload` the limit is `max_payload` + 64 KiB, sent to MQTT 5 clients in CONNACK. Messages larger than an MQTT 5 client's own Maximum Packet Size are not sent to it; tier `mqtt5` |
 | External listener for child devices (`mqtt.external.*` in tedge.toml), `bind.interface` | supported | bound to an address of the interface when the broker starts, as mosquitto's `bind_interface`; a `bind.address` that is not one of them is refused, as in mosquitto. One address is used (IPv4 first) where mosquitto opens one per address family; tier `external-listener` |
+| Topics with spaces | supported | as in mosquitto (nats-server refuses them); NATS clients see them escaped, `my topic` as `my/%20topic`; tier `mqtt`. Control characters such as tabs are refused, as in mosquitto |
+| Topics and filters with many levels | supported | up to 200 level separators (`/`), as mosquitto: a client that publishes on a deeper topic is disconnected. A deeper filter gets a failure in the SUBACK, where mosquitto disconnects. NATS subjects have at most 256 tokens, where nats-server has no limit; tier `mqtt-robust` |
+| Topics that start with `$` | supported | not matched by filters that start with a wildcard |
+| Subjects of NATS clients that are no valid MQTT topic (with `+`, `#` or control characters, or not UTF-8) | not sent | an MQTT client would have to disconnect |
 | Topic levels `*` or `>` | not supported | refused, as in nats-server, since they are NATS wildcards |
 | MQTT over websockets | supported | on the NATS `websocket` listener (`/mqtt`, as nats-server), or on its own listener for any path with subprotocol `mqtt` or `mqttv3.1`, as mosquitto (`mqtt { websocket { } }`, or `broker.mqtt.websocket.*` in tedge.toml); ws and wss. Clients log in with the MQTT listener's users and passwords; a client certificate is never mapped to a user, even with `mqtt.tls` `verify_and_map`, where nats-server maps it whichever CA signed it. Tier `websocket` |
 | mosquitto password files (`password_file`) | supported | in an `authorization` block, e.g. `mqtt { authorization { password_file: ... } }`; `$7$` (PBKDF2-SHA512) and `$6$` hashes from `mosquitto_passwd`, and bcrypt; `argon2id` is refused at start; tier `mqtt-passwd` |
@@ -124,11 +128,11 @@ until it lands, treat it as not supported.
 | MQTT 5 session expiry interval, Clean Start, DISCONNECT changing the interval | supported | expiring sessions end that long after a restart too |
 | MQTT 5 message expiry interval | supported | expired messages are dropped from queues and retained messages; subscribers get what is left of the interval |
 | MQTT 5 topic aliases | supported | from the client: up to 10 (`Topic Alias Maximum`, as mosquitto); to the client: up to its maximum, at most 10, for topics longer than 4 bytes |
-| MQTT 5 Receive Maximum, Maximum Packet Size | supported | the broker sends a client at most its Receive Maximum (and at most 20) QoS 1/2 messages at a time; it sets no Receive Maximum of its own (65,535) |
+| MQTT 5 Receive Maximum, Maximum Packet Size | supported | the broker sends a client at most its Receive Maximum (and at most 100) QoS 1/2 messages at a time; it sets no Receive Maximum of its own (65,535) |
 | MQTT 5 subscription options: No Local, Retain As Published, Retain Handling | supported | |
 | MQTT 5 subscription identifiers | supported | a message matching several subscriptions of a client is sent once per subscription, each with its identifier |
 | Shared subscriptions (`$share/<group>/<filter>`) | supported | for MQTT 5 and, as mosquitto allows, MQTT 3.1.1 clients; each message goes to one member, chosen at random; no retained messages. It is a NATS queue group named `$share/<group>/<filter>`, which NATS clients can join |
-| MQTT 5 will delay interval, will properties | supported | a delayed will is sent when the delay or the session ends, unless the client comes back; a delayed will pending when the broker stops is not sent |
+| MQTT 5 will delay interval, will properties | supported | a delayed will is sent when the delay or the session ends, unless the client comes back; when the broker stops, it is sent right away, as by mosquitto |
 | MQTT 5 assigned client identifier | supported | for an empty client id, also without Clean Start |
 | MQTT 5 enhanced authentication (AUTH) | not supported | CONNACK 0x8C (bad authentication method), as mosquitto without an authentication plugin |
 | MQTT 5 request/response information, server reference | not supported | optional in MQTT 5; not sent |

@@ -59,7 +59,9 @@ A crash of the broker (or of `tedge run all`) loses no acknowledged message, bec
 Stopping the broker, or shutting down the device, writes everything to the disk.
 A power cut, a kernel crash or a reset of the device can lose what was not yet synced to disk.
 
-The QoS 0 messages queued for a session are not stored, nor are QoS 0 deliveries in progress.
+QoS 0 messages are neither stored nor kept for a client that is offline.
+Which QoS 2 messages a client has already received is saved when the broker stops, but not while it runs, to spare the flash:
+after a crash or a power cut, a QoS 2 message that was being delivered, or was delivered just before, can arrive twice.
 Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
 
 ## Flash wear {#flash-wear}

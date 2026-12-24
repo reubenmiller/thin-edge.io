@@ -17,6 +17,8 @@ It does not have the following.
   as mosquitto does without an authentication plugin.
 - **MQTT 5 request/response information and server reference** are not sent; they are optional in MQTT 5.
 - **Topic levels `*` and `>`** are refused, as they would be NATS wildcards.
+- **QoS 2 after a crash**: a message whose exchange was not finished, or only just before the broker crashed, can be delivered twice.
+  Reconnecting clients, and stopping and starting the broker, do not cause duplicates.
 - **argon2id password hashes** in a mosquitto password file are refused.
 - **Higher memory use when idle**, as the broker is part of the `tedge` binary. Inside `tedge run all`, that cost is shared with the agent and the mappers.
 
@@ -38,6 +40,7 @@ It does not have the following.
   - mirrors and sources only from streams of the same server.
 - **Accounts and operator mode**: no activation tokens, no account or user limits, and account updates
   need a restart (no `nats push`).
+- **Subjects have at most 256 tokens.**
 - **Lame duck mode** and cluster `connect_urls` are not supported: clients reconnect after a restart.
 - **Websockets**: no compression (clients fall back to uncompressed frames), and a client certificate is never mapped to a user.
 

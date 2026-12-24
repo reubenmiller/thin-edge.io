@@ -72,19 +72,24 @@ no_auth_user: device             # clients without credentials
 ## MQTT
 
 MQTT clients and NATS clients see the same messages. The topic `te/device/main/m/env`
-is the subject `te.device.main.m.env`, mapped as nats-server does:
+is the subject `te.device.main.m.env`, mapped as nats-server does, which
+refuses topics with spaces:
 
 | MQTT | NATS |
 |---|---|
 | level separator `/` | token separator `.` |
 | `.` inside a level | `//` |
 | empty level (`a//b`) | token `/` (`a./.b`) |
+| space | `/%20` (`my topic` is `my/%20topic`) |
 | `+` and `#` | `*` and `>`; `a/#` subscribes to `a` and `a.>` |
 
 So a JetStream stream on `te.>` stores what MQTT clients publish on `te/#`.
 Messages from NATS clients reach MQTT subscribers at QoS 0.
-MQTT subscribers only see subjects that start with `$` (such as `$JS.API...`)
-if one of their filters starts with `$`.
+Subjects that start with `$` (such as `$JS.API...`) are only delivered for MQTT
+filters that start with `$` too, and subjects that are no valid MQTT topic, such
+as `a.+`, are not sent to MQTT clients.
+Topics have at most 200 level separators, as in mosquitto, and NATS subjects
+at most 256 tokens.
 
 With JetStream configured, MQTT QoS 1 and 2 survive a crash of the broker:
 
@@ -122,9 +127,12 @@ publishing connection (MQTT or NATS) stops reading until there is room, so
 the publisher slows down instead of losing messages; its PUBACKs wait too.
 A client that makes no room for 5 seconds is marked as lagging, and messages
 for it are dropped until it empties its queue, so a stuck client cannot hold
-up publishers for long. An offline session's queue is not drained, so new
+up publishers for long: these 5 seconds are for everything a publisher sent at
+once, however many clients are stuck. A client that takes no data for
+60 seconds is disconnected; its QoS 1 and 2 messages are sent again when it
+resumes its session. An offline session's queue is not drained, so new
 messages for it are dropped once it is full (mosquitto's
-`max_queued_messages`, 1,000 by default).
+`max_queued_messages`, 1,000 by default). It holds QoS 1 and 2 messages only.
 
 Streams are stored under `store_dir` in `src/store/`'s format: append-only
 segment files with a CRC per record, and recovery that truncates a write cut
