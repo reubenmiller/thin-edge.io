@@ -25,6 +25,8 @@ mod retained;
 mod snapshot;
 mod topic;
 
+use crate::connections;
+use crate::connections::Acceptor;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::Router;
 use crate::protocol::Message;
@@ -107,9 +109,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TAKEOVER_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
-/// Largest packet read from a client before it is let in. A CONNECT has a few
-/// strings and a will payload, of at most 64 KiB each.
-const MAX_CONNECT: usize = 1024 * 1024;
+/// Largest packet read from a client before it is let in: room for a will of
+/// 64 KiB, the largest there is, and as much again (mosquitto allows 100 kB)
+const MAX_CONNECT: usize = 128 * 1024;
 /// Publish acks from JetStream waiting to be read, per connection
 const STORE_ACK_QUEUE: usize = 65_536;
 
@@ -933,9 +935,10 @@ impl Mqtt {
         // and no record waits longer than the interval.
         let age = self.autosave / 2;
         let mut autosave = tokio::time::interval(age.max(Duration::from_millis(1)));
+        let acceptor = Acceptor::new(listener, self.broker.connections(), "an MQTT");
         loop {
-            let accepted = tokio::select! {
-                accepted = listener.accept() => accepted,
+            let (stream, peer, admission) = tokio::select! {
+                accepted = acceptor.accept() => accepted,
                 _ = autosave.tick(), if save && self.state_file.is_some() => {
                     if self.needs_saving() {
                         self.save().await;
@@ -945,23 +948,15 @@ impl Mqtt {
                 }
                 _ = shutdown.cancelled() => return,
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        debug!("Cannot set TCP_NODELAY for {peer}: {e}");
+            // Without one, there are too many: the connection is closed
+            if let Some(admission) = admission {
+                let mqtt = self.clone();
+                let security = security.clone();
+                tokio::spawn(admission.serve(async move {
+                    if let Err(e) = mqtt.serve_socket(stream, &security).await {
+                        debug!("MQTT client {peer} closed: {e}");
                     }
-                    let mqtt = self.clone();
-                    let security = security.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = mqtt.serve_socket(stream, &security).await {
-                            debug!("MQTT client {peer} closed: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    warn!("Failed to accept an MQTT connection: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                }));
             }
         }
     }
@@ -1094,6 +1089,7 @@ impl Mqtt {
                 return Self::refuse(&mut writer, level, reason::NOT_AUTHORIZED).await;
             }
         };
+        connections::logged_in();
         let will = match connect.will.take() {
             Some(will) => self.check_will(&connect.client_id, &user, will),
             None => None,

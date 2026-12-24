@@ -9,6 +9,9 @@ use crate::auth::account::jetstream_not_enabled;
 use crate::auth::account::Account;
 use crate::auth::account::Accounts;
 use crate::config::BrokerConfig;
+use crate::connections;
+use crate::connections::Acceptor;
+use crate::connections::Connections;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
 use crate::jetstream::Router;
@@ -121,6 +124,7 @@ pub(crate) struct Broker {
     jetstream: OnceLock<JetStream>,
     tls: Option<Tls>,
     auth: Arc<Authenticator>,
+    connections: Arc<Connections>,
     /// Leafnode remotes and the JetStream domain, in the home account
     leaf: OnceLock<Arc<Leaf>>,
 }
@@ -542,6 +546,7 @@ impl Broker {
 
     pub fn with_security(config: BrokerConfig, tls: Option<Tls>, auth: Authenticator) -> Arc<Self> {
         Arc::new(Broker {
+            connections: Connections::new(config.max_connections),
             config,
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
             route_cache: Mutex::new(RouteCache::default()),
@@ -557,6 +562,11 @@ impl Broker {
     /// Who may connect to the NATS listener, and as whom
     pub(crate) fn auth(&self) -> &Arc<Authenticator> {
         &self.auth
+    }
+
+    /// The open connections, which the listeners of all protocols share
+    pub(crate) fn connections(&self) -> &Arc<Connections> {
+        &self.connections
     }
 
     pub(crate) fn set_leaf(&self, leaf: Arc<Leaf>) {
@@ -627,28 +637,32 @@ impl Broker {
             "Listening for NATS clients on {}",
             listener.local_addr().map_or_else(|e| e.to_string(), |a| a.to_string())
         );
+        let acceptor = Acceptor::new(listener, &self.connections, "a NATS");
         loop {
-            let accepted = tokio::select! {
-                accepted = listener.accept() => accepted,
+            let (stream, peer, admission) = tokio::select! {
+                accepted = acceptor.accept() => accepted,
                 _ = shutdown.cancelled() => return,
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        debug!("Cannot set TCP_NODELAY for {peer}: {e}");
-                    }
-                    let broker = self.clone();
-                    tokio::spawn(async move {
-                        broker.serve_socket(stream, peer.to_string()).await;
-                    });
+            match admission {
+                Some(admission) => {
+                    let serve = self.clone().serve_socket(stream, peer.to_string());
+                    tokio::spawn(admission.serve(serve));
                 }
-                // Typically running out of file descriptors: keep serving the
-                // existing clients and retry shortly instead of exiting.
-                Err(e) => {
-                    warn!("Failed to accept a connection: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+                None => self.refuse(stream, &peer.to_string()),
             }
+        }
+    }
+
+    /// Tells a client that there are too many, as nats-server does
+    fn refuse(&self, stream: TcpStream, peer: &str) {
+        let info = self.info(self.next_client_id(), peer);
+        let refusal = info + "-ERR 'maximum connections exceeded'\r\n";
+        // Fits the send buffer of a new connection: written without waiting
+        let written = stream
+            .into_std()
+            .and_then(|mut stream| std::io::Write::write_all(&mut stream, refusal.as_bytes()));
+        if let Err(e) = written {
+            debug!("Cannot refuse {peer}: {e}");
         }
     }
 
@@ -729,6 +743,9 @@ impl Broker {
             replies: HashMap::new(),
             blocked: Vec::new(),
         };
+        if conn.authenticated {
+            connections::logged_in();
+        }
         debug!("Client {id} connected from {peer}");
         let info = send_info.then(|| self.info(id, &peer));
         match conn.run(stream, info).await {
@@ -1591,6 +1608,7 @@ impl Connection {
                 };
                 self.user = user;
                 self.authenticated = true;
+                connections::logged_in();
                 Ok(())
             }
             Err(_) => {

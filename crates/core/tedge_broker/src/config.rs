@@ -1,7 +1,7 @@
 //! The subset of the nats-server configuration that the broker understands
 //!
 //! Read: `listen`, `host`, `port`, `server_name`, `max_payload`,
-//! `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
+//! `max_connections`, `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
 //! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`, and a `websocket` block
@@ -36,6 +36,9 @@ pub(crate) struct BrokerConfig {
     pub listen: SocketAddr,
     pub server_name: String,
     pub max_payload: usize,
+    /// Clients connected at a time, to all listeners; `None` leaves some of the
+    /// file descriptors the process may open for the broker itself
+    pub max_connections: Option<usize>,
     pub jetstream: Option<JetStreamConfig>,
     pub tls: Option<TlsConfig>,
     pub auth: Option<AuthConfig>,
@@ -62,6 +65,7 @@ impl Default for BrokerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
+            max_connections: None,
             jetstream: None,
             tls: None,
             auth: None,
@@ -310,7 +314,8 @@ impl std::str::FromStr for BrokerConfig {
                 "host" | "net" => host = Some(scalar(key, value)?.to_string()),
                 "port" => port = Some(parse(key, value)?),
                 "server_name" => config.server_name = scalar(key, value)?.to_string(),
-                "max_payload" => config.max_payload = parse(key, value)?,
+                "max_payload" => config.max_payload = size(key, value)?,
+                "max_connections" | "max_conn" => config.max_connections = Some(size(key, value)?),
                 _ => ignore("", key, value, &mut config.ignored)?,
             }
         }
@@ -774,6 +779,30 @@ pub(crate) fn parse<T: std::str::FromStr>(key: &str, value: &Value) -> Result<T,
     scalar(key, value)?.parse().map_err(|_| invalid(key, value))
 }
 
+/// A number above 0, which can have a unit as for nats-server (`64K`, `16MB`)
+fn size(key: &str, value: &Value) -> Result<usize, ConfigError> {
+    let text = scalar(key, value)?;
+    let digits = text.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = text.split_at(digits.unwrap_or(text.len()));
+    let unit = match unit.trim().to_ascii_lowercase().as_str() {
+        "" => Some(1),
+        "k" => Some(1000),
+        "m" => Some(1000 * 1000),
+        "g" => Some(1000 * 1000 * 1000),
+        "kb" | "ki" | "kib" => Some(1024),
+        "mb" | "mi" | "mib" => Some(1024 * 1024),
+        "gb" | "gi" | "gib" => Some(1024 * 1024 * 1024),
+        _ => None,
+    };
+    number
+        .parse::<usize>()
+        .ok()
+        .zip(unit)
+        .and_then(|(n, unit)| n.checked_mul(unit))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid(key, value))
+}
+
 /// A number of seconds (`2`, `0.5`) or a duration (`500ms`, `2s`)
 pub(crate) fn seconds(key: &str, value: &Value) -> Result<Duration, ConfigError> {
     let text = scalar(key, value)?;
@@ -918,6 +947,19 @@ mod tests {
                 ),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn reads_sizes_with_units() {
+        let config: BrokerConfig = "max_payload: 64K\nmax_connections: 100"
+            .parse()
+            .unwrap();
+        assert_eq!(config.max_payload, 64_000);
+        assert_eq!(config.max_connections, Some(100));
+        for bad in ["0", "-1", "K", "1X", "99999999999G"] {
+            let text = format!("max_payload: {bad}");
+            assert!(text.parse::<BrokerConfig>().is_err(), "{bad}");
         }
     }
 

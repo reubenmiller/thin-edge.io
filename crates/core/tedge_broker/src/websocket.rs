@@ -23,6 +23,7 @@
 //! for the NATS or MQTT listener.
 
 use crate::config::WebsocketConfig;
+use crate::connections::Acceptor;
 use crate::mqtt::Mqtt;
 use crate::security::Authenticator;
 use crate::security::Tls;
@@ -140,22 +141,15 @@ impl Listener {
                 self.config.listen
             );
         }
+        let acceptor = Acceptor::new(listener, self.broker.connections(), "a websocket");
         loop {
-            let accepted = tokio::select! {
-                accepted = listener.accept() => accepted,
+            let (stream, peer, admission) = tokio::select! {
+                accepted = acceptor.accept() => accepted,
                 _ = shutdown.cancelled() => return,
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    if let Err(e) = stream.set_nodelay(true) {
-                        debug!("Cannot set TCP_NODELAY for {peer}: {e}");
-                    }
-                    tokio::spawn(self.clone().serve_socket(stream, peer));
-                }
-                Err(e) => {
-                    warn!("Failed to accept a websocket connection: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+            // Without one, there are too many: the connection is closed
+            if let Some(admission) = admission {
+                tokio::spawn(admission.serve(self.clone().serve_socket(stream, peer)));
             }
         }
     }

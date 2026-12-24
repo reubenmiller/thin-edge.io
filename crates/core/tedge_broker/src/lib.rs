@@ -14,6 +14,7 @@ mod auth;
 pub mod client;
 mod conf;
 mod config;
+mod connections;
 mod files;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
