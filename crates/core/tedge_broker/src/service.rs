@@ -226,9 +226,22 @@ async fn start_as(
             js.sync_interval = config.broker.state.sync_interval.interval();
         }
     }
+    let mut late_external = None;
     if local {
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
-            mqtt.external = external_mqtt(config);
+            match external_address(config) {
+                Some((_, Ok(listen))) => mqtt.external = external_mqtt(config, listen),
+                Some((port, Err(err))) => {
+                    late_external = external_mqtt(config, SocketAddr::new(mqtt.listen.ip(), port));
+                    if late_external.is_some() {
+                        warn!(
+                            "Not listening for external MQTT clients yet, until the network interface of \
+mqtt.external.bind.interface has an address: {err}"
+                        );
+                    }
+                }
+                None => {}
+            }
             mqtt.local_listener = local_listener_mqtt(config);
             mqtt.websocket = mqtt_websocket(config);
         }
@@ -283,6 +296,15 @@ or set broker.enable to false to use the other broker",
             port_in_use_hint(err, overrides)
         }
     })?;
+    if let Some(external) = late_external {
+        let bind = &config.mqtt.external.bind;
+        if let Some(interface) = bind.interface.or_none().cloned() {
+            let (address, port) = (bind.address.or_none().copied(), external.listen.port());
+            broker.serve_external_later(external, move || {
+                interface::listen_address(&interface, address, port).ok()
+            })?;
+        }
+    }
     // With a configuration file, its owner manages the streams.
     if local && config.broker.stream.enable {
         if let Err(err) = ensure_stream(config, nats_address).await {
@@ -343,35 +365,85 @@ no messages are forwarded to or from the cloud. Set mqtt.bridge.built_in to true
     }
 }
 
+/// Where to listen for clients outside the device, `mqtt.external.bind.*`: on all
+/// interfaces unless `address` is set, or on an address of the network interface
+/// `interface` (which has to be `address` when that is set), as mosquitto's
+/// bind_interface. The port, and an error while the interface has no such address.
+fn external_address(
+    config: &TEdgeConfig,
+) -> Option<(u16, Result<SocketAddr, interface::InterfaceError>)> {
+    let bind = &config.mqtt.external.bind;
+    let port = *bind.port.or_none()?;
+    let address = bind.address.or_none().copied();
+    let listen = match bind.interface.or_none() {
+        Some(interface) => interface::listen_address(interface, address, port),
+        None => Ok(SocketAddr::new(
+            address.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            port,
+        )),
+    };
+    Some((port, listen))
+}
+
+/// How long to wait before looking for an address of a network interface again:
+/// it may take a moment at boot, or come with a device plugged in days later
+const INTERFACE_RETRY: std::ops::RangeInclusive<std::time::Duration> =
+    std::time::Duration::from_secs(1)..=std::time::Duration::from_secs(30);
+
+impl RunningBroker {
+    /// Listens for external clients once the network interface has an address
+    fn serve_external_later(
+        &mut self,
+        external: config::ExternalMqttConfig,
+        address: impl Fn() -> Option<SocketAddr> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let Some((mqtt, tasks)) = &mut self.mqtt else {
+            return Ok(());
+        };
+        // Now, so that a mistake is reported when the broker starts, as usual
+        let what = "external MQTT clients (mqtt.external.*)";
+        let tls = external.tls.as_ref().map(security::Tls::load).transpose();
+        let tls = tls.with_context(|| format!("Invalid TLS configuration for {what}"))?;
+        let accounts = auth::account::Accounts::new(&self.broker.config)?;
+        let scope = security::Scope::MqttOwn;
+        let auth = security::Authenticator::new(None, None, false, &accounts, scope)?;
+        let (mqtt, shutdown) = (mqtt.clone(), self.shutdown.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut wait = *INTERFACE_RETRY.start();
+            let mut failure = String::new();
+            let listener = loop {
+                if let Some(address) = address() {
+                    match TcpListener::bind(address).await {
+                        Ok(listener) => break listener,
+                        Err(err) => {
+                            let err = format!("Failed to listen for {what} on {address}: {err}");
+                            if err != failure {
+                                warn!("{err}");
+                                failure = err;
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                wait = (wait * 2).min(*INTERFACE_RETRY.end());
+            };
+            mqtt.serve_external(listener, tls, auth, shutdown).await
+        }));
+        Ok(())
+    }
+}
+
 /// The listener for clients outside the device, such as child devices, as
-/// mosquitto serves it from `mqtt.external.*`: on all interfaces unless
-/// `mqtt.external.bind.address` is set, or on an address of the network interface
-/// `mqtt.external.bind.interface` (which has to be `mqtt.external.bind.address` when set), over TLS with `cert_file` and
+/// mosquitto serves it from `mqtt.external.*`: over TLS with `cert_file` and
 /// `key_file`, and only for clients with a certificate signed by a CA in
 /// `ca_path` when it is set. `None`, with a warning, for settings mosquitto
 /// would apply but tedge-broker cannot.
-fn external_mqtt(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
+fn external_mqtt(config: &TEdgeConfig, listen: SocketAddr) -> Option<config::ExternalMqttConfig> {
     let external = &config.mqtt.external;
-    let port = *external.bind.port.or_none()?;
-    let address = external.bind.address.or_none().copied();
-    let listen = match external.bind.interface.or_none() {
-        // As mosquitto's bind_interface: an address of the interface, which has
-        // to be mqtt.external.bind.address when that is set
-        Some(interface) => match interface::listen_address(interface, address, port) {
-            Ok(listen) => listen,
-            Err(err) => {
-                warn!(
-                    "Not listening for external MQTT clients on port {port} of the network interface \
-{interface} (mqtt.external.bind.interface): {err}"
-                );
-                return None;
-            }
-        },
-        None => SocketAddr::new(
-            address.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
-            port,
-        ),
-    };
+    let port = external.bind.port.or_none()?;
     let ca_file = external
         .ca_path
         .or_none()
@@ -1224,11 +1296,77 @@ mod tests {
         );
     }
 
+    /// The external listener opened when the broker starts
+    fn external_listener(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
+        external_mqtt(config, external_address(config)?.1.ok()?)
+    }
+
+    #[tokio::test]
+    async fn the_external_listener_is_opened_once_its_interface_has_an_address() {
+        let state = tempfile::tempdir().unwrap();
+        let external = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let config = tedge_config(state.path(), free_port(), free_port());
+        let mut broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_up = up.clone();
+        let listener = config::ExternalMqttConfig {
+            listen: external,
+            tls: None,
+            auth: None,
+        };
+        broker
+            .serve_external_later(listener, move || {
+                is_up
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then_some(external)
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(tokio::net::TcpStream::connect(external).await.is_err());
+
+        up.store(true, std::sync::atomic::Ordering::Relaxed);
+        let connected = async {
+            while tokio::net::TcpStream::connect(external).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), connected)
+            .await
+            .expect("the listener is opened");
+        broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_waits_for_an_interface_starts_and_stops() {
+        let state = tempfile::tempdir().unwrap();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = false\n\
+             mqtt.bind.port = {}\n\
+             mqtt.external.bind.port = {}\n\
+             mqtt.external.bind.interface = \"no-such-interface0\"\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+            free_port(),
+        ));
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        let tasks = broker.mqtt.as_ref().unwrap().1.len();
+        assert_eq!(tasks, 2, "the main listener, and the one that waits");
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), broker.stop());
+        stopped.await.expect("it does not wait forever").unwrap();
+    }
+
     #[test]
     fn the_external_listener_is_served_as_mosquitto_serves_it() {
         let config = TEdgeConfig::load_toml_str("mqtt.external.bind.port = 8883");
         assert_eq!(
-            external_mqtt(&config),
+            external_listener(&config),
             Some(config::ExternalMqttConfig {
                 listen: "0.0.0.0:8883".parse().unwrap(),
                 tls: None,
@@ -1244,7 +1382,7 @@ mod tests {
              mqtt.external.ca_path = \"/etc/ssl/certs\"\n",
         );
         assert_eq!(
-            external_mqtt(&config),
+            external_listener(&config),
             Some(config::ExternalMqttConfig {
                 listen: "192.168.1.2:8883".parse().unwrap(),
                 tls: Some(config::TlsConfig {
@@ -1390,7 +1528,7 @@ mod tests {
             "mqtt.external.bind.port = 8883\n\
              mqtt.external.bind.interface = \"{loopback}\"\n"
         ));
-        let listen = external_mqtt(&config).unwrap().listen;
+        let listen = external_listener(&config).unwrap().listen;
 
         assert!(listen.ip().is_loopback(), "{listen}");
         assert_eq!(listen.port(), 8883);
@@ -1403,7 +1541,7 @@ mod tests {
                  mqtt.external.bind.interface = \"{loopback}\"\n"
             ));
             assert_eq!(
-                external_mqtt(&config).map(|external| external.listen),
+                external_listener(&config).map(|external| external.listen),
                 expected.map(|e| e.parse().unwrap())
             );
         }
@@ -1423,7 +1561,7 @@ mod tests {
         );
 
         for config in [no_external, interface, ca_without_tls, cert_without_key] {
-            assert_eq!(external_mqtt(&config), None);
+            assert_eq!(external_listener(&config), None);
         }
     }
 
