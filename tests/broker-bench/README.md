@@ -84,3 +84,7 @@ With `MAX_KIB_PER_MIN` set, it fails if the broker writes more than that.
 
 `powercut.sh` and `cmd/powercut` check that every acknowledged message
 survives a power cut; see [POWER-CUT.md](POWER-CUT.md).
+
+`fulldisk.sh` fills the disk under load, kills the broker, starts it on the
+full disk and frees the space again. The broker must keep running, and every
+message it acknowledged on the way must be there at the end.

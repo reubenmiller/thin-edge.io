@@ -23,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -53,6 +54,8 @@ func main() {
 	mqttURL := fs.String("mqtt", "", "MQTT URL (empty: skip the MQTT check)")
 	acked := fs.String("acked", "acked.log", "log of acknowledged messages, on a disk that is not cut")
 	duration := fs.Duration("duration", time.Minute, "write: how long to publish")
+	from := fs.Int("from", 0, "write: number the messages from here on")
+	seen := fs.String("seen", "", "verify: a log of the MQTT messages received, for several checks of one acked log")
 	_ = fs.Parse(os.Args[2:])
 
 	var err error
@@ -60,9 +63,9 @@ func main() {
 	case "prepare":
 		err = prepare(*natsURL, *mqttURL)
 	case "write":
-		err = write(*natsURL, *mqttURL, *acked, *duration)
+		err = write(*natsURL, *mqttURL, *acked, *duration, *from)
 	case "verify":
-		err = verify(*natsURL, *mqttURL, *acked)
+		err = verify(*natsURL, *mqttURL, *acked, *seen)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -111,7 +114,7 @@ func prepare(natsURL, mqttURL string) error {
 	return nil
 }
 
-func write(natsURL, mqttURL, ackedPath string, duration time.Duration) error {
+func write(natsURL, mqttURL, ackedPath string, duration time.Duration, from int) error {
 	f, err := os.OpenFile(ackedPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -136,14 +139,14 @@ func write(natsURL, mqttURL, ackedPath string, duration time.Duration) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- writeJetStream(ctx, natsURL, record)
+			errs <- writeJetStream(ctx, natsURL, from, record)
 		}()
 	}
 	if mqttURL != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- writeMQTT(ctx, mqttURL, record)
+			errs <- writeMQTT(ctx, mqttURL, from, record)
 		}()
 	}
 	wg.Wait()
@@ -157,7 +160,7 @@ func write(natsURL, mqttURL, ackedPath string, duration time.Duration) error {
 	return nil
 }
 
-func writeJetStream(ctx context.Context, url string, record func(string, int)) error {
+func writeJetStream(ctx context.Context, url string, from int, record func(string, int)) error {
 	nc, err := nats.Connect(url, nats.MaxReconnects(0))
 	if err != nil {
 		return err
@@ -167,7 +170,7 @@ func writeJetStream(ctx context.Context, url string, record func(string, int)) e
 	if err != nil {
 		return err
 	}
-	for n := 1; ctx.Err() == nil; n++ {
+	for n := from + 1; ctx.Err() == nil; n++ {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, err := js.Publish(pctx, "pc.js", []byte(strconv.Itoa(n)))
 		cancel()
@@ -179,13 +182,13 @@ func writeJetStream(ctx context.Context, url string, record func(string, int)) e
 	return nil
 }
 
-func writeMQTT(ctx context.Context, url string, record func(string, int)) error {
+func writeMQTT(ctx context.Context, url string, from int, record func(string, int)) error {
 	c, err := mqttConnect(url, pubClient, true)
 	if err != nil {
 		return err
 	}
 	defer c.Disconnect(0)
-	for n := 1; ctx.Err() == nil; n++ {
+	for n := from + 1; ctx.Err() == nil; n++ {
 		t := c.Publish(topic, 1, false, strconv.Itoa(n))
 		if !t.WaitTimeout(5 * time.Second) {
 			return errors.New("no PUBACK within 5s")
@@ -198,7 +201,7 @@ func writeMQTT(ctx context.Context, url string, record func(string, int)) error 
 	return nil
 }
 
-func verify(natsURL, mqttURL, ackedPath string) error {
+func verify(natsURL, mqttURL, ackedPath, seenPath string) error {
 	acked, err := readAcked(ackedPath)
 	if err != nil {
 		return err
@@ -212,7 +215,7 @@ func verify(natsURL, mqttURL, ackedPath string) error {
 		missing += report("JetStream", acked["js"], got)
 	}
 	if mqttURL != "" {
-		got, err := readSession(mqttURL, len(acked["mqtt"]))
+		got, err := readSession(mqttURL, seenPath, len(acked["mqtt"]))
 		if err != nil {
 			return err
 		}
@@ -301,15 +304,33 @@ func readStream(url string) (map[int]bool, error) {
 }
 
 // readSession resumes the persistent session and collects what it was owed
-func readSession(url string, want int) (map[int]bool, error) {
+func readSession(url, seenPath string, want int) (map[int]bool, error) {
 	var mu sync.Mutex
 	got := map[int]bool{}
+	seen := io.Discard
+	if seenPath != "" {
+		// Received by an earlier check: no longer owed to the session
+		earlier, err := readAcked(seenPath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, n := range earlier["mqtt"] {
+			got[n] = true
+		}
+		f, err := os.OpenFile(seenPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		seen = f
+	}
 	o := mqtt.NewClientOptions().AddBroker(url).SetClientID(subClient).SetCleanSession(false).
 		SetProtocolVersion(4).SetAutoReconnect(false).
 		SetDefaultPublishHandler(func(_ mqtt.Client, m mqtt.Message) {
 			v, _ := strconv.Atoi(string(m.Payload()))
 			mu.Lock()
 			got[v] = true
+			fmt.Fprintf(seen, "mqtt %d\n", v)
 			mu.Unlock()
 		})
 	c := mqtt.NewClient(o)

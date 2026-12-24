@@ -259,6 +259,48 @@ jobs:
           path: ${{ runner.temp }}/bench
           retention-days: 14
 
+  fulldisk:
+    name: Full disk (sync ${{ matrix.sync }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sync: [1m, always]
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: tedge-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/tedge
+      - name: Fill the disk under load
+        env:
+          SYNC: ${{ matrix.sync }}
+        run: |
+          set -o pipefail
+          chmod +x "$RUNNER_TEMP/tedge/tedge"
+          go build -o powercut ./cmd/powercut
+          sudo ./fulldisk.sh "$RUNNER_TEMP/tedge/tedge" "$SYNC" 10 2>&1 | tee fulldisk.log
+      - name: Job summary
+        if: always()
+        env:
+          SYNC: ${{ matrix.sync }}
+        run: |
+          {
+            echo "### Full disk, sync_interval $SYNC"
+            echo '```'
+            cat fulldisk.log 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   flashwear:
     name: Flash wear
     needs: [build]
