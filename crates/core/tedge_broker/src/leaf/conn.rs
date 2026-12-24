@@ -61,7 +61,7 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(1);
 /// with `connect_info`, which carries the leaf user's permissions)
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
 /// nats-server's delay before reconnecting after the hub reported a
-/// permissions violation or a loop
+/// permissions violation, a loop or another leaf with the same name
 const RECONNECT_AFTER_VIOLATION: Duration = Duration::from_secs(30);
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -75,6 +75,7 @@ pub(super) async fn run(
     mut rx: mpsc::Receiver<Outbound>,
     shutdown: CancellationToken,
 ) {
+    let name = leaf.name(&broker);
     let mut attempt = 0usize;
     let mut failing = false;
     loop {
@@ -85,6 +86,7 @@ pub(super) async fn run(
             remote: &remote,
             broker: &broker,
             url,
+            name: &name,
             sent: HashMap::new(),
             pings_out: 0,
             max_payload: DEFAULT_MAX_PAYLOAD,
@@ -131,6 +133,7 @@ struct Session<'a> {
     remote: &'a Arc<Remote>,
     broker: &'a Arc<Broker>,
     url: &'a str,
+    name: &'a str,
     /// The interest announced to the hub on this connection
     sent: HashMap<InterestKey, u32>,
     pings_out: u32,
@@ -301,12 +304,11 @@ impl Session<'_> {
         info: &Value,
         credentials: Option<&Credentials>,
     ) -> anyhow::Result<Value> {
-        let config = &self.broker.config;
         let mut connect = json!({
             "version": COMPATIBLE_NATS_VERSION,
             "server_id": self.broker.server_id(),
-            "name": config.server_name,
-            "cluster": config.server_name,
+            "name": self.name,
+            "cluster": self.name,
             "headers": true,
             "jetstream": self.leaf.local_js,
             "compress_mode": "off",
@@ -359,10 +361,17 @@ impl Session<'_> {
             // The hub closes the connection after an error; the reason is
             // reported then. As nats-server, wait longer before coming back
             // after a violation, which would happen again at once.
-            HubOp::Err(e) => {
+            HubOp::Err(mut e) => {
+                if e.contains("Duplicate Remote LeafNode") {
+                    self.retry_after = Some(RECONNECT_AFTER_VIOLATION);
+                    e.push_str(": another broker has the name ");
+                    e.push_str(self.name);
+                }
                 if e.contains("Permissions Violation")
                     || e.contains("Loop detected")
                     || e.contains("same cluster name")
+                    // The port for clients rather than leafnodes
+                    || e.contains("Unknown Protocol Operation")
                 {
                     self.retry_after = Some(RECONNECT_AFTER_VIOLATION);
                 }
@@ -403,12 +412,13 @@ impl Session<'_> {
                     );
                     return;
                 }
+                let reply = msg.reply.as_ref().map(|r| self.leaf.exported_reply(r));
                 let msg_headers = msg.headers.as_deref().filter(|_| self.headers);
                 proto::encode_msg(
                     wbuf,
                     &route,
                     &msg.subject,
-                    msg.reply.as_deref(),
+                    reply.as_deref(),
                     &queues,
                     msg_headers,
                     &msg.payload,
@@ -842,6 +852,47 @@ mod tests {
         assert_eq!(hub_r.next_except(&["z"]).await, "LMSG other.after 1");
 
         broker.stop().await.unwrap();
+    }
+
+    /// Starts a broker that stores in `store`, and returns the name it gives the hub
+    async fn name_of_a_leaf(store: &std::path::Path) -> (crate::RunningBroker, String) {
+        let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config::parse(&format!(
+            "listen: 127.0.0.1:0\n\
+             jetstream {{ store_dir: \"{}\" }}\n\
+             leafnodes {{ remotes: [ {{ url: \"nats://{}\" }} ] }}\n",
+            store.display().to_string().replace('\\', "/"),
+            hub.local_addr().unwrap()
+        ))
+        .unwrap();
+        let broker = crate::start(config).await.unwrap();
+        let (socket, _) = timeout(Duration::from_secs(5), hub.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (r, mut hub_w) = tokio::io::split(socket);
+        hub_w
+            .write_all(b"INFO {\"server_id\":\"HUB\"}\r\n")
+            .await
+            .unwrap();
+        let connect = Line(BufReader::new(r)).next().await;
+        let connect: serde_json::Value =
+            serde_json::from_str(connect.strip_prefix("CONNECT ").unwrap()).unwrap();
+        assert_eq!(connect["name"], connect["cluster"]);
+        (broker, connect["name"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_leaf_without_a_name_has_one_of_its_own_and_keeps_it() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (broker_a, name_a) = name_of_a_leaf(a.path()).await;
+        let (broker_b, name_b) = name_of_a_leaf(b.path()).await;
+        assert_ne!(name_a, name_b, "the hub would drop one of them");
+        broker_a.stop().await.unwrap();
+        broker_b.stop().await.unwrap();
+        let (broker_a, again) = name_of_a_leaf(a.path()).await;
+        assert_eq!(again, name_a);
+        broker_a.stop().await.unwrap();
     }
 
     #[tokio::test]

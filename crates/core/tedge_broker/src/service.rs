@@ -669,6 +669,30 @@ fn leaf_from_tedge_config(config: &TEdgeConfig) -> anyhow::Result<leaf::LeafConf
     let Some(url) = settings.url.or_none() else {
         return Ok(leaf);
     };
+    // The hub keeps one connection per name
+    leaf.name = match settings.name.or_none() {
+        Some(name) if name.is_empty() || name.contains(char::is_whitespace) => {
+            anyhow::bail!("broker.leaf.name must be a name without spaces, not {name:?}")
+        }
+        Some(name) => Some(name.clone()),
+        None => config
+            .device_id(None::<tedge_config::tedge_toml::Cloud>)
+            .ok()
+            .filter(|id| !id.contains(char::is_whitespace)),
+    };
+    let subjects = |key: &str, list: Option<&tedge_config::models::TemplatesSet>| {
+        let list = list.map(|l| l.0.clone()).unwrap_or_default();
+        for subject in &list {
+            if !protocol::is_valid_subscribe_subject(subject.as_bytes())
+                || subject.contains(['/', '#', '+'])
+            {
+                anyhow::bail!("{key}: {subject:?} is not a NATS subject such as te.device.main.>");
+            }
+        }
+        anyhow::Ok(list)
+    };
+    let imports = subjects("broker.leaf.imports", settings.imports.or_none())?;
+    let deny_exports = subjects("broker.leaf.deny_exports", settings.deny_exports.or_none())?;
     let parsed = leaf::config::RemoteUrl::parse(url).context("broker.leaf.url")?;
     let tls_settings = &settings.tls;
     let ca_file = tls_settings
@@ -702,8 +726,11 @@ fn leaf_from_tedge_config(config: &TEdgeConfig) -> anyhow::Result<leaf::LeafConf
             .or_none()
             .map(|p| Utf8PathBuf::from(p.clone())),
         tls,
+        // Unlike nats-server: what the hub's other leaf nodes publish, such as the
+        // commands and cloud messages of other devices, is not for this device
+        imports: Some(imports),
         deny_imports: Vec::new(),
-        deny_exports: Vec::new(),
+        deny_exports,
     });
     Ok(leaf)
 }
@@ -1595,12 +1622,16 @@ mod tests {
             "broker.leaf.url = \"tls://hub.example.com:7422\"\n\
              broker.leaf.credentials_file = \"/etc/tedge/leaf.creds\"\n\
              broker.leaf.jetstream_domain = \"device01\"\n\
-             broker.leaf.tls.ca_file = \"/etc/ssl/hub.pem\"\n",
+             broker.leaf.tls.ca_file = \"/etc/ssl/hub.pem\"\n\
+             broker.leaf.name = \"device01-broker\"\n\
+             broker.leaf.imports = [\"te.device.main.>\"]\n\
+             broker.leaf.deny_exports = [\"c8y.>\"]\n",
         );
 
         let leaf = leaf_from_tedge_config(&config).unwrap();
 
         assert_eq!(leaf.domain.as_deref(), Some("device01"));
+        assert_eq!(leaf.name.as_deref(), Some("device01-broker"));
         assert_eq!(
             leaf.remotes,
             vec![leaf::config::RemoteConfig {
@@ -1610,10 +1641,28 @@ mod tests {
                     ca_file: Some("/etc/ssl/hub.pem".into()),
                     ..leaf::config::RemoteTls::default()
                 }),
+                imports: Some(vec!["te.device.main.>".into()]),
                 deny_imports: vec![],
-                deny_exports: vec![],
+                deny_exports: vec!["c8y.>".into()],
             }]
         );
+    }
+
+    #[test]
+    fn a_leaf_has_the_name_of_the_device_and_imports_nothing_by_default() {
+        let config = TEdgeConfig::load_toml_str(
+            "device.id = \"device01\"\nbroker.leaf.url = \"nats://hub:7422\"",
+        );
+        let leaf = leaf_from_tedge_config(&config).unwrap();
+        assert_eq!(leaf.name.as_deref(), Some("device01"));
+        assert_eq!(leaf.remotes[0].imports, Some(vec![]));
+
+        // Without a certificate or with an odd device id: named after its store
+        for id in ["", "device.id = \"device 01\"\n"] {
+            let config = format!("{id}broker.leaf.url = \"nats://hub:7422\"");
+            let config = TEdgeConfig::load_toml_str(&config);
+            assert_eq!(leaf_from_tedge_config(&config).unwrap().name, None);
+        }
     }
 
     #[test]
@@ -1628,6 +1677,9 @@ mod tests {
             "broker.leaf.url = \"http://hub\"",
             "broker.leaf.jetstream_domain = \"a.b\"",
             "broker.leaf.url = \"nats://hub\"\nbroker.leaf.tls.cert_file = \"/a.pem\"",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.name = \"a b\"",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.imports = [\"te/#\"]",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.deny_exports = [\"a..b\"]",
         ] {
             let config = TEdgeConfig::load_toml_str(invalid);
             assert!(

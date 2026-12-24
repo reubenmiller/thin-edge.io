@@ -118,6 +118,60 @@ tedge nats consumer rm TEDGE alarms          # the stream's messages are kept
 
 A message that is not answered is delivered again after the ack wait (`--ack-wait`, 30 seconds by default).
 
+## Connecting to a NATS server (leaf node) {#leaf}
+
+The broker can connect to a nats-server (the hub) as a leaf node, so that the hub's clients get what the device publishes:
+
+```sh
+sudo tedge config set broker.leaf.url tls://hub.example.com:7422
+sudo tedge config set broker.leaf.credentials_file /etc/tedge/device-certs/leaf.creds
+sudo systemctl restart tedge-broker
+```
+
+The port is the one of the hub's `leafnodes` block, not the one for clients.
+
+| Setting | Description |
+|---|---|
+| `broker.leaf.name` | The name the hub knows the device by, by default the device id. It has to be unique: the hub drops the connection of a leaf node when another one connects with its name |
+| `broker.leaf.imports` | The subjects received from the hub, none by default. Replies to requests are always received |
+| `broker.leaf.deny_exports` | The subjects never sent to the hub, such as `c8y.>` |
+| `broker.leaf.jetstream_domain` | Gives the hub's clients access to the streams of the device, as `$JS.<domain>.API` |
+
+### Keeping devices apart {#leaf-isolation}
+
+:::warning
+Leaf nodes in the same account of the hub share one subject space: what one device publishes reaches every other device that subscribes to it.
+All devices use the same topics for themselves, such as `te/device/main/#` and `c8y/#`. So with `te.>` in `broker.leaf.imports`,
+a restart command of one device restarts all of them, and with `c8y.>`, a device sends the measurements of the others to the cloud as its own.
+:::
+
+For this reason the broker receives nothing from the hub by default. To send messages to devices, either:
+
+- import subjects that name the device, for example `sudo tedge config set broker.leaf.imports 'fleet.device01.>'`, or
+- give each device an account of its own on the hub, which also keeps devices from reading each other's messages.
+  Only then import the thin-edge.io topics (`te.>`):
+
+```text title="nats-server configuration of the hub"
+accounts {
+  DEVICE01: { users: [ { user: app01, password: "..." } ] }
+  DEVICE02: { users: [ { user: app02, password: "..." } ] }
+}
+leafnodes {
+  listen: 0.0.0.0:7422
+  authorization {
+    users: [
+      { user: device01, password: "...", account: DEVICE01 }
+      { user: device02, password: "...", account: DEVICE02 }
+    ]
+  }
+}
+```
+
+With `broker.leaf.jetstream_domain`, any client in the account, other devices included, can read and delete the streams of the device.
+
+With a [configuration file](configuration.md#config-file), the `leafnodes` block works as in nats-server: everything is received from the hub,
+except the subjects of a remote's `deny_imports`, and the name is `server_name`.
+
 ## Connecting from other clients
 
 | Setting | Default | `tedge nats` flag or variable |

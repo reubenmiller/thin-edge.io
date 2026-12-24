@@ -129,7 +129,7 @@ sudo tedge config set broker.mqtt.max_packet_size 1048576
 | `broker.enable` | Run the broker inside `tedge run all` (default `false`). Not used by the `tedge-broker` service |
 | `broker.config_file` | A [configuration file](#config-file) used instead of most of the settings above |
 | `broker.mqtt.message_log.path` | A directory where the broker records every MQTT message it receives, one JSON line per message, in daily files `mqtt-messages-YYYYMMDD.log` (the format of the mosquitto message logger plugin). Meant for tests and debugging: the files are never removed |
-| `broker.leaf.*` | Connect the broker to a NATS server (a hub) as a leaf node. See `tedge config list --doc broker.leaf` |
+| `broker.leaf.*` | Connect the broker to a NATS server (a hub) as a [leaf node](nats.md#leaf) |
 | `broker.nats.client.*` | How [`tedge nats`](nats.md) connects to the broker |
 
 As for any %%te%% setting, each one can also be given as an environment variable, such as `TEDGE_BROKER_ENABLE=true`.
@@ -186,7 +186,7 @@ The keys that are read are:
 | `jetstream { store_dir, sync_interval, runtime_dir, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1m` (the default); `runtime_dir` is a directory in RAM for [messages not synced yet](persistence.md#flash-wear) (`/run/tedge-broker` by default for the service, `/run/tedge-run-broker` for `tedge run all`); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
 | `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, websocket }` | MQTT listener (port 1883 by default) |
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
-| `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server |
+| `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server. Set `deny_imports` and `server_name`: see [keeping devices apart](nats.md#leaf-isolation) |
 
 Other keys are logged as ignored when the broker starts.
 

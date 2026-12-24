@@ -11,7 +11,9 @@
 //!   to another, so there are no loops.
 //! - With a JetStream domain, the hub reaches this broker's JetStream API as
 //!   `$JS.<domain>.API`; the plain `$JS.API` stays local in both directions,
-//!   as nats-server does for a leaf with its own JetStream.
+//!   as nats-server does for a leaf with its own JetStream. The hub's clients
+//!   acknowledge messages on `$JS.ACK.<domain>`, so that the leaves of a hub do
+//!   not take each other's acks for theirs.
 //!
 //! - The permissions the hub gives the leaf user (`perms.rs`) limit what is
 //!   announced and sent, so a permission-limited user does not get the
@@ -58,6 +60,10 @@ pub(crate) const MAX_PENDING: usize = 8 * 1024 * 1024;
 /// Internal subjects that never cross to the hub
 const LOCAL_ONLY_PREFIX: &[u8] = b"$MQTT.";
 const JS_API_PREFIX: &[u8] = b"$JS.API.";
+const JS_ACK_PREFIX: &[u8] = b"$JS.ACK.";
+/// What a remote with a list of imports receives as well: the replies to
+/// requests, and what JetStream needs, both only as local clients ask for them
+const ALWAYS_IMPORTED: [&[u8]; 2] = [b"_INBOX.", b"$JS."];
 
 /// A subject, with the queue group for queue subscriptions
 type InterestKey = (Bytes, Option<Bytes>);
@@ -66,7 +72,10 @@ type InterestKey = (Bytes, Option<Bytes>);
 pub(crate) struct Leaf {
     /// `$JS.<domain>.API.`, the prefix mapped to `$JS.API.`
     domain_api: Option<Bytes>,
+    /// `$JS.ACK.<domain>.`, what the hub's clients acknowledge messages on
+    domain_ack: Option<Bytes>,
     domain: Option<String>,
+    name: Option<String>,
     /// The broker runs JetStream, so `$JS.API` is answered locally
     local_js: bool,
     remotes: Vec<Arc<Remote>>,
@@ -80,6 +89,7 @@ pub(crate) struct Remote {
     /// The client id messages from the hub are published with
     pub id: u64,
     config: RemoteConfig,
+    imports: Option<Vec<Bytes>>,
     deny_imports: Vec<Bytes>,
     deny_exports: Vec<Bytes>,
     connected: AtomicBool,
@@ -131,6 +141,7 @@ impl Leaf {
                 };
                 Arc::new(Remote {
                     id: next_id(),
+                    imports: config.imports.as_deref().map(subjects),
                     deny_imports: subjects(&config.deny_imports),
                     deny_exports: subjects(&config.deny_exports),
                     config,
@@ -150,7 +161,12 @@ impl Leaf {
                 .domain
                 .as_ref()
                 .map(|d| Bytes::from(format!("$JS.{d}.API."))),
+            domain_ack: config
+                .domain
+                .as_ref()
+                .map(|d| Bytes::from(format!("$JS.ACK.{d}."))),
             domain: config.domain,
+            name: config.name,
             local_js,
             remotes,
             reconnect: config.reconnect,
@@ -160,6 +176,18 @@ impl Leaf {
 
     pub fn domain(&self) -> Option<&str> {
         self.domain.as_deref()
+    }
+
+    /// The name the hubs know this broker by. By default, one that no other
+    /// broker has and that stays the same: a hub drops the connection of a
+    /// broker when another one connects with its name.
+    fn name(&self, broker: &Broker) -> String {
+        self.name.clone().unwrap_or_else(|| {
+            let store = broker.config.jetstream.as_ref();
+            let id = store.and_then(|js| crate::runtime_dir::store_id(&js.store_dir).ok());
+            let id = id.unwrap_or_else(|| broker.server_id().to_string());
+            format!("tedge-broker-{id}")
+        })
     }
 
     /// Starts one task per remote
@@ -205,11 +233,33 @@ impl Leaf {
     /// Whether a message from a hub may be delivered here
     fn may_import(&self, remote: &Remote, route: &[u8]) -> bool {
         !(self.local_js && route.starts_with(JS_API_PREFIX))
+            && !(self.local_js && self.is_ack_of_another(route))
+            && remote.imports(route)
             && !remote
                 .deny_imports
                 .iter()
                 .any(|d| subject_matches(d, route))
             && !remote.perms().is_some_and(|p| p.denies_import(route))
+    }
+
+    /// Whether this acknowledges a message of another broker's JetStream
+    fn is_ack_of_another(&self, route: &[u8]) -> bool {
+        let own = self.domain_ack.as_ref();
+        route.starts_with(JS_ACK_PREFIX) && !own.is_some_and(|own| route.starts_with(own))
+    }
+
+    /// The reply subject of a message for the hub. For one of the local
+    /// JetStream, where to acknowledge it, in the form of nats-server's
+    /// `$JS.ACK.<domain>.<account>.<stream>. ... .<pending>.<random>`
+    fn exported_reply(&self, reply: &Bytes) -> Bytes {
+        match (&self.domain_ack, reply.strip_prefix(JS_ACK_PREFIX)) {
+            (Some(prefix), Some(rest))
+                if self.local_js && reply.iter().filter(|b| **b == b'.').count() == 8 =>
+            {
+                Bytes::from([&prefix[..], b"_.", rest, b"._"].concat())
+            }
+            _ => reply.clone(),
+        }
     }
 
     /// A local subscription was added (`delta` 1) or removed (-1)
@@ -284,22 +334,21 @@ impl Leaf {
     /// The subjects the broker itself answers for the hub: its JetStream
     /// API under its domain and the acks of its consumers
     fn static_interest(&self) -> Vec<Bytes> {
-        match (&self.domain_api, self.local_js) {
-            (Some(prefix), true) => {
-                let mut api = prefix.to_vec();
-                api.push(b'>');
-                vec![Bytes::from(api), Bytes::from_static(b"$JS.ACK.>")]
-            }
+        match (&self.domain_api, &self.domain_ack, self.local_js) {
+            (Some(api), Some(ack), true) => [api, ack]
+                .map(|prefix| Bytes::from([prefix, &b">"[..]].concat()))
+                .into(),
             _ => Vec::new(),
         }
     }
 
     /// Whether a local subscription is announced to the hub. One that lies
-    /// within a denied import is not; a wider one is, and the denied
-    /// messages are dropped as they arrive, as nats-server does.
+    /// within a denied import, or outside the imports, is not; a wider one is,
+    /// and the other messages are dropped as they arrive, as nats-server does.
     fn may_announce(&self, remote: &Remote, subject: &[u8]) -> bool {
         !subject.starts_with(LOCAL_ONLY_PREFIX)
             && !(self.local_js && subject.starts_with(JS_API_PREFIX))
+            && remote.imports(subject)
             && !remote.deny_imports.iter().any(|d| is_subset(subject, d))
     }
 
@@ -401,6 +450,14 @@ impl Remote {
         config::redact(self.config.urls.first().map_or("", String::as_str))
     }
 
+    /// Whether some subject matching `subject` is one to receive from the hub
+    fn imports(&self, subject: &[u8]) -> bool {
+        self.imports.as_ref().is_none_or(|imports| {
+            ALWAYS_IMPORTED.iter().any(|p| subject.starts_with(p))
+                || imports.iter().any(|i| overlap(subject, i))
+        })
+    }
+
     /// Records what the hub subscribed to
     fn hub_subscribed(&self, subject: Bytes, queue: Option<(Bytes, u32)>) {
         if !crate::protocol::is_valid_subscribe_subject(&subject) {
@@ -452,6 +509,19 @@ impl Remote {
     }
 }
 
+/// Whether a subject matches both patterns
+fn overlap(a: &[u8], b: &[u8]) -> bool {
+    let mut a = a.split(|b| *b == b'.');
+    let mut b = b.split(|b| *b == b'.');
+    loop {
+        match (a.next(), b.next()) {
+            (Some(b">"), Some(_)) | (Some(_), Some(b">")) | (None, None) => return true,
+            (Some(a), Some(b)) if a == b || a == b"*" || b == b"*" => {}
+            _ => return false,
+        }
+    }
+}
+
 /// Whether every subject matching `subject` (which may hold wildcards) also
 /// matches `pattern`
 fn is_subset(subject: &[u8], pattern: &[u8]) -> bool {
@@ -499,6 +569,7 @@ mod tests {
             urls: vec!["nats://hub:7422".into()],
             credentials: None,
             tls: None,
+            imports: None,
             deny_imports: vec!["secret.in.>".into()],
             deny_exports: vec!["secret.out.>".into()],
         }
@@ -720,7 +791,7 @@ mod tests {
         assert_eq!(
             wanted,
             vec![
-                "$JS.ACK.>",
+                "$JS.ACK.dev1.>",
                 "$JS.dev1.API.>",
                 "_INBOX.a.*",
                 "secret.>",
@@ -747,6 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn messages_of_another_leafs_jetstream_are_not_acknowledged_here() {
+        let (leaf, _rx) = leaf(remote(), Some("dev1"));
+        let hub = &leaf.remotes[0];
+        let ack = "$JS.ACK.S.C.1.5.5.1700000000000000000.0";
+        let exported = leaf.exported_reply(&b(ack));
+        assert_eq!(
+            exported,
+            b("$JS.ACK.dev1._.S.C.1.5.5.1700000000000000000.0._")
+        );
+        assert!(leaf.may_import(hub, &exported));
+        assert!(!leaf.may_import(hub, ack.as_bytes()));
+        assert!(!leaf.may_import(hub, b"$JS.ACK.dev2._.S.C.1.5.5.1700000000000000000.0._"));
+        assert_eq!(leaf.exported_reply(&b("_INBOX.a.1")), b("_INBOX.a.1"));
+        // Already of another domain
+        let other = b("$JS.ACK.dev2._.S.C.1.5.5.1700000000000000000.0._");
+        assert_eq!(leaf.exported_reply(&other), other);
+    }
+
+    #[test]
     fn imports_neither_denied_subjects_nor_the_local_jetstream_api() {
         let (leaf, _rx) = leaf(remote(), Some("dev1"));
         let hub = &leaf.remotes[0];
@@ -754,6 +844,77 @@ mod tests {
         assert!(leaf.may_import(hub, b"$JS.dev1.API.INFO"));
         assert!(!leaf.may_import(hub, b"secret.in.x"));
         assert!(!leaf.may_import(hub, b"$JS.API.INFO"));
+    }
+
+    #[test]
+    fn with_a_list_of_imports_nothing_else_is_received_but_replies() {
+        let nothing = RemoteConfig {
+            imports: Some(vec![]),
+            ..remote()
+        };
+        let (leaf, _rx) = leaf(nothing, Some("dev1"));
+        let hub = &leaf.remotes[0];
+        for subject in ["te.>", "te.*.*.*.*.cmd.restart.*", "c8y.>", "_INBOX.a.*"] {
+            leaf.interest(&Bytes::from_static(subject.as_bytes()), None, 1);
+        }
+        let wanted = |leaf: &Leaf| {
+            let mut wanted: Vec<_> = leaf
+                .wanted_all(&leaf.remotes[0])
+                .into_keys()
+                .map(|(s, _)| String::from_utf8_lossy(&s).into_owned())
+                .collect();
+            wanted.sort();
+            wanted
+        };
+        let always = ["$JS.ACK.dev1.>", "$JS.dev1.API.>", "_INBOX.a.*"];
+        assert_eq!(wanted(&leaf), always);
+        // Whatever the hub sends, as for a wider local subscription
+        for subject in ["te.device.main...cmd.restart.1", "c8y.s.us", "$JS.API.INFO"] {
+            assert!(!leaf.may_import(hub, subject.as_bytes()), "{subject}");
+        }
+        assert!(leaf.may_import(hub, b"_INBOX.a.1"));
+        assert!(leaf.may_import(hub, b"$JS.dev1.API.INFO"));
+
+        let some = RemoteConfig {
+            imports: Some(vec!["te.device.main.>".into()]),
+            ..remote()
+        };
+        let (leaf, _rx) = self::leaf(some, Some("dev1"));
+        let hub = &leaf.remotes[0];
+        for subject in [
+            "te.*.*.*.*.cmd.restart.*",
+            "te.device.child.>",
+            "_INBOX.a.*",
+        ] {
+            leaf.interest(&Bytes::from_static(subject.as_bytes()), None, 1);
+        }
+        let mut expected = always.to_vec();
+        expected.push("te.*.*.*.*.cmd.restart.*");
+        assert_eq!(wanted(&leaf), expected);
+        assert!(leaf.may_import(hub, b"te.device.main._._.cmd.restart.1"));
+        assert!(!leaf.may_import(hub, b"te.device.child._._.cmd.restart.1"));
+    }
+
+    #[test]
+    fn patterns_overlap_when_a_subject_matches_both() {
+        for (a, b) in [
+            ("a.*.c", "a.b.>"),
+            (">", "a"),
+            ("a.b", "a.b"),
+            ("*.b", "a.*"),
+        ] {
+            assert!(overlap(a.as_bytes(), b.as_bytes()), "{a} {b}");
+            assert!(overlap(b.as_bytes(), a.as_bytes()), "{b} {a}");
+        }
+        for (a, b) in [
+            ("a", "a.>"),
+            ("a.b", "a.c"),
+            ("a.*", "a.b.c"),
+            ("te.>", "tx.>"),
+        ] {
+            assert!(!overlap(a.as_bytes(), b.as_bytes()), "{a} {b}");
+            assert!(!overlap(b.as_bytes(), a.as_bytes()), "{b} {a}");
+        }
     }
 
     #[test]

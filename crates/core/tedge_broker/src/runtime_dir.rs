@@ -38,7 +38,7 @@ pub(crate) fn open(runtime: &Utf8Path, state: &Utf8Path) -> anyhow::Result<Utf8P
     Ok(dir)
 }
 
-fn store_id(state: &Utf8Path) -> anyhow::Result<String> {
+pub(crate) fn store_id(state: &Utf8Path) -> anyhow::Result<String> {
     let path = state.join(STORE_ID);
     if let Ok(id) = std::fs::read_to_string(&path) {
         if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
