@@ -165,6 +165,8 @@ pub(crate) fn certificate_identities(der: &[u8]) -> Vec<String> {
     if !rdns.is_empty() {
         names.push(rdns.join(","));
     }
+    // An alternative name can be empty, which names nobody
+    names.retain(|name| !name.is_empty());
     names
 }
 
@@ -1092,6 +1094,18 @@ mod tests {
             let user = auth.authenticate(&creds).await.unwrap().unwrap();
             assert_eq!(may(&user), want, "{name}");
         }
+    }
+
+    #[test]
+    fn an_empty_name_in_a_certificate_is_no_identity() {
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.subject_alt_names = ["", "alice@acme.com"]
+            .map(|name| rcgen::SanType::Rfc822Name(name.try_into().unwrap()))
+            .into();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        assert_eq!(certificate_identities(cert.der()), ["alice@acme.com"]);
     }
 
     #[test]
