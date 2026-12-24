@@ -83,6 +83,27 @@ Switching to tedge-broker is refused when it would not serve the clients
     Service Should Be Stopped    tedge-broker
     [Teardown]    Execute Command    tedge config set mqtt.client.port ${port}
 
+Switching to tedge-broker is refused when clients could do more than with mosquitto
+    # For the last listener of the file, without restarting mosquitto
+    Execute Command    echo 'acl_file /etc/mosquitto/acl' >> /etc/tedge/mosquitto-conf/tedge-mosquitto.conf
+    ${output}=    Execute Command
+    ...    tedge broker use tedge-broker
+    ...    exp_exit_code=!0
+    ...    stdout=${False}
+    ...    stderr=${True}
+    Should Contain    ${output}    : acl_file /etc/mosquitto/acl
+    Should Contain    ${output}    --allow-wider-access
+    Service Should Be Running    mosquitto
+    Service Should Be Stopped    tedge-broker
+    [Teardown]    Execute Command    sed -i '/^acl_file/d' /etc/tedge/mosquitto-conf/tedge-mosquitto.conf
+
+A switch that loses its output is not left halfway
+    Execute Command    bash -c 'tedge broker use tedge-broker 2> >(head -1 >/dev/null)'
+    Service Should Be Running    tedge-broker
+    Service Should Be Stopped    mosquitto
+    Should Have Retained MQTT Messages    te/device/${CHILD_SN}//    message_contains="@id":"${CHILD_SN}"
+    [Teardown]    Execute Command    tedge broker use mosquitto
+
 Switching to tedge-broker needs the built-in bridge
     Execute Command    tedge config set mqtt.bridge.built_in false
     ${output}=    Execute Command

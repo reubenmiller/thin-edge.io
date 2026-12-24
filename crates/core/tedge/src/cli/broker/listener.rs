@@ -10,6 +10,7 @@
 //! tedge.toml. Without this check, a switch would leave every client unable to
 //! connect.
 
+use super::access::Served;
 use anyhow::bail;
 use anyhow::Context;
 use camino::Utf8Path;
@@ -97,35 +98,11 @@ pub(super) fn parse_mosquitto_listeners(file: &Utf8Path, text: &str) -> Vec<Mosq
     listeners
 }
 
-/// The mosquitto configuration files a thin-edge.io device uses
-pub(super) fn mosquitto_config_files(config_dir: &Utf8Path) -> Vec<Utf8PathBuf> {
-    let mut files = vec![Utf8PathBuf::from("/etc/mosquitto/mosquitto.conf")];
-    for dir in [
-        Utf8PathBuf::from("/etc/mosquitto/conf.d"),
-        config_dir.join("mosquitto-conf"),
-    ] {
-        let Ok(entries) = dir.read_dir_utf8() else {
-            continue;
-        };
-        let mut in_dir: Vec<_> = entries
-            .flatten()
-            .map(|e| e.path().to_owned())
-            .filter(|p| p.extension() == Some("conf"))
-            .collect();
-        in_dir.sort();
-        files.extend(in_dir);
-    }
+/// The listeners in the files of [super::access::read_files]
+pub(super) fn mosquitto_listeners(files: &[(Utf8PathBuf, String)]) -> Vec<MosquittoListener> {
     files
-}
-
-pub(super) fn read_mosquitto_listeners(config_dir: &Utf8Path) -> Vec<MosquittoListener> {
-    mosquitto_config_files(config_dir)
         .iter()
-        .filter_map(|file| {
-            let text = std::fs::read_to_string(file).ok()?;
-            Some(parse_mosquitto_listeners(file, &text))
-        })
-        .flatten()
+        .flat_map(|(file, text)| parse_mosquitto_listeners(file, text))
         .collect()
 }
 
@@ -406,6 +383,45 @@ pub(super) fn import_plan(listener: &MosquittoListener, dir: &Utf8Path) -> Impor
         settings: LISTENER_KEYS.into_iter().zip(values).collect(),
         copies,
     }
+}
+
+/// The listeners that tedge-broker opens with tedge.toml, with the settings
+/// `listener` of `broker.mqtt.listener.*`
+pub(super) fn served(config: &TEdgeConfig, listener: &ListenerSettings) -> Vec<Served> {
+    const ANY: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut served = vec![Served {
+        port: config.mqtt.bind.port.get(),
+        address: config.mqtt.bind.address,
+        interface: None,
+        needs_cert: false,
+        needs_login: false,
+    }];
+    let external = &config.mqtt.external;
+    if let Some(port) = external.bind.port.or_none() {
+        served.push(Served {
+            port: *port,
+            address: external.bind.address.or_none().copied().unwrap_or(ANY),
+            interface: external.bind.interface.or_none().cloned(),
+            needs_cert: external.ca_path.or_none().is_some(),
+            needs_login: false,
+        });
+    }
+    let value = |key: &str| {
+        let (_, value) = listener.iter().find(|(k, _)| k.ends_with(key))?;
+        value.as_deref()
+    };
+    if let Some(port) = value("bind.port").and_then(|p| p.parse().ok()) {
+        served.push(Served {
+            port,
+            address: value("bind.address")
+                .and_then(|a| a.parse().ok())
+                .unwrap_or(ANY),
+            interface: None,
+            needs_cert: value("ca_path").is_some(),
+            needs_login: value("password_file").is_some(),
+        });
+    }
+    served
 }
 
 /// Copies the files of an imported listener, readable by `uid` and `gid` (the

@@ -96,6 +96,9 @@ Options:
           
           [default: 30s]
 
+      --allow-wider-access
+          Switch to tedge-broker even if clients can then do more than with mosquitto, as some of its restrictions (passwords, ACLs, plugins, ...) are not carried over
+
       --log-level <LOG_LEVEL>
           Configures the logging level.
           

@@ -40,17 +40,23 @@ sudo tedge broker use tedge-broker
 
 This:
 
-1. checks that `tedge-broker` can take over (`mqtt.bridge.built_in` must be `true`)
+1. checks that `tedge-broker` can take over: `mqtt.bridge.built_in` must be `true`, and clients must not be able to do more
+   than with mosquitto (see [restrictions of mosquitto](migrate-from-mosquitto.md#access))
 2. saves the retained messages of mosquitto (entity registrations, twin data, capabilities, ...)
-   to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another)
-3. stops and disables mosquitto, then enables and starts `tedge-broker`.
-   If `tedge-broker` does not start, mosquitto is started again and the command fails
-4. publishes the saved retained messages on `tedge-broker`
-5. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
+   to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another).
+   If mosquitto runs but its messages cannot be read, the command fails and changes nothing
+3. stops mosquitto and starts `tedge-broker`
+4. publishes the saved retained messages on `tedge-broker`, and checks that it has them
+5. enables `tedge-broker` and disables mosquitto
+6. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
 
+If a step from 3 to 5 fails, mosquitto is started and enabled again with its retained messages, `tedge.toml` is as before, and the command fails.
+If mosquitto does not start again either, for example because its configuration was changed since it last started, the message says so.
+Repair and start it, then publish the saved messages with `sudo tedge broker restore-retained <file>`.
+Pressing Ctrl-C or losing the terminal does not interrupt the steps from 3 on.
+
+The file is kept, readable by root only. Delete it when you no longer need it.
 Persistent sessions, the messages mosquitto queued for offline clients, are not moved.
-If the retained messages could not be published, publish them later with
-`sudo tedge broker restore-retained <file>`.
 
 Check the result:
 
