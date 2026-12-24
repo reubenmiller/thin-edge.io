@@ -9,6 +9,7 @@ use tedge_config::tedge_toml::ProfileName;
 use tedge_config::tedge_toml::ReadableKey;
 use tedge_config::TEdgeConfig;
 use tedge_system_services::SystemService;
+use tedge_system_services::SystemServiceError;
 use tedge_system_services::SystemServiceManager;
 use tracing::debug;
 
@@ -443,7 +444,7 @@ pub async fn mqtt_broker_service(
     if config.broker.enable {
         return None;
     }
-    if is_service_in_use(service_manager, SystemService::new(TEDGE_BROKER_SERVICE)).await {
+    if replaces(service_manager, TEDGE_BROKER_SERVICE, "mosquitto").await {
         Some(TEDGE_BROKER_SERVICE)
     } else {
         Some("mosquitto")
@@ -470,6 +471,29 @@ pub async fn is_service_in_use(
             false
         }
     }
+}
+
+/// Returns true when `service` is in use in place of `replaced`, with which it never runs
+/// at the same time.
+///
+/// An init system that cannot tell which services are enabled may not know which ones exist
+/// either: with s6, tedgectl reports any unknown service as active. So if it reports both as
+/// active, `replaced` is the one in use, as in the versions without `service`.
+async fn replaces(
+    service_manager: &dyn SystemServiceManager,
+    service: &str,
+    replaced: &str,
+) -> bool {
+    let service = SystemService::new(service);
+    if !is_service_in_use(service_manager, service).await {
+        return false;
+    }
+    let knows_enabled = !matches!(
+        service_manager.is_service_enabled(service).await,
+        Err(SystemServiceError::UnsupportedAction { .. })
+    );
+    let replaced = SystemService::new(replaced);
+    knows_enabled || !matches!(service_manager.is_service_running(replaced).await, Ok(true))
 }
 
 /// Fails when the cloud bridges are to run in mosquitto (`mqtt.bridge.built_in = false`)
@@ -502,7 +526,7 @@ pub async fn fail_if_mosquitto_bridge_is_unsupported(
 /// A failure to query the init system is treated as not in use,
 /// so the caller falls back to managing the per-component services.
 pub async fn is_run_all_active(service_manager: &dyn SystemServiceManager) -> bool {
-    is_service_in_use(service_manager, SystemService::new(RUN_ALL_SERVICE)).await
+    replaces(service_manager, RUN_ALL_SERVICE, "tedge-agent").await
 }
 
 /// Returns true when the thin-edge components are to run inside `tedge run all`:
@@ -755,6 +779,32 @@ mod tests {
         assert_eq!(
             mqtt_broker_service(&manager, &config).await,
             Some("mosquitto")
+        );
+    }
+
+    /// As tedgectl with s6: a device with mosquitto keeps it when thin-edge.io is upgraded
+    #[tokio::test]
+    async fn an_init_system_that_reports_every_service_as_active_keeps_mosquitto() {
+        let ttd = TempTedgeDir::new();
+        let config =
+            TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "mqtt.bridge.built_in = false");
+        let all = &["mosquitto", "tedge-broker", "tedge-agent", "tedge"];
+        let manager = RecordingServiceManager::with_active(all);
+
+        assert_eq!(
+            mqtt_broker_service(&manager, &config).await,
+            Some("mosquitto")
+        );
+        assert!(!is_run_all_active(&manager).await);
+        fail_if_mosquitto_bridge_is_unsupported(&manager, &config)
+            .await
+            .unwrap();
+
+        // One that knows better is believed
+        let manager = RecordingServiceManager::with_active(all).with_enabled(&["tedge-broker"]);
+        assert_eq!(
+            mqtt_broker_service(&manager, &config).await,
+            Some("tedge-broker")
         );
     }
 

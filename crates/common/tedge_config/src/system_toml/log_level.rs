@@ -31,6 +31,8 @@ macro_rules! subscriber_builder {
     () => {
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
+            // They are printed with eprintln, which panics when stderr is closed
+            .log_internal_errors(false)
             .with_ansi(std::io::stderr().is_terminal() && yansi::Condition::no_color())
             .with_timer($crate::utc_timer())
     };
@@ -283,6 +285,7 @@ where
 {
     tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        .log_internal_errors(false)
         .with_ansi(std::io::stderr().is_terminal() && yansi::Condition::no_color())
         .with_timer(time_format(is_running_as_systemd_unit))
 }

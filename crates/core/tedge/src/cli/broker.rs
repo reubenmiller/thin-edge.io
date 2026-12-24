@@ -7,6 +7,7 @@
 //! them. `tedge broker use` reads them from the current broker, saves them to a
 //! file, switches the services, and publishes them again on the new broker.
 
+mod access;
 mod listener;
 
 use crate::cli::common::is_run_all_active;
@@ -36,6 +37,7 @@ use tedge_config::TEdgeConfig;
 use tedge_system_services::service_manager;
 use tedge_system_services::SystemService;
 use tedge_system_services::SystemServiceManager;
+use tokio::signal::unix::SignalKind;
 
 const MOSQUITTO_SERVICE: &str = "mosquitto";
 
@@ -76,6 +78,11 @@ pub enum TEdgeBrokerCli {
         /// The longest time to wait for the retained messages of the current broker
         #[clap(long, default_value = "30s")]
         timeout: SecondsOrHumanTime,
+
+        /// Switch to tedge-broker even if clients can then do more than with mosquitto,
+        /// as some of its restrictions (passwords, ACLs, plugins, ...) are not carried over
+        #[clap(long)]
+        allow_wider_access: bool,
     },
 
     /// Publish retained messages saved by `tedge broker use` on the current broker
@@ -121,12 +128,16 @@ impl BuildCommand for TEdgeBrokerCli {
                 broker,
                 backup,
                 timeout,
+                allow_wider_access,
             } => BrokerUseCmd {
                 service_manager,
                 mqtt,
                 broker,
                 backup: backup.unwrap_or_else(|| default_backup_path(config.data.path.as_ref())),
                 timeout: timeout.duration(),
+                start_timeout: Duration::from_secs(20),
+                allow_wider_access,
+                mosquitto_conf: "/etc/mosquitto/mosquitto.conf".into(),
             }
             .into_boxed(),
             TEdgeBrokerCli::RestoreRetained { file } => {
@@ -150,7 +161,7 @@ fn default_backup_path(data_dir: &Utf8Path) -> Utf8PathBuf {
 }
 
 /// How to reach the local broker, as `tedge mqtt` does
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct MqttTarget {
     host: String,
     port: u16,
@@ -240,6 +251,10 @@ struct BrokerUseCmd {
     broker: BrokerName,
     backup: Utf8PathBuf,
     timeout: Duration,
+    /// The longest time a broker may take to accept connections after it was started
+    start_timeout: Duration,
+    allow_wider_access: bool,
+    mosquitto_conf: Utf8PathBuf,
 }
 
 #[async_trait::async_trait]
@@ -253,11 +268,16 @@ impl Command for BrokerUseCmd {
     }
 }
 
+/// Prints a message, also when the terminal is gone, where `eprintln!` panics
+fn say(message: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 impl BrokerUseCmd {
     async fn run(&self, config: &TEdgeConfig) -> anyhow::Result<()> {
         let manager = &*self.service_manager;
         let target = self.broker;
-        let previous = target.other();
         let Some(current) = mqtt_broker_service(manager, config).await else {
             bail!(
                 "The broker runs inside `tedge run all` (broker.enable). \
@@ -266,133 +286,294 @@ impl BrokerUseCmd {
         };
 
         check_can_use(manager, config, target).await?;
-
-        let target_service = SystemService::new(target.service());
+        // tedge-broker serves the port the clients connect to, taking over mosquitto's
+        // listener for them if needed, and restricts them as mosquitto does
+        let listener = match target {
+            BrokerName::TedgeBroker => self.plan_listener(config)?,
+            BrokerName::Mosquitto => None,
+        };
         if current == target.service() {
-            // mosquitto's configuration may have changed since the switch, as on a
-            // device where tedge-broker replaced mosquitto under its name
-            let changed = match target {
-                BrokerName::TedgeBroker => take_over_client_port(config).await?,
-                BrokerName::Mosquitto => false,
-            };
-            let running = manager.is_service_running(target_service).await?;
-            match (running, changed) {
-                (true, false) => {
-                    eprintln!("{} is already the MQTT broker", target.service());
-                    return Ok(());
-                }
-                (true, true) => {
-                    eprintln!("Restarting {}", target.service());
-                    manager.restart_service(target_service).await?;
-                }
-                (false, _) => {
-                    eprintln!("Starting {}", target.service());
-                    manager.enable_service(target_service).await?;
-                    manager.start_service(target_service).await?;
-                }
-            }
-            return wait_until_reachable(&self.mqtt, BROKER_START_TIMEOUT)
-                .await
-                .with_context(|| {
-                    format!(
-                        "{} does not accept connections from thin-edge.io's clients. See its logs: journalctl -u {}",
-                        target.service(),
-                        target.service()
-                    )
-                });
-        }
-
-        // 0. tedge-broker serves the port the clients connect to, taking over
-        //    mosquitto's listener for them if needed. Before anything stops.
-        if target == BrokerName::TedgeBroker {
-            take_over_client_port(config).await?;
+            return self.use_again(config, listener).await;
         }
 
         // 1. The retained messages of the current broker
+        let running = manager
+            .is_service_running(SystemService::new(current))
+            .await;
         let retained = match read_retained(&self.mqtt, self.timeout).await {
             Ok(retained) => retained,
+            Err(err) if !matches!(running, Ok(false)) => {
+                return Err(err.context(format!(
+                "Nothing was changed: the retained messages of {current} would be lost, as they \
+                    cannot be read. To switch without them, stop {current} first"
+            )))
+            }
             Err(err) => {
-                eprintln!(
-                    "Warning: could not read the retained messages of {current}, so none are carried over: {err:#}"
-                );
+                say(format!(
+                    "Warning: {current} is not running, so its retained messages are not carried over: {err:#}"
+                ));
                 Vec::new()
             }
         };
         save_retained(&self.backup, &retained).await?;
-        eprintln!(
+        say(format!(
             "Saved {} retained messages of {current} to {}",
             retained.len(),
             self.backup
-        );
+        ));
 
-        // 2. The services, switched back if the clients cannot reach the new broker
-        switch_services(manager, previous, target).await?;
-        if let Err(err) = wait_until_reachable(&self.mqtt, BROKER_START_TIMEOUT).await {
-            eprintln!(
-                "{} does not accept connections from thin-edge.io's clients ({}:{}); \
-                switching back to {}",
-                target.service(),
-                self.mqtt.host,
-                self.mqtt.port,
-                previous.service()
-            );
-            let _ = switch_services(manager, target, previous).await;
-            return Err(err.context(format!(
-                "{} is still the MQTT broker. See the logs of {}: journalctl -u {}",
-                previous.service(),
-                target.service(),
-                target.service()
-            )));
+        // 2. The settings, the services and the retained messages: all of it, or the
+        //    device is as before. Ctrl-C, or a terminal that goes away, must not leave it
+        //    without a broker: these signals are ignored from here on.
+        for signal in [
+            SignalKind::interrupt(),
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+        ] {
+            let _ = tokio::signal::unix::signal(signal);
         }
-        eprintln!("{} is now the MQTT broker", target.service());
+        let result = match &listener {
+            Some(plan) => apply_listener(config, plan).await,
+            None => Ok(()),
+        };
+        if let Err(err) = result {
+            self.restore_listener(config).await;
+            return Err(err.context(format!("{current} is still the MQTT broker")));
+        }
+        if let Err(err) = self.switch(&retained).await {
+            say(format!("Error: {err:#}"));
+            if listener.is_some() {
+                self.restore_listener(config).await;
+            }
+            return Err(err.context(self.switch_back(&retained).await));
+        }
+        say(format!(
+            "{} is now the MQTT broker, with {} retained messages",
+            target.service(),
+            retained.len()
+        ));
 
-        // 3. The retained messages, on the new broker
-        publish_retained(&self.mqtt, &retained)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to publish the retained messages on {}. They are saved in {}: \
-                    publish them with `tedge broker restore-retained {}`",
-                    target.service(),
-                    self.backup,
-                    self.backup
-                )
-            })?;
-        eprintln!(
-            "Published the {} retained messages on {}",
-            retained.len(),
-            target.service()
-        );
-
-        // 4. The clients, so that they reconnect and subscribe on the new broker
+        // 3. The clients, so that they reconnect and subscribe on the new broker
         restart_clients(manager, config).await;
         Ok(())
     }
+
+    /// What to change so that tedge-broker serves the clients: see [listener::check_client_port].
+    /// Fails if clients could then do more than with mosquitto.
+    fn plan_listener(
+        &self,
+        config: &TEdgeConfig,
+    ) -> anyhow::Result<Option<listener::ImportedListener>> {
+        let files = access::read_files(&self.mosquitto_conf, config.root_dir())?;
+        let current = listener::current_listener(config);
+        if let Some(file) = config.broker.config_file.or_none() {
+            // The listeners and the users are those of the file: the choice of its author
+            let lost = access::lost_restrictions(&files, &listener::served(config, &current));
+            if !lost.is_empty() {
+                say(format!(
+                    "Warning: mosquitto restricts access with the settings below. Check that {file} \
+                    (broker.config_file) does too:\n{}",
+                    lines(&lost)
+                ));
+            }
+            return Ok(None);
+        }
+        let dir = managed_dir(config);
+        let listeners = listener::mosquitto_listeners(&files);
+        let plan = match listener::check_client_port(config, &listeners, &dir)
+            .context("tedge-broker would not serve thin-edge.io's MQTT clients")?
+        {
+            listener::ClientPort::Served => None,
+            listener::ClientPort::Import(listener) => {
+                say(format!(
+                    "Serving mosquitto's listener on port {} ({}) from tedge.toml, with copies of its files in {dir}",
+                    listener.port, listener.file
+                ));
+                Some(listener::import_plan(&listener, &dir))
+            }
+        };
+        let served = listener::served(config, plan.as_ref().map_or(&current, |p| &p.settings));
+        let lost = access::lost_restrictions(&files, &served);
+        if !lost.is_empty() {
+            let refuse = !self.allow_wider_access && lost.iter().any(|l| !l.asked_for);
+            let lost = format!(
+                "Clients could do more with tedge-broker than with mosquitto, which restricts them with:\n{}",
+                lines(&lost)
+            );
+            if refuse {
+                bail!("{lost}\nNothing was changed. To go on regardless: --allow-wider-access");
+            }
+            say(format!("Warning: {lost}"));
+        }
+        for line in access::dropped_listeners(&files, &served) {
+            say(format!(
+                "Warning: tedge-broker does not serve this listener of mosquitto: {line}"
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// For the broker in use already: mosquitto's configuration may have changed
+    /// since the switch, as on a device where tedge-broker replaced mosquitto under
+    /// its name
+    async fn use_again(
+        &self,
+        config: &TEdgeConfig,
+        listener: Option<listener::ImportedListener>,
+    ) -> anyhow::Result<()> {
+        let manager = &*self.service_manager;
+        let name = self.broker.service();
+        let service = SystemService::new(name);
+        let running = manager.is_service_running(service).await?;
+        if running && listener.is_none() {
+            say(format!("{name} is already the MQTT broker"));
+            return Ok(());
+        }
+        let start = async {
+            if let Some(plan) = &listener {
+                apply_listener(config, plan).await?;
+            }
+            if running {
+                say(format!("Restarting {name}"));
+                manager.restart_service(service).await?;
+            } else {
+                say(format!("Starting {name}"));
+                manager.enable_service(service).await?;
+                manager.start_service(service).await?;
+            }
+            wait_until_reachable(&self.mqtt, self.start_timeout).await
+        };
+        let result = start.await;
+        if result.is_err() && listener.is_some() {
+            self.restore_listener(config).await;
+            if running {
+                manager.restart_service(service).await?;
+            }
+        }
+        result.with_context(|| not_serving(name))
+    }
+
+    /// Stops the previous broker, starts the new one, and publishes the retained
+    /// messages on it. Which of them starts at boot changes last.
+    async fn switch(&self, retained: &[RetainedMessage]) -> anyhow::Result<()> {
+        let manager = &*self.service_manager;
+        let (target, previous) = (self.broker.service(), self.broker.other().service());
+        let target_service = SystemService::new(target);
+        let previous_service = SystemService::new(previous);
+        if is_service_in_use(manager, previous_service).await {
+            say(format!("Stopping {previous}"));
+            let stopped = manager.stop_service(previous_service).await;
+            // Some init systems fail to stop a service that is not running
+            if !matches!(
+                manager.is_service_running(previous_service).await,
+                Ok(false)
+            ) {
+                stopped.with_context(|| format!("Failed to stop {previous}"))?;
+            }
+        }
+        // Otherwise the new broker cannot start, and the other one would pass for it
+        wait_until_free(&self.mqtt).await?;
+        say(format!("Starting {target}"));
+        manager
+            .start_service(target_service)
+            .await
+            .with_context(|| format!("Failed to start {target}"))?;
+        wait_until_reachable(&self.mqtt, self.start_timeout)
+            .await
+            .with_context(|| not_serving(target))?;
+        publish_retained(&self.mqtt, retained)
+            .await
+            .with_context(|| format!("Failed to publish the retained messages on {target}"))?;
+
+        manager
+            .enable_service(target_service)
+            .await
+            .with_context(|| format!("Failed to enable {target}"))?;
+        if let Err(err) = manager.disable_service(previous_service).await {
+            // rc-update of OpenRC fails for a service that is not enabled
+            match manager.is_service_enabled(previous_service).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(err).with_context(|| format!("Failed to disable {previous}"))
+                }
+                Err(_) => say(format!(
+                    "Warning: failed to disable {previous}: {err}. Make sure that it does not start at boot"
+                )),
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the previous broker the one of the device again, with the retained
+    /// messages, after [Self::switch] failed. Says how it went.
+    async fn switch_back(&self, retained: &[RetainedMessage]) -> String {
+        let manager = &*self.service_manager;
+        let (target, previous) = (self.broker.service(), self.broker.other().service());
+        let target_service = SystemService::new(target);
+        let previous_service = SystemService::new(previous);
+        say(format!("Switching back to {previous}"));
+        // A failure here does not matter: what counts is that the previous broker works
+        let _ = manager.stop_service(target_service).await;
+        let _ = manager.disable_service(target_service).await;
+        let _ = manager.enable_service(previous_service).await;
+        let start = async {
+            // Nor is a failure to start one that never stopped
+            let started = manager.start_service(previous_service).await;
+            if !matches!(manager.is_service_running(previous_service).await, Ok(true)) {
+                started?;
+            }
+            wait_until_reachable(&self.mqtt, self.start_timeout).await?;
+            // It may keep them in memory only
+            publish_retained(&self.mqtt, retained).await
+        };
+        let backup = &self.backup;
+        match start.await {
+            Ok(()) => format!(
+                "{previous} is the MQTT broker again, with its {} retained messages (also saved in {backup})",
+                retained.len()
+            ),
+            Err(err) => format!(
+                "Switching back to {previous} failed too ({err:#}). Start it, then publish its retained messages with: \
+                tedge broker restore-retained {backup}"
+            ),
+        }
+    }
+
+    /// Sets broker.mqtt.listener.* in tedge.toml as they were in `config`
+    async fn restore_listener(&self, config: &TEdgeConfig) {
+        if let Err(err) = set_listener(config, &listener::current_listener(config)).await {
+            say(format!(
+                "Warning: could not restore broker.mqtt.listener.* in tedge.toml: {err:#}"
+            ));
+        }
+    }
 }
 
-/// The longest time a broker may take to accept connections after it was started
-const BROKER_START_TIMEOUT: Duration = Duration::from_secs(20);
+fn not_serving(broker: &str) -> String {
+    format!(
+        "{broker} does not accept connections from thin-edge.io's clients (see its logs: journalctl -u {broker})"
+    )
+}
 
-/// Makes tedge-broker serve the port thin-edge.io's clients connect to: as it is,
-/// or by taking over mosquitto's listener on that port, from copies of its
-/// certificate, key and password file that the user of system.toml can read.
-/// Fails, with what to set, if neither works. Whether tedge.toml was changed.
-async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<bool> {
-    let config_dir = config.root_dir().to_owned();
-    let dir = config_dir.join("device-local-certs").join("tedge-broker");
-    let mosquitto = listener::read_mosquitto_listeners(&config_dir);
-    let listener = match listener::check_client_port(config, &mosquitto, &dir)
-        .context("tedge-broker would not serve thin-edge.io's MQTT clients")?
-    {
-        listener::ClientPort::Served => return Ok(false),
-        listener::ClientPort::Import(listener) => listener,
-    };
-    let plan = listener::import_plan(&listener, &dir);
-    eprintln!(
-        "Serving mosquitto's listener on port {} ({}) from tedge.toml, with copies of its files in {dir}",
-        listener.port, listener.file
-    );
-    let system = tedge_config::SystemConfig::try_new(&config_dir)
+fn lines(lost: &[access::Lost]) -> String {
+    let lines: Vec<_> = lost.iter().map(ToString::to_string).collect();
+    lines.join("\n")
+}
+
+/// Where the files of a listener taken over from mosquitto are copied to
+fn managed_dir(config: &TEdgeConfig) -> Utf8PathBuf {
+    let dir = config.root_dir().join("device-local-certs");
+    dir.join("tedge-broker")
+}
+
+/// Takes over a listener of mosquitto: copies its certificate, key and password file,
+/// readable by the user of system.toml, and sets broker.mqtt.listener.* in tedge.toml
+async fn apply_listener(
+    config: &TEdgeConfig,
+    plan: &listener::ImportedListener,
+) -> anyhow::Result<()> {
+    let config_dir = config.root_dir();
+    let system = tedge_config::SystemConfig::try_new(config_dir)
         .with_context(|| format!("reading the user and group in {config_dir}/system.toml"))?;
     let owner = match (
         nix::unistd::User::from_name(&system.user)?,
@@ -405,17 +586,30 @@ async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<bool> {
             system.group
         ),
     };
-    listener::copy_listener_files(&plan, &dir, owner)
+    listener::copy_listener_files(plan, &managed_dir(config), owner)
         .context("copying the files of mosquitto's listener (run as root)")?;
-    let settings = plan
-        .settings
+    set_listener(config, &plan.settings).await?;
+    for (key, value) in &plan.settings {
+        if let Some(value) = value {
+            say(format!("  {key} = {value}"));
+        }
+    }
+    Ok(())
+}
+
+/// Sets broker.mqtt.listener.* in tedge.toml
+async fn set_listener(
+    config: &TEdgeConfig,
+    settings: &listener::ListenerSettings,
+) -> anyhow::Result<()> {
+    let settings = settings
         .iter()
         .map(|(key, value)| {
             let key: tedge_config::tedge_toml::WritableKey = key.parse()?;
             anyhow::Ok((key, value.clone()))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    TEdgeConfig::load(&config_dir)
+    TEdgeConfig::load(config.root_dir())
         .await?
         .update_toml(&|dto, _| {
             for (key, value) in &settings {
@@ -427,12 +621,23 @@ async fn take_over_client_port(config: &TEdgeConfig) -> anyhow::Result<bool> {
             Ok(())
         })
         .await?;
-    for (key, value) in &plan.settings {
-        if let Some(value) = value {
-            eprintln!("  {key} = {value}");
+    Ok(())
+}
+
+/// Waits until nothing serves the clients' port anymore
+async fn wait_until_free(mqtt: &MqttTarget) -> anyhow::Result<()> {
+    for _ in 0..50 {
+        let connect = tokio::net::TcpStream::connect((mqtt.host.as_str(), mqtt.port));
+        match tokio::time::timeout(Duration::from_secs(1), connect).await {
+            Ok(Ok(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => return Ok(()),
         }
     }
-    Ok(true)
+    bail!(
+        "Another MQTT broker, which is not one of the services of this device, serves {}:{} (mqtt.client.*)",
+        mqtt.host,
+        mqtt.port
+    )
 }
 
 /// Waits until the broker accepts a connection, as thin-edge.io's clients connect
@@ -468,46 +673,6 @@ async fn check_can_use(
     Ok(())
 }
 
-/// Stops and disables the previous broker, and enables and starts the new one.
-/// If the new one fails to start, the previous one is started again.
-async fn switch_services(
-    manager: &dyn SystemServiceManager,
-    previous: BrokerName,
-    target: BrokerName,
-) -> anyhow::Result<()> {
-    let previous_service = SystemService::new(previous.service());
-    let target_service = SystemService::new(target.service());
-    let previous_was_in_use = is_service_in_use(manager, previous_service).await;
-    if previous_was_in_use {
-        eprintln!("Stopping {}", previous.service());
-        manager.stop_service(previous_service).await?;
-        manager.disable_service(previous_service).await?;
-    }
-    eprintln!("Starting {}", target.service());
-    let started = async {
-        manager.enable_service(target_service).await?;
-        manager.start_service(target_service).await
-    }
-    .await;
-    if let Err(err) = started {
-        if previous_was_in_use {
-            eprintln!(
-                "{} failed to start; starting {} again",
-                target.service(),
-                previous.service()
-            );
-            let _ = manager.disable_service(target_service).await;
-            let _ = manager.stop_service(target_service).await;
-            let _ = manager.enable_service(previous_service).await;
-            let _ = manager.start_service(previous_service).await;
-        }
-        return Err(
-            anyhow::Error::new(err).context(format!("Failed to start {}", target.service()))
-        );
-    }
-    Ok(())
-}
-
 /// Restarts the running thin-edge.io services that use the broker
 async fn restart_clients(manager: &dyn SystemServiceManager, config: &TEdgeConfig) {
     let mut services: Vec<SystemService<'_>> = Vec::new();
@@ -536,9 +701,9 @@ async fn restart_clients(manager: &dyn SystemServiceManager, config: &TEdgeConfi
     }
     for service in services {
         if matches!(manager.is_service_running(service).await, Ok(true)) {
-            eprintln!("Restarting {service}");
+            say(format!("Restarting {service}"));
             if let Err(err) = manager.restart_service(service).await {
-                eprintln!("Warning: failed to restart {service}: {err}");
+                say(format!("Warning: failed to restart {service}: {err}"));
             }
         }
     }
@@ -632,6 +797,8 @@ async fn read_retained(
     Ok(retained.into_values().collect())
 }
 
+/// Publishes retained messages, and checks that the broker has them: it may refuse some,
+/// for example for lack of permissions, which an MQTT client is not told
 async fn publish_retained(mqtt: &MqttTarget, messages: &[RetainedMessage]) -> anyhow::Result<()> {
     if messages.is_empty() {
         return Ok(());
@@ -646,12 +813,32 @@ async fn publish_retained(mqtt: &MqttTarget, messages: &[RetainedMessage]) -> an
         .with_connection_timeout(Some(Duration::from_secs(30)));
     let mut connection = mqtt_channel::Connection::new(&config)
         .await
-        .context("connecting to the new broker")?;
-    for message in mqtt_messages {
-        connection.published.send(message).await?;
+        .context("connecting to the broker")?;
+    let publish = async {
+        for message in mqtt_messages {
+            connection.published.send(message).await?;
+        }
+        // Waits until every message is acknowledged (QoS 1 and 2) or sent (QoS 0)
+        connection.close().await;
+        anyhow::Ok(())
+    };
+    let timeout = Duration::from_secs(60);
+    tokio::time::timeout(timeout, publish)
+        .await
+        .context("the broker does not acknowledge the messages")??;
+
+    let kept = read_retained(mqtt, timeout).await?;
+    let is_missing =
+        |m: &&RetainedMessage| !m.payload.is_empty() && !kept.iter().any(|k| k.topic == m.topic);
+    let mut missing = messages.iter().filter(is_missing);
+    if let Some(first) = missing.next() {
+        bail!(
+            "the broker did not keep {} of the {} messages, such as the one on {}",
+            1 + missing.count(),
+            messages.len(),
+            first.topic
+        );
     }
-    // Waits until every message is acknowledged (QoS 1 and 2) or sent (QoS 0)
-    connection.close().await;
     Ok(())
 }
 
@@ -666,7 +853,16 @@ async fn save_retained(path: &Utf8Path, messages: &[RetainedMessage]) -> anyhow:
             .await
             .with_context(|| format!("creating {dir}"))?;
     }
-    tokio::fs::write(path, text)
+    // Only for its owner, as messages may be secret
+    let write = async {
+        use tokio::io::AsyncWriteExt;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options.open(path).await?;
+        file.write_all(text.as_bytes()).await?;
+        file.sync_all().await
+    };
+    write
         .await
         .with_context(|| format!("saving the retained messages to {path}"))
 }
@@ -708,7 +904,10 @@ impl Command for RestoreRetainedCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::common::test_service_manager::RecordingServiceManager;
+    use std::os::unix::process::ExitStatusExt;
+    use tedge_system_services::ServiceCommandOutcome;
+    use tedge_system_services::SystemServiceError;
+    use test_case::test_case;
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -810,30 +1009,301 @@ mod tests {
         assert!(read_retained(&mqtt, Duration::from_secs(2)).await.is_err());
     }
 
-    #[tokio::test]
-    async fn switching_stops_the_previous_broker_and_starts_the_new_one() {
-        let manager = RecordingServiceManager::with_active(&["mosquitto"]);
-        switch_services(&manager, BrokerName::Mosquitto, BrokerName::TedgeBroker)
-            .await
-            .unwrap();
-        assert_eq!(
-            manager.actions(),
-            [
-                "stop mosquitto",
-                "disable mosquitto",
-                "enable tedge-broker",
-                "start tedge-broker"
-            ]
-        );
+    /// A device whose services are real brokers on one port, which keep nothing when
+    /// they stop, and where some actions fail
+    struct Device {
+        mqtt: MqttTarget,
+        fail: Vec<&'static str>,
+        running: std::sync::Mutex<Vec<(String, tedge_broker::RunningBroker)>>,
+        enabled: std::sync::Mutex<Vec<String>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl std::fmt::Debug for Device {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Device")
+        }
+    }
+
+    impl Device {
+        /// One with mosquitto, that has a retained message
+        async fn with_mosquitto(fail: &[&'static str]) -> Arc<Device> {
+            let device = Arc::new(Device {
+                mqtt: MqttTarget {
+                    host: "127.0.0.1".into(),
+                    port: free_port(),
+                    auth: Default::default(),
+                },
+                fail: fail.to_vec(),
+                running: Default::default(),
+                enabled: std::sync::Mutex::new(vec!["mosquitto".into()]),
+                dir: tempfile::tempdir().unwrap(),
+            });
+            let toml = format!(
+                "mqtt.bind.port = {0}\nmqtt.client.port = {0}\n",
+                device.mqtt.port
+            );
+            std::fs::write(device.path().join("tedge.toml"), toml).unwrap();
+            device.start("mosquitto", "").await;
+            publish_retained(&device.mqtt, &state()).await.unwrap();
+            device
+        }
+
+        fn path(&self) -> &Utf8Path {
+            Utf8Path::from_path(self.dir.path()).unwrap()
+        }
+
+        async fn start(&self, name: &str, more: &str) -> bool {
+            let conf = self.path().join(format!("{name}.broker"));
+            let text = format!(
+                "listen: 127.0.0.1:0\nmqtt {{ listen: 127.0.0.1:{} }}\n{more}",
+                self.mqtt.port
+            );
+            std::fs::write(&conf, text).unwrap();
+            let config = tedge_broker::Config::from_file(&conf).await.unwrap();
+            let Ok(broker) = tedge_broker::start(config).await else {
+                return false;
+            };
+            self.running.lock().unwrap().push((name.into(), broker));
+            true
+        }
+
+        async fn stop(&self, name: &str) {
+            let mut stopped = Vec::new();
+            {
+                let mut running = self.running.lock().unwrap();
+                while let Some(n) = running.iter().position(|(r, _)| r == name) {
+                    stopped.push(running.remove(n));
+                }
+            }
+            for (_, broker) in stopped {
+                broker.stop().await.unwrap();
+            }
+        }
+
+        fn running(&self) -> Vec<String> {
+            let running = self.running.lock().unwrap();
+            running.iter().map(|(name, _)| name.clone()).collect()
+        }
+
+        fn enabled(&self) -> Vec<String> {
+            self.enabled.lock().unwrap().clone()
+        }
+
+        async fn use_broker(self: &Arc<Self>, broker: BrokerName) -> anyhow::Result<()> {
+            self.use_with(broker, |_| ()).await
+        }
+
+        async fn use_with(
+            self: &Arc<Self>,
+            broker: BrokerName,
+            change: impl Fn(&mut BrokerUseCmd),
+        ) -> anyhow::Result<()> {
+            let config = TEdgeConfig::load(self.path()).await?;
+            let mut cmd = BrokerUseCmd {
+                service_manager: self.clone(),
+                mqtt: self.mqtt.clone(),
+                broker,
+                backup: self.path().join("backup"),
+                timeout: Duration::from_secs(10),
+                start_timeout: Duration::from_secs(2),
+                allow_wider_access: false,
+                mosquitto_conf: self.path().join("mosquitto.conf"),
+            };
+            change(&mut cmd);
+            cmd.run(&config).await
+        }
+
+        async fn assert_on(&self, broker: &str) {
+            assert_eq!(self.running(), [broker]);
+            assert_eq!(self.enabled(), [broker]);
+            let kept = read_retained(&self.mqtt, Duration::from_secs(10)).await;
+            assert_eq!(kept.unwrap(), state());
+        }
+    }
+
+    fn state() -> Vec<RetainedMessage> {
+        vec![message(
+            "te/device/child1//",
+            br#"{"@type":"child-device"}"#,
+            1,
+        )]
+    }
+
+    #[async_trait::async_trait]
+    impl SystemServiceManager for Device {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        async fn check_operational(&self) -> Result<(), SystemServiceError> {
+            Ok(())
+        }
+
+        fn action_command(
+            &self,
+            _: &str,
+            _: SystemService<'_>,
+        ) -> Result<tedge_system_services::ExecCommand, SystemServiceError> {
+            unimplemented!()
+        }
+
+        async fn run_action(
+            &self,
+            action: &str,
+            service: SystemService<'_>,
+        ) -> Result<ServiceCommandOutcome, SystemServiceError> {
+            let service_command = format!("{action} {service}");
+            let name = service.to_string();
+            let fails = |how: &str| {
+                self.fail
+                    .contains(&format!("{service_command}{how}").as_str())
+            };
+            let mut ok = !fails("");
+            if ok {
+                match action {
+                    "start" if fails(": not serving") => (),
+                    "start" if fails(": refusing messages") => {
+                        let more = "authorization { users: [ { user: u, password: p, \
+                            permissions: { publish: { deny: \"te.>\" } } } ] }\nno_auth_user: u\n";
+                        ok = self.start(&name, more).await;
+                    }
+                    "start" => ok = self.start(&name, "").await,
+                    "stop" => self.stop(&name).await,
+                    "enable" => self.enabled.lock().unwrap().push(name),
+                    "disable" => self.enabled.lock().unwrap().retain(|e| *e != name),
+                    _ => (),
+                }
+            }
+            let mut enabled = self.enabled.lock().unwrap();
+            enabled.sort();
+            enabled.dedup();
+            Ok(ServiceCommandOutcome {
+                service_command,
+                status: std::process::ExitStatus::from_raw(if ok { 0 } else { 256 }),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn is_service_running(
+            &self,
+            service: SystemService<'_>,
+        ) -> Result<bool, SystemServiceError> {
+            Ok(self.running().contains(&service.to_string()))
+        }
+
+        async fn is_service_enabled(
+            &self,
+            service: SystemService<'_>,
+        ) -> Result<bool, SystemServiceError> {
+            Ok(self.enabled().contains(&service.to_string()))
+        }
+
+        async fn has_executable(&self, _: &str) -> bool {
+            true
+        }
     }
 
     #[tokio::test]
-    async fn a_previous_broker_that_is_not_in_use_is_left_alone() {
-        let manager = RecordingServiceManager::with_active(&[]);
-        switch_services(&manager, BrokerName::TedgeBroker, BrokerName::Mosquitto)
+    async fn a_switch_moves_the_retained_messages_and_back() {
+        let device = Device::with_mosquitto(&[]).await;
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        device.assert_on("tedge-broker").await;
+
+        // Only its owner can read the messages
+        use std::os::unix::fs::PermissionsExt;
+        let backup = device.path().join("backup");
+        let mode = std::fs::metadata(&backup).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        device.use_broker(BrokerName::Mosquitto).await.unwrap();
+        device.assert_on("mosquitto").await;
+    }
+
+    #[test_case("stop mosquitto"; "mosquitto does not stop")]
+    #[test_case("start tedge-broker"; "tedge-broker does not start")]
+    #[test_case("start tedge-broker: not serving"; "tedge-broker does not serve the port")]
+    #[test_case("start tedge-broker: refusing messages"; "tedge-broker does not take the messages")]
+    #[test_case("enable tedge-broker"; "tedge-broker cannot be enabled")]
+    #[test_case("disable mosquitto"; "mosquitto cannot be disabled")]
+    #[tokio::test]
+    async fn a_failed_switch_leaves_the_previous_broker_with_its_messages(step: &'static str) {
+        let device = Device::with_mosquitto(&[step]).await;
+        let err = device.use_broker(BrokerName::TedgeBroker).await;
+        let err = format!("{:#}", err.unwrap_err());
+        assert!(err.contains("mosquitto is the MQTT broker again"), "{err}");
+        assert!(err.contains("/backup"), "{err}");
+        device.assert_on("mosquitto").await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_back_says_how_to_restore_the_messages() {
+        let device = Device::with_mosquitto(&["start tedge-broker", "start mosquitto"]).await;
+        let err = device.use_broker(BrokerName::TedgeBroker).await;
+        let err = format!("{:#}", err.unwrap_err());
+        let restore = format!("tedge broker restore-retained {}/backup", device.path());
+        assert!(err.contains(&restore), "{err}");
+        assert_eq!(device.enabled(), ["mosquitto"]);
+        let saved = load_retained(&device.path().join("backup")).await;
+        assert_eq!(saved.unwrap(), state());
+    }
+
+    #[tokio::test]
+    async fn nothing_changes_when_the_retained_messages_cannot_be_read_or_saved() {
+        let device = Device::with_mosquitto(&[]).await;
+        let no_time = |cmd: &mut BrokerUseCmd| cmd.timeout = Duration::ZERO;
+        let no_dir = |cmd: &mut BrokerUseCmd| cmd.backup = "/no-such-dir/backup".into();
+        let changes: [&dyn Fn(&mut BrokerUseCmd); 2] = [&no_time, &no_dir];
+        for change in changes {
+            let result = device.use_with(BrokerName::TedgeBroker, change).await;
+            result.unwrap_err();
+            device.assert_on("mosquitto").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_restores_the_listener_in_tedge_toml() {
+        let device = Device::with_mosquitto(&["start tedge-broker"]).await;
+        // The clients use a listener of mosquitto that tedge-broker has to take over
+        let (port, bind) = (device.mqtt.port, free_port());
+        let toml = format!("mqtt.bind.port = {bind}\nmqtt.client.port = {port}\n");
+        std::fs::write(device.path().join("tedge.toml"), toml).unwrap();
+        let conf = format!("listener {port} 127.0.0.1\nallow_anonymous true\n");
+        std::fs::write(device.path().join("mosquitto.conf"), conf).unwrap();
+        let (user, group) = (whoami::username(), nix::unistd::getgid());
+        let group = nix::unistd::Group::from_gid(group).unwrap().unwrap().name;
+        let system = format!("user = {user:?}\ngroup = {group:?}\n");
+        std::fs::write(device.path().join("system.toml"), system).unwrap();
+
+        let err = device.use_broker(BrokerName::TedgeBroker).await;
+        let err = format!("{:#}", err.unwrap_err());
+        assert!(err.contains("Failed to start tedge-broker"), "{err}");
+        device.assert_on("mosquitto").await;
+        let config = TEdgeConfig::load(device.path()).await.unwrap();
+        assert!(config.broker.mqtt.listener.bind.port.or_none().is_none());
+    }
+
+    #[tokio::test]
+    async fn restrictions_of_mosquitto_that_would_be_lost_prevent_the_switch() {
+        let device = Device::with_mosquitto(&[]).await;
+        let port = device.mqtt.port;
+        let conf = format!("listener {port} 127.0.0.1\nallow_anonymous true\nacl_file /acl\n");
+        let file = device.path().join("mosquitto.conf");
+        std::fs::write(&file, conf).unwrap();
+
+        let err = device.use_broker(BrokerName::TedgeBroker).await;
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains(&format!("{file}:3: acl_file /acl")), "{err}");
+        assert!(err.contains("--allow-wider-access"), "{err}");
+        device.assert_on("mosquitto").await;
+
+        let allow = |cmd: &mut BrokerUseCmd| cmd.allow_wider_access = true;
+        device
+            .use_with(BrokerName::TedgeBroker, allow)
             .await
             .unwrap();
-        assert_eq!(manager.actions(), ["enable mosquitto", "start mosquitto"]);
+        device.assert_on("tedge-broker").await;
     }
 
     #[test]

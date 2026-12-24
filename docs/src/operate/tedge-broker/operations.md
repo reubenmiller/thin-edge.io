@@ -170,8 +170,9 @@ On init systems other than systemd, `system.toml` needs the `is_enabled` action 
 
 ### Child devices cannot connect
 
-Check the warnings of the broker at start: it does not open the external listener when its TLS settings are incomplete,
-or when `mqtt.external.bind.interface` has no address that the broker can use.
+Check the warnings of the broker at start: it does not open the external listener when its TLS settings are incomplete.
+When `mqtt.external.bind.interface` has no address yet, or the address or port cannot be used, the broker tries again,
+at least every 30 seconds, and logs `Listening for MQTT clients on` with the address once it succeeds.
 With `broker.config_file`, the external listener has to be defined in that file.
 
 ### Retained messages are missing after switching from mosquitto

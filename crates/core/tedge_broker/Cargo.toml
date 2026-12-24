@@ -64,9 +64,9 @@ tracing = { workspace = true }
 x509-parser = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# getifaddrs (mqtt.external.bind.interface), madvise (pages), statfs (the runtime directory),
-# getrlimit (the default of max_connections)
-nix = { workspace = true, features = ["fs", "mman", "net", "resource"] }
+# getifaddrs (mqtt.external.bind.interface), madvise (pages), statfs and dir (the runtime
+# directory), getrlimit (the default of max_connections)
+nix = { workspace = true, features = ["dir", "fs", "mman", "net", "resource"] }
 
 [dev-dependencies]
 futures-util = { workspace = true }

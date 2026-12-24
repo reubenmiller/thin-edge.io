@@ -118,9 +118,9 @@ do_start() {
         ulimit -n 65536 2>/dev/null ||:
 
         # For the messages of the embedded broker that are not on the disk yet
-        mkdir -p /run/tedge-broker
-        chmod 0700 /run/tedge-broker
-        chown "${DAEMON_USER}" /run/tedge-broker
+        mkdir -p /run/tedge-run-broker
+        chmod 0700 /run/tedge-run-broker
+        chown "${DAEMON_USER}" /run/tedge-run-broker
 
         start-stop-daemon --start --quiet --oknodo --background --make-pidfile --pidfile "$PIDFILE" --chuid "${DAEMON_USER}" --user "${DAEMON_USER}" \
                 --startas /bin/sh -- -c "exec $DAEMON $DAEMON_ARGS >> '$LOG_FILE' 2>&1"

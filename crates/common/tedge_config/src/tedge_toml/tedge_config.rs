@@ -1603,10 +1603,26 @@ define_tedge_config! {
 
         leaf: {
             /// A NATS server (the hub) that tedge-broker connects to as a leaf node: what local clients
-            /// publish on subjects the hub's clients subscribe to is sent there, and the other way around.
+            /// publish on subjects the hub's clients subscribe to is sent there, and the other way around
+            /// for the subjects of broker.leaf.imports.
             /// `nats://`, `tls://` or `nats-leaf://`, with an optional `user:password@` or `token@`
             #[tedge_config(example = "tls://hub.example.com:7422")]
             url: String,
+
+            /// The name that the hub knows tedge-broker by, unique per device: the hub drops the connection of a
+            /// leaf node when another one connects with its name. By default, the device id
+            #[tedge_config(example = "device01")]
+            name: String,
+
+            /// The NATS subjects that tedge-broker receives from the hub, besides the replies to requests, such as
+            /// `te.device.main.>` for the MQTT topics `te/device/main/#`. None by default
+            #[tedge_config(note = "Every device connected to the hub receives what the others publish on these subjects: with `te.>`, a command for one device runs on all of them. Use subjects of this device only, or separate the devices on the hub, with an account or permissions for each.")]
+            #[tedge_config(example = "fleet.device01.>")]
+            imports: TemplatesSet,
+
+            /// The NATS subjects that tedge-broker does not send to the hub, even if its clients subscribe to them
+            #[tedge_config(example = "c8y.>")]
+            deny_exports: TemplatesSet,
 
             /// A NATS credentials (.creds) file, holding the user JWT and nkey seed that tedge-broker
             /// authenticates to the hub with

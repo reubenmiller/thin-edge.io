@@ -38,9 +38,9 @@ if [ -n "$DAEMON_USER" ]; then
     chown "$DAEMON_USER" "$PIDFILE"
     chown "$DAEMON_USER" "/var/log/tedge.log"
     # For the messages of the embedded broker that are not on the disk yet
-    mkdir -p /run/tedge-broker
-    chmod 0700 /run/tedge-broker
-    chown "$DAEMON_USER" /run/tedge-broker
+    mkdir -p /run/tedge-run-broker
+    chmod 0700 /run/tedge-run-broker
+    chown "$DAEMON_USER" /run/tedge-run-broker
 fi
 # The embedded broker serves a connection per client
 # shellcheck disable=SC3045 # supported by dash, busybox ash and bash

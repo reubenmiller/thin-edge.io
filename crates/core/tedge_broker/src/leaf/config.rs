@@ -18,6 +18,9 @@ pub struct LeafConfig {
     /// The JetStream domain, from `jetstream { domain }`: the hub reaches
     /// this broker's JetStream API as `$JS.<domain>.API`
     pub domain: Option<String>,
+    /// The name the hubs know this broker by, from `server_name`: they keep one
+    /// connection per name. By default, one derived from the store
+    pub name: Option<String>,
     pub remotes: Vec<RemoteConfig>,
     /// Wait between attempts to (re)connect a remote
     pub reconnect: Duration,
@@ -29,6 +32,7 @@ impl Default for LeafConfig {
     fn default() -> Self {
         LeafConfig {
             domain: None,
+            name: None,
             remotes: Vec::new(),
             reconnect: DEFAULT_RECONNECT,
             ignored: Vec::new(),
@@ -44,6 +48,9 @@ pub struct RemoteConfig {
     /// A `.creds` file with the user's JWT and nkey seed
     pub credentials: Option<Utf8PathBuf>,
     pub tls: Option<RemoteTls>,
+    /// The only subjects received from the hub, besides replies and JetStream;
+    /// `None` for all, as nats-server, which has no such setting
+    pub imports: Option<Vec<String>>,
     /// Subjects not received from the hub
     pub deny_imports: Vec<String>,
     /// Subjects not sent to the hub
@@ -86,6 +93,7 @@ impl LeafConfig {
         for (key, value) in conf::parse(text)? {
             match key.as_str() {
                 "leafnodes" | "leaf" => config.read_leafnodes(&value)?,
+                "server_name" => config.name = Some(scalar(&key, &value)?.to_string()),
                 "jetstream" => {
                     if let Value::Map(entries, _) = &value {
                         for (key, value) in entries {
@@ -135,6 +143,7 @@ fn read_remote(value: &Value, ignored: &mut Vec<String>) -> anyhow::Result<Remot
         urls: Vec::new(),
         credentials: None,
         tls: None,
+        imports: None,
         deny_imports: Vec::new(),
         deny_exports: Vec::new(),
     };
@@ -352,6 +361,7 @@ mod tests {
         let config = LeafConfig::from_conf(
             r#"
             listen: 127.0.0.1:4222
+            server_name: edge
             jetstream { store_dir: "/tmp/js", domain: dev1 }
             leafnodes {
               reconnect: "5s"
@@ -373,6 +383,7 @@ mod tests {
             config,
             LeafConfig {
                 domain: Some("dev1".into()),
+                name: Some("edge".into()),
                 reconnect: Duration::from_secs(5),
                 remotes: vec![RemoteConfig {
                     urls: vec!["tls://hub1:7422".into(), "tls://hub2:7422".into()],
@@ -382,6 +393,7 @@ mod tests {
                         handshake_first: true,
                         ..RemoteTls::default()
                     }),
+                    imports: None,
                     deny_imports: vec!["secret.>".into()],
                     deny_exports: vec!["local.>".into(), "te.*.debug".into()],
                 }],

@@ -4,6 +4,7 @@
 #[cfg(unix)]
 use crate::privileges;
 use crate::*;
+use camino::Utf8Path;
 use tedge_config::cli::CommonArgs;
 use tedge_config::log_init_reloadable_for_services;
 use tedge_config::LogLevelReloadHandle;
@@ -97,19 +98,29 @@ pub const EXIT_PORT_IN_USE: i32 = 255;
 pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     // Before opening anything, so that the files it creates are the user's
     #[cfg(unix)]
-    let switched = privileges::switch_to_system_user(&opt.common.config_dir, &RUNTIME_DIR)?;
+    let switched = privileges::switch_to_system_user(
+        &opt.common.config_dir,
+        &default_runtime_dir(STANDALONE_RUNTIME_DIR),
+    )?;
     let log_reload = log_init_reloadable_for_services(
         &["tedge-broker"],
         &opt.common.log_args,
         &opt.common.config_dir,
     )?;
     #[cfg(unix)]
-    if let Some(to) = switched {
+    if let Some((to, runtime_dir)) = switched {
         tracing::info!(
             "Running as the user {} and group {} of system.toml",
             to.user,
             to.group
         );
+        if let Err(err) = runtime_dir {
+            warn!(
+                "Cannot give {} to the user {}, so messages a crash left there may be lost: {err}",
+                default_runtime_dir(STANDALONE_RUNTIME_DIR),
+                to.user
+            );
+        }
     }
 
     let overrides = Overrides {
@@ -128,7 +139,7 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         // Without a configuration file, the broker is configured by tedge.toml, as in `tedge run all`
         None => {
             let tedge_config = TEdgeConfig::load(&opt.common.config_dir).await?;
-            start_with_tedge_config(&tedge_config, &overrides).await
+            start_as(STANDALONE_RUNTIME_DIR, &tedge_config, &overrides).await
         }
     }
     .map_err(exit_if_port_in_use)?;
@@ -144,34 +155,54 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     broker.stop().await
 }
 
-/// Where systemd or, as root, the broker itself creates the runtime directory
-static RUNTIME_DIR: std::sync::LazyLock<Utf8PathBuf> = std::sync::LazyLock::new(|| {
-    systemd_runtime_dir(std::env::var("RUNTIME_DIRECTORY").ok().as_deref())
-        .unwrap_or_else(|| "/run/tedge-broker".into())
-});
+/// Names the runtime directory of tedge-broker.service, and of the broker inside
+/// `tedge run all` (tedge.service). They differ, as systemd deletes the runtime
+/// directory of a service that stops, even if another service still uses it.
+const STANDALONE_RUNTIME_DIR: &str = "tedge-broker";
+const EMBEDDED_RUNTIME_DIR: &str = "tedge-run-broker";
 
-/// The broker's directory among those of the unit's `RuntimeDirectory=`
-fn systemd_runtime_dir(directories: Option<&str>) -> Option<Utf8PathBuf> {
-    directories?
-        .split(':')
-        .map(Utf8PathBuf::from)
-        .find(|dir| dir.file_name() == Some("tedge-broker"))
+/// Where systemd, an init script or, as root, the broker itself creates the
+/// runtime directory `name`
+fn default_runtime_dir(name: &str) -> Utf8PathBuf {
+    systemd_runtime_dir(std::env::var("RUNTIME_DIRECTORY").ok().as_deref(), name)
+        .unwrap_or_else(|| Utf8Path::new("/run").join(name))
+}
+
+/// The broker's directory among those of the unit's `RuntimeDirectory=`, which
+/// has the standalone name in a tedge.service of an earlier version
+fn systemd_runtime_dir(directories: Option<&str>, name: &str) -> Option<Utf8PathBuf> {
+    let find = |name| {
+        directories?
+            .split(':')
+            .map(Utf8PathBuf::from)
+            .find(|dir| dir.file_name() == Some(name))
+    };
+    find(name).or_else(|| find(STANDALONE_RUNTIME_DIR))
 }
 
 /// The directory for records that need not reach the disk before the next
-/// sync: the unit's, or `tedge-broker` in `run.path`
-fn runtime_dir(config: &TEdgeConfig) -> Utf8PathBuf {
+/// sync: the unit's, or `name` in `run.path`
+fn runtime_dir(config: &TEdgeConfig, name: &str) -> Utf8PathBuf {
     let run = Utf8PathBuf::from(config.run.path.clone());
     if run == "/run" {
-        return RUNTIME_DIR.clone();
+        return default_runtime_dir(name);
     }
-    run.join("tedge-broker")
+    run.join(name)
+}
+
+/// Starts the broker inside `tedge run all`, as configured in tedge.toml
+pub async fn start_with_tedge_config(
+    config: &TEdgeConfig,
+    overrides: &Overrides,
+) -> anyhow::Result<RunningBroker> {
+    start_as(EMBEDDED_RUNTIME_DIR, config, overrides).await
 }
 
 /// Starts the broker as configured in tedge.toml: by `broker.config_file`, or
 /// else by the `broker.*` and `mqtt.bind.*` settings, creating the TEDGE stream.
 /// `overrides` are the settings given on the command line.
-pub async fn start_with_tedge_config(
+async fn start_as(
+    runtime_dir_name: &str,
     config: &TEdgeConfig,
     overrides: &Overrides,
 ) -> anyhow::Result<RunningBroker> {
@@ -189,14 +220,28 @@ pub async fn start_with_tedge_config(
         ),
     };
     if let Some(js) = broker_config.0.jetstream.as_mut() {
-        js.runtime_dir.get_or_insert_with(|| runtime_dir(config));
+        js.runtime_dir
+            .get_or_insert_with(|| runtime_dir(config, runtime_dir_name));
         if local {
             js.sync_interval = config.broker.state.sync_interval.interval();
         }
     }
+    let mut late_external = None;
     if local {
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
-            mqtt.external = external_mqtt(config);
+            match external_address(config) {
+                Some((_, Ok(listen))) => mqtt.external = external_mqtt(config, listen),
+                Some((port, Err(err))) => {
+                    late_external = external_mqtt(config, SocketAddr::new(mqtt.listen.ip(), port));
+                    if late_external.is_some() {
+                        warn!(
+                            "Not listening for external MQTT clients yet, until the network interface of \
+mqtt.external.bind.interface has an address: {err}"
+                        );
+                    }
+                }
+                None => {}
+            }
             mqtt.local_listener = local_listener_mqtt(config);
             mqtt.websocket = mqtt_websocket(config);
         }
@@ -253,6 +298,15 @@ or set broker.enable to false to use the other broker",
             port_in_use_hint(err, overrides)
         }
     })?;
+    if let Some(external) = late_external {
+        let bind = &config.mqtt.external.bind;
+        if let Some(interface) = bind.interface.or_none().cloned() {
+            let (address, port) = (bind.address.or_none().copied(), external.listen.port());
+            broker.serve_external_later(external, move || {
+                interface::listen_address(&interface, address, port).ok()
+            })?;
+        }
+    }
     // With a configuration file, its owner manages the streams.
     if local && config.broker.stream.enable {
         if let Err(err) = ensure_stream(config, nats_address).await {
@@ -313,35 +367,85 @@ no messages are forwarded to or from the cloud. Set mqtt.bridge.built_in to true
     }
 }
 
+/// Where to listen for clients outside the device, `mqtt.external.bind.*`: on all
+/// interfaces unless `address` is set, or on an address of the network interface
+/// `interface` (which has to be `address` when that is set), as mosquitto's
+/// bind_interface. The port, and an error while the interface has no such address.
+fn external_address(
+    config: &TEdgeConfig,
+) -> Option<(u16, Result<SocketAddr, interface::InterfaceError>)> {
+    let bind = &config.mqtt.external.bind;
+    let port = *bind.port.or_none()?;
+    let address = bind.address.or_none().copied();
+    let listen = match bind.interface.or_none() {
+        Some(interface) => interface::listen_address(interface, address, port),
+        None => Ok(SocketAddr::new(
+            address.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            port,
+        )),
+    };
+    Some((port, listen))
+}
+
+/// How long to wait before looking for an address of a network interface again:
+/// it may take a moment at boot, or come with a device plugged in days later
+const INTERFACE_RETRY: std::ops::RangeInclusive<std::time::Duration> =
+    std::time::Duration::from_secs(1)..=std::time::Duration::from_secs(30);
+
+impl RunningBroker {
+    /// Listens for external clients once the network interface has an address
+    fn serve_external_later(
+        &mut self,
+        external: config::ExternalMqttConfig,
+        address: impl Fn() -> Option<SocketAddr> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let Some((mqtt, tasks)) = &mut self.mqtt else {
+            return Ok(());
+        };
+        // Now, so that a mistake is reported when the broker starts, as usual
+        let what = "external MQTT clients (mqtt.external.*)";
+        let tls = external.tls.as_ref().map(security::Tls::load).transpose();
+        let tls = tls.with_context(|| format!("Invalid TLS configuration for {what}"))?;
+        let accounts = auth::account::Accounts::new(&self.broker.config)?;
+        let scope = security::Scope::MqttOwn;
+        let auth = security::Authenticator::new(None, None, false, &accounts, scope)?;
+        let (mqtt, shutdown) = (mqtt.clone(), self.shutdown.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut wait = *INTERFACE_RETRY.start();
+            let mut failure = String::new();
+            let listener = loop {
+                if let Some(address) = address() {
+                    match TcpListener::bind(address).await {
+                        Ok(listener) => break listener,
+                        Err(err) => {
+                            let err = format!("Failed to listen for {what} on {address}: {err}");
+                            if err != failure {
+                                warn!("{err}");
+                                failure = err;
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                wait = (wait * 2).min(*INTERFACE_RETRY.end());
+            };
+            mqtt.serve_external(listener, tls, auth, shutdown).await
+        }));
+        Ok(())
+    }
+}
+
 /// The listener for clients outside the device, such as child devices, as
-/// mosquitto serves it from `mqtt.external.*`: on all interfaces unless
-/// `mqtt.external.bind.address` is set, or on an address of the network interface
-/// `mqtt.external.bind.interface` (which has to be `mqtt.external.bind.address` when set), over TLS with `cert_file` and
+/// mosquitto serves it from `mqtt.external.*`: over TLS with `cert_file` and
 /// `key_file`, and only for clients with a certificate signed by a CA in
 /// `ca_path` when it is set. `None`, with a warning, for settings mosquitto
 /// would apply but tedge-broker cannot.
-fn external_mqtt(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
+fn external_mqtt(config: &TEdgeConfig, listen: SocketAddr) -> Option<config::ExternalMqttConfig> {
     let external = &config.mqtt.external;
-    let port = *external.bind.port.or_none()?;
-    let address = external.bind.address.or_none().copied();
-    let listen = match external.bind.interface.or_none() {
-        // As mosquitto's bind_interface: an address of the interface, which has
-        // to be mqtt.external.bind.address when that is set
-        Some(interface) => match interface::listen_address(interface, address, port) {
-            Ok(listen) => listen,
-            Err(err) => {
-                warn!(
-                    "Not listening for external MQTT clients on port {port} of the network interface \
-{interface} (mqtt.external.bind.interface): {err}"
-                );
-                return None;
-            }
-        },
-        None => SocketAddr::new(
-            address.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()),
-            port,
-        ),
-    };
+    let port = external.bind.port.or_none()?;
     let ca_file = external
         .ca_path
         .or_none()
@@ -568,6 +672,30 @@ fn leaf_from_tedge_config(config: &TEdgeConfig) -> anyhow::Result<leaf::LeafConf
     let Some(url) = settings.url.or_none() else {
         return Ok(leaf);
     };
+    // The hub keeps one connection per name
+    leaf.name = match settings.name.or_none() {
+        Some(name) if name.is_empty() || name.contains(char::is_whitespace) => {
+            anyhow::bail!("broker.leaf.name must be a name without spaces, not {name:?}")
+        }
+        Some(name) => Some(name.clone()),
+        None => config
+            .device_id(None::<tedge_config::tedge_toml::Cloud>)
+            .ok()
+            .filter(|id| !id.contains(char::is_whitespace)),
+    };
+    let subjects = |key: &str, list: Option<&tedge_config::models::TemplatesSet>| {
+        let list = list.map(|l| l.0.clone()).unwrap_or_default();
+        for subject in &list {
+            if !protocol::is_valid_subscribe_subject(subject.as_bytes())
+                || subject.contains(['/', '#', '+'])
+            {
+                anyhow::bail!("{key}: {subject:?} is not a NATS subject such as te.device.main.>");
+            }
+        }
+        anyhow::Ok(list)
+    };
+    let imports = subjects("broker.leaf.imports", settings.imports.or_none())?;
+    let deny_exports = subjects("broker.leaf.deny_exports", settings.deny_exports.or_none())?;
     let parsed = leaf::config::RemoteUrl::parse(url).context("broker.leaf.url")?;
     let tls_settings = &settings.tls;
     let ca_file = tls_settings
@@ -601,8 +729,11 @@ fn leaf_from_tedge_config(config: &TEdgeConfig) -> anyhow::Result<leaf::LeafConf
             .or_none()
             .map(|p| Utf8PathBuf::from(p.clone())),
         tls,
+        // Unlike nats-server: what the hub's other leaf nodes publish, such as the
+        // commands and cloud messages of other devices, is not for this device
+        imports: Some(imports),
         deny_imports: Vec::new(),
-        deny_exports: Vec::new(),
+        deny_exports,
     });
     Ok(leaf)
 }
@@ -704,22 +835,56 @@ mod tests {
 
     #[test]
     fn the_runtime_directory_is_the_one_of_the_unit() {
-        for (env, want) in [
-            (None, None),
-            (Some("/run/tedge-agent"), None),
+        use EMBEDDED_RUNTIME_DIR as EMBEDDED;
+        use STANDALONE_RUNTIME_DIR as STANDALONE;
+        for (env, name, want) in [
+            (None, STANDALONE, None),
+            (Some("/run/tedge-agent"), EMBEDDED, None),
+            (
+                Some("/run/tedge-agent:/run/tedge-run-broker"),
+                EMBEDDED,
+                Some("/run/tedge-run-broker"),
+            ),
+            // tedge.service of an earlier version
             (
                 Some("/run/tedge-agent:/run/tedge-broker"),
+                EMBEDDED,
                 Some("/run/tedge-broker"),
             ),
             (
                 Some("/run/user/0/tedge-broker"),
+                STANDALONE,
                 Some("/run/user/0/tedge-broker"),
             ),
         ] {
-            assert_eq!(systemd_runtime_dir(env), want.map(Utf8PathBuf::from));
+            assert_eq!(systemd_runtime_dir(env, name), want.map(Utf8PathBuf::from));
         }
         let config = TEdgeConfig::load_toml_str("run.path = \"/tmp/run\"");
-        assert_eq!(runtime_dir(&config), "/tmp/run/tedge-broker");
+        assert_eq!(runtime_dir(&config, STANDALONE), "/tmp/run/tedge-broker");
+        assert_eq!(runtime_dir(&config, EMBEDDED), "/tmp/run/tedge-run-broker");
+    }
+
+    /// systemd deletes the `RuntimeDirectory=` of a unit that stops
+    #[test]
+    fn no_other_unit_has_the_runtime_directory_of_the_broker() {
+        let units =
+            Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../configuration/init/systemd");
+        let mut owners = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for unit in std::fs::read_dir(units).unwrap() {
+            let unit = unit.unwrap();
+            let text = std::fs::read_to_string(unit.path()).unwrap_or_default();
+            for dirs in text
+                .lines()
+                .filter_map(|l| l.strip_prefix("RuntimeDirectory="))
+            {
+                for dir in dirs.split_whitespace() {
+                    let unit = unit.file_name().into_string().unwrap();
+                    owners.entry(dir.into()).or_default().push(unit);
+                }
+            }
+        }
+        assert_eq!(owners[STANDALONE_RUNTIME_DIR], ["tedge-broker.service"]);
+        assert_eq!(owners[EMBEDDED_RUNTIME_DIR], ["tedge.service"]);
     }
 
     #[test]
@@ -1181,11 +1346,77 @@ mod tests {
         );
     }
 
+    /// The external listener opened when the broker starts
+    fn external_listener(config: &TEdgeConfig) -> Option<config::ExternalMqttConfig> {
+        external_mqtt(config, external_address(config)?.1.ok()?)
+    }
+
+    #[tokio::test]
+    async fn the_external_listener_is_opened_once_its_interface_has_an_address() {
+        let state = tempfile::tempdir().unwrap();
+        let external = SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let config = tedge_config(state.path(), free_port(), free_port());
+        let mut broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_up = up.clone();
+        let listener = config::ExternalMqttConfig {
+            listen: external,
+            tls: None,
+            auth: None,
+        };
+        broker
+            .serve_external_later(listener, move || {
+                is_up
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then_some(external)
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(tokio::net::TcpStream::connect(external).await.is_err());
+
+        up.store(true, std::sync::atomic::Ordering::Relaxed);
+        let connected = async {
+            while tokio::net::TcpStream::connect(external).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), connected)
+            .await
+            .expect("the listener is opened");
+        broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_waits_for_an_interface_starts_and_stops() {
+        let state = tempfile::tempdir().unwrap();
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = false\n\
+             mqtt.bind.port = {}\n\
+             mqtt.external.bind.port = {}\n\
+             mqtt.external.bind.interface = \"no-such-interface0\"\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+            free_port(),
+        ));
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        let tasks = broker.mqtt.as_ref().unwrap().1.len();
+        assert_eq!(tasks, 2, "the main listener, and the one that waits");
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), broker.stop());
+        stopped.await.expect("it does not wait forever").unwrap();
+    }
+
     #[test]
     fn the_external_listener_is_served_as_mosquitto_serves_it() {
         let config = TEdgeConfig::load_toml_str("mqtt.external.bind.port = 8883");
         assert_eq!(
-            external_mqtt(&config),
+            external_listener(&config),
             Some(config::ExternalMqttConfig {
                 listen: "0.0.0.0:8883".parse().unwrap(),
                 tls: None,
@@ -1201,7 +1432,7 @@ mod tests {
              mqtt.external.ca_path = \"/etc/ssl/certs\"\n",
         );
         assert_eq!(
-            external_mqtt(&config),
+            external_listener(&config),
             Some(config::ExternalMqttConfig {
                 listen: "192.168.1.2:8883".parse().unwrap(),
                 tls: Some(config::TlsConfig {
@@ -1347,7 +1578,7 @@ mod tests {
             "mqtt.external.bind.port = 8883\n\
              mqtt.external.bind.interface = \"{loopback}\"\n"
         ));
-        let listen = external_mqtt(&config).unwrap().listen;
+        let listen = external_listener(&config).unwrap().listen;
 
         assert!(listen.ip().is_loopback(), "{listen}");
         assert_eq!(listen.port(), 8883);
@@ -1360,7 +1591,7 @@ mod tests {
                  mqtt.external.bind.interface = \"{loopback}\"\n"
             ));
             assert_eq!(
-                external_mqtt(&config).map(|external| external.listen),
+                external_listener(&config).map(|external| external.listen),
                 expected.map(|e| e.parse().unwrap())
             );
         }
@@ -1380,7 +1611,7 @@ mod tests {
         );
 
         for config in [no_external, interface, ca_without_tls, cert_without_key] {
-            assert_eq!(external_mqtt(&config), None);
+            assert_eq!(external_listener(&config), None);
         }
     }
 
@@ -1414,12 +1645,16 @@ mod tests {
             "broker.leaf.url = \"tls://hub.example.com:7422\"\n\
              broker.leaf.credentials_file = \"/etc/tedge/leaf.creds\"\n\
              broker.leaf.jetstream_domain = \"device01\"\n\
-             broker.leaf.tls.ca_file = \"/etc/ssl/hub.pem\"\n",
+             broker.leaf.tls.ca_file = \"/etc/ssl/hub.pem\"\n\
+             broker.leaf.name = \"device01-broker\"\n\
+             broker.leaf.imports = [\"te.device.main.>\"]\n\
+             broker.leaf.deny_exports = [\"c8y.>\"]\n",
         );
 
         let leaf = leaf_from_tedge_config(&config).unwrap();
 
         assert_eq!(leaf.domain.as_deref(), Some("device01"));
+        assert_eq!(leaf.name.as_deref(), Some("device01-broker"));
         assert_eq!(
             leaf.remotes,
             vec![leaf::config::RemoteConfig {
@@ -1429,10 +1664,28 @@ mod tests {
                     ca_file: Some("/etc/ssl/hub.pem".into()),
                     ..leaf::config::RemoteTls::default()
                 }),
+                imports: Some(vec!["te.device.main.>".into()]),
                 deny_imports: vec![],
-                deny_exports: vec![],
+                deny_exports: vec!["c8y.>".into()],
             }]
         );
+    }
+
+    #[test]
+    fn a_leaf_has_the_name_of_the_device_and_imports_nothing_by_default() {
+        let config = TEdgeConfig::load_toml_str(
+            "device.id = \"device01\"\nbroker.leaf.url = \"nats://hub:7422\"",
+        );
+        let leaf = leaf_from_tedge_config(&config).unwrap();
+        assert_eq!(leaf.name.as_deref(), Some("device01"));
+        assert_eq!(leaf.remotes[0].imports, Some(vec![]));
+
+        // Without a certificate or with an odd device id: named after its store
+        for id in ["", "device.id = \"device 01\"\n"] {
+            let config = format!("{id}broker.leaf.url = \"nats://hub:7422\"");
+            let config = TEdgeConfig::load_toml_str(&config);
+            assert_eq!(leaf_from_tedge_config(&config).unwrap().name, None);
+        }
     }
 
     #[test]
@@ -1447,6 +1700,9 @@ mod tests {
             "broker.leaf.url = \"http://hub\"",
             "broker.leaf.jetstream_domain = \"a.b\"",
             "broker.leaf.url = \"nats://hub\"\nbroker.leaf.tls.cert_file = \"/a.pem\"",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.name = \"a b\"",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.imports = [\"te/#\"]",
+            "broker.leaf.url = \"nats://hub\"\nbroker.leaf.deny_exports = [\"a..b\"]",
         ] {
             let config = TEdgeConfig::load_toml_str(invalid);
             assert!(

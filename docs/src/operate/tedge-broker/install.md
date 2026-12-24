@@ -40,17 +40,23 @@ sudo tedge broker use tedge-broker
 
 This:
 
-1. checks that `tedge-broker` can take over (`mqtt.bridge.built_in` must be `true`)
+1. checks that `tedge-broker` can take over: `mqtt.bridge.built_in` must be `true`, and clients must not be able to do more
+   than with mosquitto (see [restrictions of mosquitto](migrate-from-mosquitto.md#access))
 2. saves the retained messages of mosquitto (entity registrations, twin data, capabilities, ...)
-   to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another)
-3. stops and disables mosquitto, then enables and starts `tedge-broker`.
-   If `tedge-broker` does not start, mosquitto is started again and the command fails
-4. publishes the saved retained messages on `tedge-broker`
-5. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
+   to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another).
+   If mosquitto runs but its messages cannot be read, the command fails and changes nothing
+3. stops mosquitto and starts `tedge-broker`
+4. publishes the saved retained messages on `tedge-broker`, and checks that it has them
+5. enables `tedge-broker` and disables mosquitto
+6. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
 
+If a step from 3 to 5 fails, mosquitto is started and enabled again with its retained messages, `tedge.toml` is as before, and the command fails.
+If mosquitto does not start again either, for example because its configuration was changed since it last started, the message says so.
+Repair and start it, then publish the saved messages with `sudo tedge broker restore-retained <file>`.
+Pressing Ctrl-C or losing the terminal does not interrupt the steps from 3 on.
+
+The file is kept, readable by root only. Delete it when you no longer need it.
 Persistent sessions, the messages mosquitto queued for offline clients, are not moved.
-If the retained messages could not be published, publish them later with
-`sudo tedge broker restore-retained <file>`.
 
 Check the result:
 
@@ -83,8 +89,8 @@ With `broker.enable true`:
 
 - `tedge connect` restarts and enables the `tedge` service, and never starts mosquitto.
   If you run `tedge run all` by hand instead of as a service, restart it yourself after `tedge connect`.
-- A restart of `tedge-agent` (from the cloud, or with `tedge service restart tedge-agent`) restarts only the agent:
-  the broker and the mappers stay up.
+- A restart of `tedge-agent` from the cloud restarts only the agent: the broker and the mappers stay up.
+  `tedge service restart tedge-agent` on the device restarts the whole `tedge` service, with the broker, so its clients have to reconnect.
 - Upgrading the `tedge` package does not restart the `tedge` service, since the agent inside it may be running the upgrade.
   Restart the service to use the new binary.
 
@@ -134,6 +140,8 @@ sudo dnf remove mosquitto
 Installing the `tedge-broker` package does not switch the broker: follow the steps above for that.
 mosquitto is the first alternative, so apt installs it by default: on a new device, install `tedge-broker` before `tedge-full` to do without mosquitto.
 The rpm dependency is a boolean dependency, which needs rpm 4.13 or later (RHEL 8 and later).
+When no repository has mosquitto, for example on RHEL without EPEL, `dnf` installs `tedge-broker` for it:
+the device then has no broker until you run `sudo tedge broker use tedge-broker`.
 
 ```sh tab={"label":"Alpine"}
 sudo apk add tedge-broker
@@ -172,3 +180,6 @@ sudo systemctl enable --now tedge-agent tedge-mapper-c8y
 
 If you removed mosquitto, install it again first. The messages, sessions and streams stored by `tedge-broker`
 stay in `broker.state.path` (`/var/tedge/broker` by default) and are not moved to mosquitto. Delete that directory once you no longer need them.
+
+On Debian and Ubuntu, purging the `tedge` package (`apt-get purge tedge`) deletes `/var/tedge/broker` and the saved retained messages in `/var/tedge`.
+Removing it does not, and neither deletes a `broker.state.path` or `data.path` of your own.

@@ -1,6 +1,6 @@
 [Unit]
 Description=Thin-edge device firmware management for Cumulocity
-After=syslog.target network.target mosquitto.service
+After=syslog.target network.target mosquitto.service tedge-broker.service
 
 [Service]
 User=tedge

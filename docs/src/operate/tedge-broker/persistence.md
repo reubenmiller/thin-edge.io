@@ -14,13 +14,14 @@ or in the `store_dir` of the `jetstream` block of a [configuration file](configu
 | `mqtt-queue/` | QoS 1 and 2 messages queued for persistent MQTT sessions |
 | `mqtt-retained/` | Retained MQTT messages |
 | `mqtt.dat` | The subscriptions of persistent MQTT sessions |
-| `store_id` | Names this directory, for the messages held in `/run/tedge-broker` |
+| `store_id` | Names this directory, for the messages held in RAM |
 | `format` | The version of the file format, see [after a downgrade](#downgrade) |
 | `lock` | Locked while a broker uses the directory: a second one refuses to start |
 
 Only the user of the broker can read the messages.
 
-Messages that are not synced to disk yet are in `/run/tedge-broker`, which is in RAM; see [flash wear](#flash-wear).
+Messages that are not synced to disk yet are in `/run/tedge-broker`, or `/run/tedge-run-broker` for the broker inside `tedge run all`,
+which is in RAM; see [flash wear](#flash-wear).
 
 Records are appended to segment files, each with a checksum. When the broker starts after a crash,
 it discards a record whose write was cut short, and restores everything before it.
@@ -60,7 +61,7 @@ With a [configuration file](configuration.md#config-file), set `sync_interval` i
 With `always`, publishes that arrive together share one sync, so the cost per message stays small under load,
 but each acknowledgement waits for the disk.
 
-A crash of the broker (or of `tedge run all`) loses no acknowledged message, because what is not on the disk yet stays in `/run/tedge-broker` for the next start.
+A crash of the broker (or of `tedge run all`) loses no acknowledged message, because what is not on the disk yet stays in RAM, in `/run`, for the next start.
 Stopping the broker, or shutting down the device, writes everything to the disk.
 A power cut, a kernel crash or a reset of the device can lose what was not yet synced to disk.
 
@@ -95,7 +96,7 @@ To use them again, install the later version, stop the broker, and move them bac
 
 Flash storage wears out with each write, so the broker writes to the disk only what has to be there:
 
-- A queued or retained message is first kept in `/run/tedge-broker`, which is in RAM (tmpfs).
+- A queued or retained message is first kept in `/run`, which is in RAM (tmpfs).
   It is written to the disk only if it is still needed after half of `broker.state.sync_interval`.
   Most messages are delivered long before that, and never reach the disk.
 - A retained message that is published again unchanged is not written again.

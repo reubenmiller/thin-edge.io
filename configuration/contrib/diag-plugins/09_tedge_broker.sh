@@ -56,18 +56,24 @@ tedge_config_get() {
 }
 
 # Hides the values of secrets: settings named like a password, token, key, secret or
-# credentials, and the user and password of URLs
+# credentials, and the user and password of URLs (up to the last @, as they may contain a /)
 redact() {
     sed -E \
         -e 's/^([^=]*(password|passwd|token|secret|credential|key|nkey|seed)[^=]*)=.+/\1=<redacted>/' \
-        -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g'
+        -e 's#(://)[^[:space:]]+@#\1<redacted>@#g'
 }
 
-# Hides the values of secrets in a nats-server style configuration file
+# Hides the values of secrets in a nats-server style configuration file, wherever they are
+# in a line: { user: a, password: "b" }. Also JWTs, NKEY seeds and hashes of passwords
+# without such a name, as in resolver_preload
 redact_conf() {
+    # busybox sed needs [:space:] last in a list
+    sep='("?[[:space:]]*[:=][[:space:]]*|"?[[:space:]]+)'
+    value="(\"([^\"\\\\]|\\\\.)*\"?|'[^']*'?|[^][,;{}\"'[:space:]]+)"
     sed -E \
-        -e 's/^([[:space:]]*"?[A-Za-z_]*(password|passwd|token|secret|credential|nkey|seed)[A-Za-z_]*"?[[:space:]]*[:=]?[[:space:]]*).*/\1<redacted>/' \
-        -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g'
+        -e 's#(://)[^[:space:]]+@#\1<redacted>@#g' \
+        -e "s/([A-Za-z_]*(pass|token|secret|credential|nkey|seed|jwt|operator)[A-Za-z_]*$sep)$value/\1<redacted>/Ig" \
+        -e 's/eyJ[A-Za-z0-9_.-]+|S[ACNOUX][A-Z2-7]{40,}|\$[0-9a-z]+\$[^[:space:]"]+/<redacted>/g'
 }
 
 is_running() {

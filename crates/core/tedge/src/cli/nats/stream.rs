@@ -387,7 +387,8 @@ fn seq_time(state: &Value, which: &str) -> String {
 /// The server sends the epoch (or earlier) for a stream without messages
 fn time(value: &Value) -> String {
     match value.as_str() {
-        Some(t) if !t.starts_with("0001") && !t.starts_with("1970") => t.to_string(),
+        // Without a message: the zero time of nats-server, or the one of tedge-broker
+        Some(t) if !["0001", "1677", "1970"].iter().any(|y| t.starts_with(y)) => t.to_string(),
         _ => "-".to_string(),
     }
 }
@@ -465,6 +466,15 @@ fn parse_count(src: &str) -> Result<i64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_stream_has_no_last_message() {
+        for zero in ["0001-01-01T00:00:00Z", "1677-09-21T00:12:43.145224192Z"] {
+            assert_eq!(time(&Value::from(zero)), "-");
+        }
+        let time_of_message = "2026-01-02T03:04:05Z";
+        assert_eq!(time(&Value::from(time_of_message)), time_of_message);
+    }
 
     #[test]
     fn parses_sizes() {

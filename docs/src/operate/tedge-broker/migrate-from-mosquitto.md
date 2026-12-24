@@ -7,6 +7,7 @@ description: Which mosquitto settings and data carry over to tedge-broker, and w
 
 `tedge-broker` reads `tedge.toml`, not the mosquitto configuration.
 The settings that %%te%% itself gives mosquitto carry over; anything added to mosquitto by hand does not.
+Where that would let clients do more than before, `tedge broker use tedge-broker` [refuses the switch](#access).
 
 ## What carries over
 
@@ -39,6 +40,32 @@ The settings that %%te%% itself gives mosquitto carry over; anything added to mo
   `$SYS/#` and `$JS/API/#` (see [configuration](configuration.md#extra-listeners)).
 - **`$SYS` topics.** They are not published (see [known limitations](limitations.md)).
 
+## Restrictions of mosquitto {#access}
+
+`tedge broker use tedge-broker` reads mosquitto's configuration (`/etc/mosquitto/mosquitto.conf`, the directories it includes,
+`/etc/mosquitto/conf.d` and `/etc/tedge/mosquitto-conf`) before it changes anything. It refuses the switch when mosquitto restricts clients
+in a way that `tedge-broker`, as `tedge.toml` configures it, would not. It names the file, the line, and what to use instead:
+
+| mosquitto | Instead |
+|---|---|
+| `acl_file`, `plugin`, `auth_plugin`, `global_plugin` | Users with `permissions` in a [configuration file](configuration.md#config-file) |
+| `password_file`, or `allow_anonymous false`, on `mqtt.bind.port` | The same, or a listener with `broker.mqtt.listener.password_file` on another port |
+| `require_certificate true` on `mqtt.bind.port` | `broker.mqtt.listener.ca_path` or `mqtt.external.ca_path`, on another port |
+| `psk_file`, `psk_hint` | Client certificates |
+| `bind_interface` | The address of the interface |
+| A port that only clients on the device can connect to | The address `127.0.0.1` in `tedge.toml` |
+| `crlfile`, `mount_point`, `clientid_prefixes` | Nothing: `tedge-broker` has no such setting |
+
+Plugins that restrict nothing (the message logger, persistence) and the password file plugin on a listener that is taken over are no obstacle.
+`tedge-broker` always serves the clients on the device without a password, on `mqtt.bind.port` and, for NATS, on `broker.nats.bind.port`,
+unless a configuration file says otherwise. So the switch is also refused when mosquitto asks every client for a password or a certificate.
+
+To switch regardless, add `--allow-wider-access`: the same list is then printed as a warning.
+With `broker.config_file`, the listeners and users are the ones of that file, which `tedge broker use` does not compare with mosquitto's:
+it lists the restrictions of mosquitto for you to check.
+
+Listeners of mosquitto on ports that `tedge-broker` does not serve are listed as warnings. Their clients cannot connect after the switch.
+
 ## The listener for the thin-edge.io clients {#tls-listener}
 
 When the %%te%% clients connect to a listener added to mosquitto, over TLS as the [MQTT TLS configuration](../security/mqtt-tls-configuration.md) guide sets up,
@@ -54,7 +81,7 @@ or with a user name and password, `tedge broker use tedge-broker` checks that `t
 - Otherwise the switch is refused, with the settings to make.
 
 After the services are switched, `tedge broker use` connects as the %%te%% clients do.
-If that fails, it switches back to the previous broker.
+If that fails, it switches back to the previous broker, and restores `broker.mqtt.listener.*` in `tedge.toml`.
 
 When mosquitto's listener changes, for example when its certificate is renewed or a user is added to its password file,
 run `sudo tedge broker use tedge-broker` again: when `tedge-broker` is already the broker, it takes over the listener again
