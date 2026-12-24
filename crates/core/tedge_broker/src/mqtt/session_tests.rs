@@ -1,0 +1,1249 @@
+//! Tests of sessions over whole connections: who is served when a client is
+//! stuck, what is kept for an offline client, and what a restart changes
+
+use super::*;
+use crate::auth::account::Accounts;
+use crate::config::BrokerConfig;
+use crate::security::Scope;
+use camino::Utf8Path;
+use pretty_assertions::assert_eq;
+use tokio::io::duplex;
+use tokio::io::DuplexStream;
+use tokio::time::timeout;
+
+const USERS: &str = r#"
+authorization { users = [
+  {user: admin, password: a}
+  {user: dev, password: d, permissions: {subscribe: {allow: [">"], deny: ["te.secret.>"]}}}
+  {user: few, password: f, permissions: {subscribe: ["te.public", "te.public.>"]}}
+] }
+"#;
+
+/// A broker configured by `text` and an `mqtt` block with `limits`, with its
+/// state in `dir` if given
+fn broker(text: &str, limits: &str, dir: Option<&Utf8Path>) -> Arc<Mqtt> {
+    let config: BrokerConfig = format!("{text}\nmqtt {{ listen: 127.0.0.1:0\n{limits}\n}}")
+        .parse()
+        .unwrap();
+    let accounts = Accounts::single();
+    let auth =
+        Authenticator::new(config.auth.as_ref(), None, false, &accounts, Scope::Mqtt).unwrap();
+    let persistence = dir.map(|dir| Persistence {
+        dir: dir.to_owned(),
+        recent: Some(dir.join("recent")),
+        sync_always: false,
+    });
+    Mqtt::new(
+        Broker::new(config),
+        persistence,
+        Duration::from_secs(60),
+        None,
+        auth,
+    )
+}
+
+fn temp() -> (tempfile::TempDir, Utf8PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Utf8Path::from_path(dir.path()).unwrap().to_owned();
+    (dir, path)
+}
+
+/// A PUBLISH that a client got
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Got {
+    topic: String,
+    payload: String,
+    qos: u8,
+    pid: u16,
+    dup: bool,
+}
+
+struct Client {
+    stream: DuplexStream,
+    buf: BytesMut,
+}
+
+#[derive(Default)]
+struct Login<'a> {
+    id: &'a str,
+    persistent: bool,
+    keep_alive: u16,
+    user: Option<(&'a str, &'a str)>,
+    /// topic, payload, delay in seconds
+    will: Option<(&'a str, &'a str, u32)>,
+    /// Session expiry and receive maximum, for an MQTT 5 client
+    v5: Option<(u32, u16)>,
+}
+
+impl Login<'_> {
+    fn packet(&self) -> Vec<u8> {
+        let mut flags = u8::from(!self.persistent) << 1;
+        if self.user.is_some() {
+            flags |= 0xc0;
+        }
+        if self.will.is_some() {
+            flags |= 0x2c; // QoS 1, retained
+        }
+        let level = if self.v5.is_some() { 5 } else { 4 };
+        let mut body = string("MQTT");
+        body.extend([level, flags]);
+        body.extend(self.keep_alive.to_be_bytes());
+        if let Some((expiry, receive_maximum)) = self.v5 {
+            body.extend([8, 0x11]);
+            body.extend(expiry.to_be_bytes());
+            body.push(0x21);
+            body.extend(receive_maximum.to_be_bytes());
+        }
+        body.extend(string(self.id));
+        if let Some((topic, payload, delay)) = self.will {
+            if self.v5.is_some() {
+                body.extend([5, 0x18]);
+                body.extend(delay.to_be_bytes());
+            }
+            body.extend(string(topic));
+            body.extend(string(payload));
+        }
+        if let Some((user, password)) = self.user {
+            body.extend(string(user));
+            body.extend(string(password));
+        }
+        packet(0x10, &body)
+    }
+}
+
+fn string(s: &str) -> Vec<u8> {
+    [&(s.len() as u16).to_be_bytes()[..], s.as_bytes()].concat()
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    let mut len = body.len();
+    loop {
+        let more = len > 127;
+        out.push((len % 128) as u8 | if more { 0x80 } else { 0 });
+        len /= 128;
+        if !more {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn publish(topic: &str, payload: &str, qos: u8, pid: u16) -> Vec<u8> {
+    publish_with(topic, payload, qos, pid, false, false)
+}
+
+fn publish_with(topic: &str, payload: &str, qos: u8, pid: u16, retain: bool, dup: bool) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    let (topic, payload) = (topic.as_bytes(), payload.as_bytes());
+    codec::encode_publish(&mut out, topic, payload, qos, retain, dup, pid, None);
+    out.to_vec()
+}
+
+fn subscribe(filter: &str, qos: u8) -> Vec<u8> {
+    packet(0x82, &[&[0, 1], &string(filter)[..], &[qos]].concat())
+}
+
+fn ack(first: u8, pid: u16) -> Vec<u8> {
+    packet(first, &pid.to_be_bytes())
+}
+
+const PUBACK: u8 = 0x40;
+const PUBREC: u8 = 0x50;
+const PUBREL: u8 = 0x62;
+const PUBCOMP: u8 = 0x70;
+const PINGREQ: [u8; 2] = [0xc0, 0];
+
+impl Client {
+    fn open(mqtt: &Arc<Mqtt>) -> Client {
+        Client::open_with_task(mqtt).0
+    }
+
+    /// Also returns the task that serves the connection
+    fn open_with_task(mqtt: &Arc<Mqtt>) -> (Client, tokio::task::JoinHandle<()>) {
+        let (stream, server) = duplex(64 * 1024);
+        let mqtt = mqtt.clone();
+        let task = tokio::spawn(async move {
+            let security = mqtt.security.clone();
+            let _ = mqtt
+                .serve_connection(server, None, Vec::new(), &security.auth)
+                .await;
+        });
+        let client = Client {
+            stream,
+            buf: BytesMut::new(),
+        };
+        (client, task)
+    }
+
+    /// Connects; returns whether there was a session too
+    async fn login(mqtt: &Arc<Mqtt>, login: Login<'_>) -> (Client, bool) {
+        let mut client = Client::open(mqtt);
+        client.send(&login.packet()).await;
+        let (first, body) = client.read().await.expect("the connection was closed");
+        assert_eq!((first, body[1]), (0x20, 0), "refused");
+        let present = body[0] == 1;
+        (client, present)
+    }
+
+    async fn connect(mqtt: &Arc<Mqtt>, id: &str) -> Client {
+        let login = Login {
+            id,
+            ..Login::default()
+        };
+        Client::login(mqtt, login).await.0
+    }
+
+    /// Connects with a session that is kept
+    async fn resume(mqtt: &Arc<Mqtt>, id: &str) -> Client {
+        let login = Login {
+            id,
+            persistent: true,
+            ..Login::default()
+        };
+        Client::login(mqtt, login).await.0
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.unwrap();
+    }
+
+    /// The next packet, or `None` once the connection is closed
+    async fn read(&mut self) -> Option<(u8, Vec<u8>)> {
+        self.read_within(Duration::from_secs(300))
+            .await
+            .expect("timed out waiting for a packet")
+    }
+
+    /// The next packet; an error if there is none for `wait`
+    async fn read_within(&mut self, wait: Duration) -> Result<Option<(u8, Vec<u8>)>, ()> {
+        loop {
+            let mut len = 0;
+            for i in 0..4 {
+                let Some(byte) = self.buf.get(1 + i) else {
+                    break;
+                };
+                len |= usize::from(byte & 0x7f) << (7 * i);
+                if byte & 0x80 == 0 {
+                    if self.buf.len() >= 2 + i + len {
+                        let packet = self.buf.split_to(2 + i + len);
+                        return Ok(Some((packet[0], packet[2 + i..].to_vec())));
+                    }
+                    break;
+                }
+            }
+            match timeout(wait, self.stream.read_buf(&mut self.buf)).await {
+                Ok(Ok(n)) if n > 0 => {}
+                Ok(_) => return Ok(None),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+
+    /// Everything until nothing arrives for a while, or the connection is closed
+    async fn packets(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut packets = Vec::new();
+        while let Ok(Some(packet)) = self.read_within(Duration::from_millis(200)).await {
+            packets.push(packet);
+        }
+        packets
+    }
+
+    /// The messages among them
+    async fn messages(&mut self) -> Vec<Got> {
+        self.packets().await.iter().filter_map(message).collect()
+    }
+
+    async fn payloads(&mut self) -> Vec<String> {
+        self.messages()
+            .await
+            .into_iter()
+            .map(|m| m.payload)
+            .collect()
+    }
+
+    /// Waits for the answer to a PINGREQ, skipping what comes before it
+    async fn ping(&mut self) {
+        self.send(&PINGREQ).await;
+        while self.read().await.expect("closed").0 != 0xd0 {}
+    }
+
+    async fn subscribe(&mut self, filter: &str, qos: u8) {
+        self.send(&subscribe(filter, qos)).await;
+        let suback = self.read().await.expect("closed");
+        assert_eq!(suback, (0x90, vec![0, 1, qos]));
+    }
+
+    /// Publishes with QoS 1 and waits until it is acknowledged
+    async fn publish(&mut self, topic: &str, payload: &str) {
+        self.send(&publish(topic, payload, 1, 1)).await;
+        while self.read().await.expect("closed").0 != PUBACK {}
+    }
+
+    async fn disconnect(mut self) {
+        self.send(&[0xe0, 0]).await;
+        while self.read().await.is_some() {}
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    /// Goes away without a DISCONNECT
+    async fn vanish(self) {
+        drop(self);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn message((first, body): &(u8, Vec<u8>)) -> Option<Got> {
+    if first >> 4 != 3 {
+        return None;
+    }
+    let mut body = Bytes::copy_from_slice(body);
+    let mut take = |n: usize| body.split_to(n);
+    let len = take(2);
+    let topic = take(usize::from(u16::from_be_bytes([len[0], len[1]])));
+    let qos = (first >> 1) & 3;
+    let pid = match qos {
+        0 => 0,
+        _ => {
+            let pid = take(2);
+            u16::from_be_bytes([pid[0], pid[1]])
+        }
+    };
+    Some(Got {
+        topic: String::from_utf8(topic.to_vec()).unwrap(),
+        payload: String::from_utf8(body.to_vec()).unwrap(),
+        qos,
+        pid,
+        dup: first & 8 == 8,
+    })
+}
+
+// ---- Stuck clients
+
+/// A client that never acknowledges its QoS 1 messages, so its queue fills up
+async fn stuck_subscriber(
+    mqtt: &Arc<Mqtt>,
+    publisher: &mut Client,
+    topic: &str,
+    queue: usize,
+) -> Client {
+    let mut stuck = Client::connect(mqtt, &format!("stuck-{topic}")).await;
+    stuck.subscribe(topic, 1).await;
+    for _ in 0..MAX_INFLIGHT + queue {
+        publisher.publish(topic, "x").await;
+    }
+    stuck
+}
+
+#[tokio::test(start_paused = true)]
+async fn stuck_subscribers_hold_up_a_publisher_for_five_seconds_in_all() {
+    let mqtt = broker("", "max_queued_messages: 3", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    let mut stuck = Vec::new();
+    for topic in ["a", "b", "c"] {
+        stuck.push(stuck_subscriber(&mqtt, &mut publisher, topic, 3).await);
+    }
+
+    let started = Instant::now();
+    let batch: Vec<u8> = (0..20)
+        .flat_map(|_| ["a", "b", "c"].map(|topic| publish(topic, "x", 0, 0)))
+        .flatten()
+        .collect();
+    publisher.send(&batch).await;
+    publisher.ping().await;
+    // Not read before the subscriber was waited for
+    publisher.ping().await;
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(5), "waited {waited:?}");
+    assert!(waited < Duration::from_secs(6), "waited {waited:?}");
+
+    // They lag now: nobody waits for them any more
+    let started = Instant::now();
+    publisher.send(&batch).await;
+    publisher.ping().await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publisher_that_is_held_up_still_gets_messages_and_can_reconnect() {
+    let mqtt = broker("", "max_queued_messages: 3", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.subscribe("news", 0).await;
+    let _stuck = stuck_subscriber(&mqtt, &mut publisher, "t", 3).await;
+    let started = Instant::now();
+    publisher.send(&publish("t", "x", 1, 7)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut other = Client::connect(&mqtt, "other").await;
+    other.publish("news", "hello").await;
+    // Not its PUBACK, as the message is not queued yet
+    assert_eq!(publisher.payloads().await, ["hello"]);
+
+    Client::connect(&mqtt, "publisher").await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Subscribes and stops reading, with more on the way than the connection holds
+async fn deaf_subscriber(mqtt: &Arc<Mqtt>, login: Login<'_>, qos: u8) -> Client {
+    let (mut deaf, _) = Client::login(mqtt, login).await;
+    deaf.subscribe("t", qos).await;
+    let mut publisher = Client::connect(mqtt, "publisher").await;
+    for i in 0..50 {
+        let payload = format!("{i:05000}");
+        publisher.publish("t", &payload).await;
+    }
+    deaf
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_does_not_read_is_held_to_its_keep_alive() {
+    let mqtt = broker("", "", None);
+    let mut observer = Client::connect(&mqtt, "observer").await;
+    observer.subscribe("will", 0).await;
+    let login = Login {
+        id: "deaf",
+        keep_alive: 4,
+        will: Some(("will", "gone", 0)),
+        ..Login::default()
+    };
+    let started = Instant::now();
+    let _deaf = deaf_subscriber(&mqtt, login, 0).await;
+    observer.read().await.unwrap();
+    let after = started.elapsed();
+    assert!(after < Duration::from_secs(7), "after {after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_without_keep_alive_that_does_not_read_is_disconnected() {
+    let mqtt = broker("", "", None);
+    let mut observer = Client::connect(&mqtt, "observer").await;
+    observer.subscribe("will", 0).await;
+    let login = Login {
+        id: "deaf",
+        will: Some(("will", "gone", 0)),
+        ..Login::default()
+    };
+    let started = Instant::now();
+    let _deaf = deaf_subscriber(&mqtt, login, 0).await;
+    observer.read().await.unwrap();
+    assert!(started.elapsed() >= WRITE_DEADLINE);
+    assert!(started.elapsed() <= 3 * WRITE_DEADLINE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_does_not_read_can_be_replaced_and_loses_no_qos_1_message() {
+    let mqtt = broker("", "", None);
+    let login = || Login {
+        id: "deaf",
+        persistent: true,
+        ..Login::default()
+    };
+    let _deaf = deaf_subscriber(&mqtt, login(), 1).await;
+    let started = Instant::now();
+    let (mut again, present) = Client::login(&mqtt, login()).await;
+    assert!(present);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let got: Vec<usize> = again
+        .payloads()
+        .await
+        .iter()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    assert_eq!(got, (0..50).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_gets_everything() {
+    // Far more than fits into the connection at once, in one large message
+    // and many small ones: reading a little at a time is progress
+    let mqtt = broker("max_payload: 1000000", "", None);
+    let mut slow = Client::connect(&mqtt, "slow").await;
+    slow.subscribe("t", 0).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.publish("t", &"x".repeat(900_000)).await;
+    for i in 0..100 {
+        publisher.publish("t", &i.to_string()).await;
+    }
+    for _ in 0..30 {
+        tokio::time::sleep(WRITE_DEADLINE / 2).await;
+        let mut part = vec![0; 30_000];
+        slow.stream.read_exact(&mut part).await.unwrap();
+        slow.buf.extend_from_slice(&part);
+    }
+    let got = slow.payloads().await;
+    assert_eq!(got.len(), 101);
+    assert_eq!(got[0].len(), 900_000);
+    assert_eq!(got[100], "99");
+}
+
+/// Puts a connection in place that never ends
+fn occupy(mqtt: &Mqtt, id: &str) -> Arc<Notify> {
+    let released = Arc::new(Notify::new());
+    let slot = Slot::Online {
+        conn: 0,
+        kick: CancellationToken::new(),
+        released: released.clone(),
+        waiting: None,
+    };
+    mqtt.sessions.lock().unwrap().insert(id.into(), slot);
+    released
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_does_not_wait_forever_for_its_previous_connection() {
+    let mqtt = broker("", "", None);
+    occupy(&mqtt, "dev");
+    let mut client = Client::open(&mqtt);
+    let login = Login {
+        id: "dev",
+        ..Login::default()
+    };
+    let started = Instant::now();
+    client.send(&login.packet()).await;
+    // Server unavailable
+    assert_eq!(client.read().await, Some((0x20, vec![0, 3])));
+    assert_eq!(client.read().await, None);
+    assert!(started.elapsed() < Duration::from_secs(6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_latest_client_that_waits_for_a_session_gets_it() {
+    let mqtt = broker("", "", None);
+    let released = occupy(&mqtt, "dev");
+    let login = Login {
+        id: "dev",
+        ..Login::default()
+    };
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let mut client = Client::open(&mqtt);
+        client.send(&login.packet()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        clients.push(client);
+    }
+    let mut last = clients.pop().unwrap();
+    // The others were told as soon as a later one came
+    for client in &mut clients {
+        assert_eq!(client.read_within(Duration::ZERO).await, Ok(None));
+    }
+    mqtt.sessions.lock().unwrap().remove("dev");
+    released.notify_waiters();
+    assert_eq!(last.read().await, Some((0x20, vec![0, 0])));
+    last.ping().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_gave_up_waiting_for_a_session_does_not_get_it() {
+    let mqtt = broker("", "", None);
+    let released = occupy(&mqtt, "dev");
+    let login = Login {
+        id: "dev",
+        ..Login::default()
+    };
+    let (mut client, task) = Client::open_with_task(&mqtt);
+    client.send(&login.packet()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.vanish().await;
+    assert!(task.is_finished());
+    mqtt.sessions.lock().unwrap().remove("dev");
+    released.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(mqtt.sessions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn packets_sent_along_with_the_connect_are_handled() {
+    let mqtt = broker("", "", None);
+    let mut client = Client::open(&mqtt);
+    let login = Login {
+        id: "dev",
+        ..Login::default()
+    };
+    let all = [login.packet(), subscribe("t", 0), publish("t", "x", 1, 9)].concat();
+    client.send(&all).await;
+    let types: Vec<u8> = client.packets().await.iter().map(|(t, _)| *t).collect();
+    assert_eq!(types.len(), 4);
+    assert_eq!(types[..2], [0x20, 0x90]);
+    assert!(types.contains(&PUBACK) && types.contains(&0x30));
+}
+
+// ---- Topics
+
+#[tokio::test]
+async fn topics_with_too_many_levels_are_refused() {
+    let (_guard, dir) = temp();
+    let deep = vec!["a"; 20_000].join("/");
+    // One saved by an earlier version
+    let snapshot = Snapshot {
+        sessions: vec![SavedSession {
+            client_id: "dev".into(),
+            expiry: NEVER,
+            filters: [&deep[..], "t"]
+                .iter()
+                .map(|f| SavedFilter {
+                    filter: Bytes::copy_from_slice(f.as_bytes()),
+                    options: 1,
+                    sub_id: 0,
+                })
+                .collect(),
+            exchanges: None,
+        }],
+        ..Snapshot::default()
+    };
+    snapshot.save(&dir.join("mqtt.dat")).unwrap();
+    let mqtt = broker("", "", Some(&dir));
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.publish("t", "x").await;
+
+    client.send(&subscribe(&deep, 1)).await;
+    let suback = client.packets().await.pop();
+    assert_eq!(suback, Some((0x90, vec![0, 1, 0x80])));
+    client
+        .send(&packet(0xa2, &[&[0, 2], &string(&deep)[..]].concat()))
+        .await;
+    assert_eq!(client.read().await, Some((0xb0, vec![0, 2])));
+    client.send(&publish(&deep, "x", 1, 1)).await;
+    assert_eq!(client.read().await, None);
+
+    // Clean start: removes the subscriptions
+    Client::connect(&mqtt, "dev").await.ping().await;
+    let will = Login {
+        id: "will",
+        will: Some((&deep, "x", 0)),
+        ..Login::default()
+    };
+    Client::login(&mqtt, will).await.0.vanish().await;
+}
+
+#[tokio::test]
+async fn topics_can_have_spaces() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("c8y/s/us/my child", 1).await;
+    client.subscribe("my topic/#", 1).await;
+    client.disconnect().await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.publish("c8y/s/us/my child", "1").await;
+    let retained = publish_with("my topic/ x", "2", 1, 1, true, false);
+    publisher.send(&retained).await;
+    publisher.ping().await;
+    mqtt.shutdown().await;
+
+    let mqtt = broker("", "", Some(&dir));
+    let mut client = Client::resume(&mqtt, "dev").await;
+    let got = client.messages().await;
+    let topics: Vec<&str> = got.iter().map(|m| &m.topic[..]).collect();
+    assert_eq!(topics, ["c8y/s/us/my child", "my topic/ x"]);
+    client.send(&subscribe("my topic/+", 0)).await;
+    assert_eq!(client.messages().await[0].topic, "my topic/ x");
+}
+
+#[tokio::test]
+async fn wildcards_do_not_match_topics_that_start_with_a_dollar() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for topic in ["$foo/bar", "foo/bar"] {
+        let message = publish_with(topic, "retained", 1, 1, true, false);
+        publisher.send(&message).await;
+    }
+    publisher.ping().await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    // The filter on `$` topics does not make the others match them
+    for filter in ["#", "+/bar", "$foo/none"] {
+        client.send(&subscribe(filter, 0)).await;
+    }
+    for topic in ["$foo/bar", "$foo/none", "foo/bar"] {
+        publisher.publish(topic, "live").await;
+    }
+    let topics: Vec<String> = client
+        .messages()
+        .await
+        .into_iter()
+        .map(|m| m.topic)
+        .filter(|t| t.starts_with('$'))
+        .collect();
+    assert_eq!(topics, ["$foo/none"]);
+    client.send(&subscribe("$foo/#", 0)).await;
+    assert_eq!(client.messages().await[0].topic, "$foo/bar");
+}
+
+#[tokio::test]
+async fn subjects_that_are_no_mqtt_topic_are_not_sent_to_mqtt_clients() {
+    let mqtt = broker("", "", None);
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.subscribe("#", 1).await;
+    for subject in [&b"a.+"[..], b"b.c#d", b"\xff\xfe", b"n\0l", b"fine"] {
+        let msg = Message {
+            subject: Bytes::copy_from_slice(subject),
+            reply: None,
+            headers: None,
+            payload: Bytes::from_static(b"x"),
+        };
+        mqtt.broker.publish(msg, 0, false, 0);
+    }
+    let got = client.messages().await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].topic, "fine");
+}
+
+#[tokio::test]
+async fn retained_messages_are_found_by_every_kind_of_filter() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    let topics = [
+        "a", "a/", "a/b", "a/b/c", "a/bb", "a b/c", "aa", "b/a", "/a", "a.b/c", "te/x/y/z",
+    ];
+    for topic in topics {
+        let message = publish_with(topic, "x", 0, 0, true, false);
+        publisher.send(&message).await;
+    }
+    publisher.ping().await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    for (filter, expected) in [
+        ("a", vec!["a"]),
+        ("a/b", vec!["a/b"]),
+        ("a/#", vec!["a", "a/", "a/b", "a/b/c", "a/bb"]),
+        ("a/+", vec!["a/", "a/b", "a/bb"]),
+        ("a/+/c", vec!["a/b/c"]),
+        ("+/a", vec!["/a", "b/a"]),
+        ("a.b/+", vec!["a.b/c"]),
+        ("a b/#", vec!["a b/c"]),
+        ("te/x/+/z", vec!["te/x/y/z"]),
+        ("none/#", vec![]),
+    ] {
+        client.send(&subscribe(filter, 0)).await;
+        let mut got: Vec<String> = client
+            .messages()
+            .await
+            .into_iter()
+            .map(|m| m.topic)
+            .collect();
+        got.sort();
+        assert_eq!(got, expected, "{filter}");
+    }
+}
+
+#[test]
+fn many_filters_do_not_each_look_at_every_retained_message() {
+    let mqtt = broker("", "", None);
+    for i in 0..20_000 {
+        let subject = Bytes::from(format!("te.device.child{i}././.m.env"));
+        let payload = Bytes::from_static(b"x");
+        mqtt.retained.lock().unwrap().set(subject, payload, 0, None);
+    }
+    let started = std::time::Instant::now();
+    for i in 0..3_000 {
+        let filter = [Bytes::from(format!("te.device.child{i}.*.*.m.env"))];
+        let found = mqtt.retained_matching(&filter, 0, 0, None, 0);
+        assert_eq!(found.len(), 1);
+    }
+    // 60 million comparisons take far longer, 3,000 lookups a few ms
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+}
+
+// ---- Permissions
+
+async fn login_as(mqtt: &Arc<Mqtt>, id: &str, user: &str, persistent: bool) -> Client {
+    let login = Login {
+        id,
+        persistent,
+        user: Some((user, &user[..1])),
+        ..Login::default()
+    };
+    Client::login(mqtt, login).await.0
+}
+
+#[tokio::test]
+async fn denied_topics_are_withheld_from_retained_messages_too() {
+    let mqtt = broker(USERS, "", None);
+    let mut admin = login_as(&mqtt, "admin", "admin", false).await;
+    for topic in ["te/secret/k", "te/public/k"] {
+        admin
+            .send(&publish_with(topic, topic, 1, 1, true, false))
+            .await;
+    }
+    admin.ping().await;
+    let mut dev = login_as(&mqtt, "dev", "dev", false).await;
+    dev.send(&subscribe("te/#", 1)).await;
+    assert_eq!(dev.payloads().await, ["te/public/k"]);
+}
+
+#[tokio::test]
+async fn denied_topics_are_withheld_from_a_session_resumed_after_a_restart() {
+    let (_guard, dir) = temp();
+    let mqtt = broker(USERS, "", Some(&dir));
+    let mut dev = login_as(&mqtt, "dev", "dev", true).await;
+    dev.subscribe("te/#", 1).await;
+    dev.disconnect().await;
+    mqtt.shutdown().await;
+
+    let mqtt = broker(USERS, "", Some(&dir));
+    let mut admin = login_as(&mqtt, "admin", "admin", false).await;
+    admin.publish("te/secret/k", "offline secret").await;
+    admin.publish("te/public/k", "offline").await;
+    let mut dev = login_as(&mqtt, "dev", "dev", true).await;
+    let mut got = dev.messages().await;
+    admin.publish("te/secret/k", "live secret").await;
+    admin.publish("te/public/k", "live").await;
+    got.extend(dev.messages().await);
+    let payloads: Vec<&str> = got.iter().map(|m| &m.payload[..]).collect();
+    assert_eq!(payloads, ["offline", "live"]);
+
+    // What was withheld is not owed any more
+    for m in got {
+        dev.send(&ack(PUBACK, m.pid)).await;
+    }
+    dev.disconnect().await;
+    mqtt.shutdown().await;
+    drop(mqtt);
+    let (_, owed) = Journal::open(&dir.join("mqtt-queue"), None, true).unwrap();
+    assert!(owed.is_empty(), "{owed:?}");
+}
+
+#[tokio::test]
+async fn another_user_that_resumes_a_session_gets_only_what_it_may_receive() {
+    another_user_resumes(false).await;
+    another_user_resumes(true).await;
+}
+
+async fn another_user_resumes(restarted: bool) {
+    let (_guard, dir) = temp();
+    let mut mqtt = broker(USERS, "", Some(&dir));
+    let mut dev = login_as(&mqtt, "dev", "admin", true).await;
+    for filter in ["te/#", "te/public/#", "te/public/a"] {
+        dev.subscribe(filter, 1).await;
+    }
+    let mut admin = login_as(&mqtt, "admin", "admin", false).await;
+    // Sent, but not acknowledged
+    admin.publish("te/secret/k", "sent secret").await;
+    dev.packets().await;
+    dev.disconnect().await;
+    admin.publish("te/secret/k", "queued secret").await;
+    admin.publish("te/other/k", "queued other").await;
+    admin.publish("te/public/b", "queued").await;
+    if restarted {
+        mqtt.shutdown().await;
+        mqtt = broker(USERS, "", Some(&dir));
+        admin = login_as(&mqtt, "admin", "admin", false).await;
+    }
+
+    let mut few = login_as(&mqtt, "dev", "few", true).await;
+    // Once for `te/#`, once for `te/public/#`
+    assert_eq!(few.payloads().await, ["queued", "queued"]);
+    admin.publish("te/secret/k", "live secret").await;
+    admin.publish("te/other/k", "live other").await;
+    admin.publish("te/public/b", "live").await;
+    assert_eq!(few.payloads().await, ["live"]);
+    few.disconnect().await;
+
+    // And back: `te/#` was ended, and nothing is withheld from the others
+    let mut dev = login_as(&mqtt, "dev", "admin", true).await;
+    dev.packets().await;
+    admin.publish("te/other/k", "live other").await;
+    admin.publish("te/public/b", "live").await;
+    assert_eq!(dev.payloads().await, ["live"]);
+}
+
+// ---- What is kept for a session
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscriptions_saved_at_the_same_time_are_all_in_the_file() {
+    for _ in 0..10 {
+        let (_guard, dir) = temp();
+        let mqtt = broker("", "", Some(&dir));
+        let mut clients = Vec::new();
+        for i in 0..24 {
+            clients.push(Client::resume(&mqtt, &format!("c{i:02}")).await);
+        }
+        let mut tasks = Vec::new();
+        for (i, mut client) in clients.into_iter().enumerate() {
+            // Of different lengths, so a file written twice at once is garbled
+            let filter = format!("x/{}", "y".repeat(i * 50));
+            tasks.push(tokio::spawn(async move {
+                client.subscribe(&filter, 1).await;
+                client
+            }));
+        }
+        for task in tasks {
+            // Keeps the connection open
+            std::mem::forget(task.await.unwrap());
+        }
+        let saved = Snapshot::load(&dir.join("mqtt.dat")).unwrap();
+        let saved: Vec<(&str, usize)> = saved
+            .sessions
+            .iter()
+            .map(|s| (&s.client_id[..], s.filters.len()))
+            .collect();
+        assert_eq!(saved.len(), 24);
+        assert!(saved.iter().all(|(_, filters)| *filters == 1), "{saved:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_client_can_subscribe_when_its_session_cannot_be_saved() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    // In the way of the file
+    std::fs::create_dir(dir.join("mqtt.dat")).unwrap();
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("a", 1).await;
+    client.publish("a", "x").await;
+    assert!(mqtt.needs_saving());
+
+    std::fs::remove_dir(dir.join("mqtt.dat")).unwrap();
+    mqtt.save_unless(|_| false, false).await;
+    assert!(!mqtt.needs_saving());
+    let saved = Snapshot::load(&dir.join("mqtt.dat")).unwrap();
+    assert_eq!(saved.sessions[0].filters.len(), 1);
+}
+
+#[test]
+fn a_subscription_can_be_replaced_without_missing_a_message() {
+    let mqtt = broker("", "max_queued_messages: 1000000", None);
+    let mut session = mqtt.new_session("dev".into(), true);
+    let filter = Bytes::from_static(b"t/#");
+    let subscribe = |session: &mut Session, sub_id| {
+        let request = FilterRequest { options: 1, sub_id };
+        let (subjects, group) = filter_subjects(&filter).unwrap();
+        let rap = &mqtt.rap_filters;
+        session.subscribe(&mqtt.broker, rap, filter.clone(), &subjects, group, request);
+    };
+    subscribe(&mut session, 1);
+    const N: usize = 100_000;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..N {
+                let msg = Message {
+                    subject: Bytes::from_static(b"t.x"),
+                    reply: None,
+                    headers: None,
+                    payload: Bytes::new(),
+                };
+                mqtt.broker.publish(msg, 0, false, 1);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let mut id = 1;
+        while !done.load(Ordering::Relaxed) {
+            id += 1;
+            subscribe(&mut session, id);
+        }
+    });
+    assert_eq!(session.rx.len(), N);
+}
+
+#[tokio::test]
+async fn qos_0_messages_do_not_take_the_place_of_others_while_a_client_is_offline() {
+    let mqtt = broker("", "max_queued_messages: 5", None);
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("#", 1).await;
+    client.vanish().await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for i in 0..10 {
+        publisher.send(&publish("m", &i.to_string(), 0, 0)).await;
+    }
+    publisher.publish("cmd", "restart").await;
+    let mut client = Client::resume(&mqtt, "dev").await;
+    assert_eq!(client.payloads().await, ["restart"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn qos_0_messages_left_when_a_client_goes_offline_make_room() {
+    let mqtt = broker("", "max_queued_messages: 5", None);
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("#", 1).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    // Never acknowledged, so what follows waits in the queue
+    for _ in 0..MAX_INFLIGHT {
+        publisher.publish("cmd", "first").await;
+    }
+    publisher.publish("cmd", "a").await;
+    for _ in 0..4 {
+        publisher.send(&publish("m", "x", 0, 0)).await;
+    }
+    publisher.ping().await;
+    client.vanish().await;
+    for payload in ["b", "c", "d", "e", "too many"] {
+        publisher.publish("cmd", payload).await;
+    }
+    let mut client = Client::resume(&mqtt, "dev").await;
+    let mut acks = Vec::new();
+    for m in client.messages().await {
+        assert_eq!(m.payload, "first");
+        acks.extend(ack(PUBACK, m.pid));
+    }
+    client.send(&acks).await;
+    assert_eq!(client.payloads().await, ["a", "b", "c", "d", "e"]);
+}
+
+#[tokio::test]
+async fn a_queue_keeps_its_limits_over_restarts() {
+    for (limits, expected) in [
+        ("max_queued_messages: 5", 5),
+        // Each counts for about 1,130 bytes
+        ("max_queued_bytes: 3500", 3),
+    ] {
+        let (_guard, dir) = temp();
+        let mut mqtt = broker("", limits, Some(&dir));
+        let mut client = Client::resume(&mqtt, "dev").await;
+        client.subscribe("t", 1).await;
+        client.disconnect().await;
+        for _ in 0..3 {
+            let mut publisher = Client::connect(&mqtt, "publisher").await;
+            for i in 0..8 {
+                publisher.publish("t", &format!("{i:01000}")).await;
+            }
+            mqtt.shutdown().await;
+            mqtt = broker("", limits, Some(&dir));
+        }
+        let mut client = Client::resume(&mqtt, "dev").await;
+        let got = client.messages().await;
+        assert_eq!(got.len(), expected, "{limits}");
+        // There is room again once they are delivered
+        for m in got {
+            client.send(&ack(PUBACK, m.pid)).await;
+        }
+        client.ping().await;
+        client.disconnect().await;
+        let mut publisher = Client::connect(&mqtt, "publisher").await;
+        for i in 0..8 {
+            publisher.publish("t", &format!("{i:01000}")).await;
+        }
+        let mut client = Client::resume(&mqtt, "dev").await;
+        assert_eq!(client.messages().await.len(), expected, "{limits}");
+    }
+}
+
+#[tokio::test]
+async fn wills_are_published_when_the_broker_stops() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let mut mapper = Client::resume(&mqtt, "mapper").await;
+    mapper.subscribe("health/#", 1).await;
+    mapper.disconnect().await;
+    let will = |id, topic, delay| Login {
+        id,
+        will: Some((topic, "down", delay)),
+        v5: Some((1000, 10)),
+        ..Login::default()
+    };
+    let _connected = Client::login(&mqtt, will("a", "health/a", 0)).await;
+    let _delayed = Client::login(&mqtt, will("b", "health/b", 500)).await;
+    let (gone, _) = Client::login(&mqtt, will("c", "health/c", 500)).await;
+    gone.vanish().await;
+    let (done, _) = Client::login(&mqtt, will("d", "health/d", 0)).await;
+    done.disconnect().await;
+    mqtt.shutdown().await;
+
+    let mqtt = broker("", "", Some(&dir));
+    let sorted = |got: Vec<Got>| {
+        let mut topics: Vec<String> = got.into_iter().map(|m| m.topic).collect();
+        topics.sort();
+        topics
+    };
+    // Both queued for a session, and retained
+    let mut mapper = Client::resume(&mqtt, "mapper").await;
+    let expected = ["health/a", "health/b", "health/c"];
+    assert_eq!(sorted(mapper.messages().await), expected);
+    let mut other = Client::connect(&mqtt, "other").await;
+    other.send(&subscribe("health/#", 0)).await;
+    assert_eq!(sorted(other.messages().await), expected);
+}
+
+#[tokio::test]
+async fn an_acknowledged_message_does_not_come_back_after_a_crash() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("t", 1).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.publish("t", "x").await;
+    let pid = client.messages().await[0].pid;
+    client.send(&ack(PUBACK, pid)).await;
+    client.ping().await;
+    // As on the timer
+    mqtt.sync_journal(Duration::from_secs(30)).await;
+    // The process ends without dropping the stores, which would write what
+    // they have in memory
+    std::mem::forget(mqtt);
+    let recent = dir.join("recent/mqtt-queue");
+    let (_, owed) = Journal::open(&dir.join("mqtt-queue"), Some(&recent), false).unwrap();
+    assert!(owed.is_empty(), "{owed:?}");
+}
+
+// ---- Exchanges
+
+#[tokio::test]
+async fn unacknowledged_messages_are_sent_again_in_order_after_the_ids_start_again() {
+    let mqtt = broker("", "", None);
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("t", 1).await;
+    {
+        // As after 65,530 messages
+        client.vanish().await;
+        let mut sessions = mqtt.sessions.lock().unwrap();
+        let Some(Slot::Offline(session)) = sessions.get_mut("dev") else {
+            panic!("not offline");
+        };
+        session.next_pid = 65_530;
+    }
+    let mut client = Client::resume(&mqtt, "dev").await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    let payloads: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+    for payload in &payloads {
+        publisher.publish("t", payload).await;
+    }
+    assert_eq!(client.payloads().await, payloads);
+    client.vanish().await;
+    let mut client = Client::resume(&mqtt, "dev").await;
+    let again = client.messages().await;
+    assert!(again.iter().all(|m| m.dup));
+    let again: Vec<String> = again.into_iter().map(|m| m.payload).collect();
+    assert_eq!(again, payloads);
+}
+
+#[tokio::test]
+async fn no_more_than_the_receive_maximum_is_sent_again_at_once() {
+    let mqtt = broker("", "", None);
+    let login = |receive_maximum| Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((1000, receive_maximum)),
+        ..Login::default()
+    };
+    let (mut client, _) = Client::login(&mqtt, login(100)).await;
+    client.send(&packet(0x82, &[0, 1, 0, 0, 1, b't', 1])).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for i in 0..20 {
+        publisher.publish("t", &i.to_string()).await;
+    }
+    // MQTT 5: an empty property block is part of the payload here
+    assert_eq!(client.messages().await.len(), 20);
+    client.vanish().await;
+    publisher.publish("t", "20").await;
+
+    let (mut client, _) = Client::login(&mqtt, login(5)).await;
+    let mut got = Vec::new();
+    loop {
+        let some = client.messages().await;
+        assert!(some.len() <= 5, "{} at once", some.len());
+        if some.is_empty() {
+            break;
+        }
+        for m in some {
+            client.send(&ack(PUBACK, m.pid)).await;
+            got.push(m.payload.trim_start_matches('\0').to_string());
+        }
+    }
+    let expected: Vec<String> = (0..=20).map(|i| i.to_string()).collect();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test]
+async fn a_qos_2_publish_sent_again_after_a_restart_is_not_delivered_twice() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let mut watcher = Client::resume(&mqtt, "watcher").await;
+    watcher.subscribe("t", 1).await;
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.send(&publish("t", "one", 2, 7)).await;
+    assert_eq!(client.read().await, Some((PUBREC, vec![0, 7])));
+    assert_eq!(watcher.payloads().await, ["one"]);
+    mqtt.shutdown().await;
+
+    let mqtt = broker("", "", Some(&dir));
+    let mut watcher = Client::resume(&mqtt, "watcher").await;
+    watcher.messages().await;
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client
+        .send(&publish_with("t", "one", 2, 7, false, true))
+        .await;
+    assert_eq!(client.read().await, Some((PUBREC, vec![0, 7])));
+    client.send(&ack(PUBREL, 7)).await;
+    assert_eq!(client.read().await, Some((PUBCOMP, vec![0, 7])));
+    assert_eq!(watcher.payloads().await, [""; 0]);
+    // Released, so the id can be used again
+    client.send(&publish("t", "two", 2, 7)).await;
+    assert_eq!(watcher.payloads().await, ["two"]);
+}
+
+#[tokio::test]
+async fn qos_2_messages_for_a_client_are_neither_lost_nor_doubled_by_a_restart() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let mut client = Client::resume(&mqtt, "dev").await;
+    client.subscribe("t", 2).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for (pid, payload) in [(1, "done"), (2, "received"), (3, "sent")] {
+        publisher.send(&publish("t", payload, 2, pid)).await;
+    }
+    let got = client.messages().await;
+    let pids: Vec<u16> = got.iter().map(|m| m.pid).collect();
+    client.send(&ack(PUBREC, pids[0])).await;
+    client.send(&ack(PUBREC, pids[1])).await;
+    assert_eq!(client.packets().await.len(), 2);
+    client.send(&ack(PUBCOMP, pids[0])).await;
+    client.ping().await;
+    mqtt.shutdown().await;
+
+    let mqtt = broker("", "", Some(&dir));
+    // The ids are only good for the start after a clean stop
+    let saved = Snapshot::load(&dir.join("mqtt.dat")).unwrap();
+    assert!(saved.sessions.iter().all(|s| s.exchanges.is_none()));
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.send(&publish("t", "new", 2, 1)).await;
+    publisher.ping().await;
+    let mut client = Client::resume(&mqtt, "dev").await;
+    let packets = client.packets().await;
+    assert_eq!(packets[0], (PUBREL, pids[1].to_be_bytes().to_vec()));
+    let got: Vec<Got> = packets.iter().filter_map(message).collect();
+    let got: Vec<(&str, u16, bool)> = got.iter().map(|m| (&m.payload[..], m.pid, m.dup)).collect();
+    assert_eq!(got, [("sent", pids[2], true), ("new", pids[2] + 1, false)]);
+}
+
+#[tokio::test]
+async fn after_a_crash_packet_ids_do_not_start_at_1_again() {
+    let (_guard, dir) = temp();
+    let crashed = broker("", "", Some(&dir));
+    for i in 0..5 {
+        let mut client = Client::resume(&crashed, &format!("c{i}")).await;
+        client.subscribe("t", 2).await;
+    }
+    let mqtt = broker("", "", Some(&dir));
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.publish("t", "x").await;
+    let mut pids = Vec::new();
+    for i in 0..5 {
+        let mut client = Client::resume(&mqtt, &format!("c{i}")).await;
+        pids.push(client.messages().await[0].pid);
+    }
+    assert!(pids.iter().any(|pid| *pid > 1), "{pids:?}");
+}
+
+#[tokio::test]
+async fn an_error_after_a_pubrec_ends_the_exchange() {
+    let (_guard, dir) = temp();
+    let mqtt = broker("", "", Some(&dir));
+    let login = Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((1000, 10)),
+        ..Login::default()
+    };
+    let (mut client, _) = Client::login(&mqtt, login).await;
+    client.send(&packet(0x82, &[0, 1, 0, 0, 1, b't', 2])).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher.send(&publish("t", "x", 2, 1)).await;
+    let pid = client.messages().await[0].pid.to_be_bytes();
+    client.send(&packet(PUBREC, &pid)).await;
+    client.send(&packet(PUBREC, &[pid[0], pid[1], 0x80])).await;
+    client.packets().await;
+    mqtt.shutdown().await;
+    drop(mqtt);
+    let (_, owed) = Journal::open(&dir.join("mqtt-queue"), None, true).unwrap();
+    assert!(owed.is_empty(), "{owed:?}");
+}

@@ -14,7 +14,7 @@ the `nats` CLI, or a NATS client library in an application.
 
 ## Topics and subjects {#topics-and-subjects}
 
-MQTT and NATS clients see the same messages. An MQTT topic is a NATS subject, mapped as nats-server does:
+MQTT and NATS clients see the same messages. An MQTT topic is a NATS subject, mapped as nats-server does (which refuses topics with spaces):
 
 | MQTT | NATS |
 |---|---|
@@ -22,6 +22,7 @@ MQTT and NATS clients see the same messages. An MQTT topic is a NATS subject, ma
 | `+` and `#` wildcards | `*` and `>` wildcards; `a/#` matches the subjects `a` and `a.>` |
 | empty level, as in `te/device/main///m/env` | token `/`: `te.device.main././.m.env` |
 | `.` inside a level | `//` |
+| space inside a level | `/%20`: `my topic` is `my/%20topic` |
 
 Most %%te%% topics have empty levels, so their subjects have `/` tokens:
 
@@ -34,8 +35,10 @@ Most %%te%% topics have empty levels, so their subjects have `/` tokens:
 A filter that ends in `>`, such as `te.device.child1.>`, catches both forms.
 To filter on the kind of message, give each level a wildcard: `te.*.*.*.*.m.>` matches the measurements of every entity.
 
-Messages published by NATS clients reach MQTT subscribers with QoS 0.
+Messages published by NATS clients reach MQTT subscribers with QoS 0, so they are not kept for an MQTT client that is offline.
 An MQTT topic level that is exactly `*` or `>` is refused, as it would be a NATS wildcard.
+A subject that is not a valid MQTT topic, because it contains `+` or `#`, is not sent to MQTT clients.
+Subjects that start with `$` reach only MQTT clients whose filter starts with `$` too.
 
 ## Publish, subscribe and request
 

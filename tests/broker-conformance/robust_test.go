@@ -8,6 +8,7 @@ package conformance
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -83,6 +84,26 @@ func (c *rawConn) closedAfter(timeout time.Duration) string {
 		c.t.Fatalf("the broker kept the connection open (got %q)", data)
 	}
 	return string(data)
+}
+
+// packet reads one MQTT packet: its first byte and its body.
+func (c *rawConn) packet() (byte, []byte) {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	first, err := c.r.ReadByte()
+	if err != nil {
+		c.t.Fatalf("read packet: %v", err)
+	}
+	// The remaining length is a varint, as those of encoding/binary
+	n, err := binary.ReadUvarint(c.r)
+	if err != nil {
+		c.t.Fatalf("read packet length: %v", err)
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(c.r, body); err != nil {
+		c.t.Fatalf("read packet: %v", err)
+	}
+	return first, body
 }
 
 // natsHandshake reads INFO and sends CONNECT.
@@ -260,5 +281,38 @@ func TestMQTTRobust_UnfinishedPacketsDoNotStallTheBroker(t *testing.T) {
 		c := dialRaw(t, broker.MQTTPort)
 		c.send([]byte{0x10, 0xff, 0xff, 0xff, 0x7f, 0, 4, 'M', 'Q', 'T', 'T'})
 	}
+	mqttStillServes(t)
+}
+
+func TestMQTTRobust_TopicsWithTooManyLevelsAreRefused(t *testing.T) {
+	requireTier(t, "mqtt-robust")
+	skipKnownDeviation(t, "nats-server has no limit", KindNATS)
+	topic := func(separators int) string { return strings.Repeat("a/", separators) + "a" }
+	connect := mqttPacket(0x10, append(append(mqttString("MQTT"), 4, 2, 0, 60), mqttString(uniq("deep"))...))
+	subscribe := func(topic string) []byte {
+		return mqttPacket(0x82, append(append([]byte{0, 1}, mqttString(topic)...), 0))
+	}
+	c := dialRaw(t, broker.MQTTPort)
+	c.send(connect)
+	c.packet()
+	c.send(subscribe(topic(200)))
+	if typ, body := c.packet(); typ != 0x90 || body[2] != 0 {
+		t.Fatalf("SUBACK: %x %x", typ, body)
+	}
+	c.send(mqttPacket(0x30, append(mqttString(topic(200)), 'x')))
+	if typ, _ := c.packet(); typ != 0x30 {
+		t.Fatalf("expected the message, got %x", typ)
+	}
+	c.send(mqttPacket(0x30, append(mqttString(topic(201)), 'x')))
+	if got := c.closedAfter(5 * time.Second); got != "" {
+		t.Fatalf("expected the connection to be closed, got %x", got)
+	}
+	// Deep enough to overflow the stack of a broker that recurses per level.
+	// The broker may answer with an error or close the connection.
+	c = dialRaw(t, broker.MQTTPort)
+	c.send(connect)
+	c.packet()
+	c.send(subscribe(topic(32000)))
+	time.Sleep(200 * time.Millisecond)
 	mqttStillServes(t)
 }

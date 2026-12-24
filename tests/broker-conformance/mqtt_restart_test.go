@@ -8,6 +8,7 @@ package conformance
 // power loss as well needs the broker's fsync-before-ack setting.
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
@@ -144,5 +145,69 @@ collect:
 	}
 	if len(got) != len(want) {
 		t.Errorf("got %d retained messages, want %d", len(got), len(want))
+	}
+}
+
+func TestMQTTRestart_WillIsSentWhenTheBrokerStops(t *testing.T) {
+	requireTier(t, "mqtt-restart")
+	topic := uniq("stopwill") + "/dev"
+	connectMQTT(t, uniq("dev"), func(o *mqtt.ClientOptions) { o.SetWill(topic, "down", 1, true) })
+	broker.Stop()
+	if err := broker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sub := connectMQTT(t, uniq("sub"))
+	if m := recv(t, receive(t, sub, topic, 1)); string(m.Payload()) != "down" {
+		t.Fatalf("got %q", m.Payload())
+	}
+}
+
+// A QoS 2 message that was received but not released before the broker was
+// stopped is not delivered again when the client sends it once more.
+func TestMQTTRestart_QoS2IsExactlyOnceOverARestart(t *testing.T) {
+	requireTier(t, "mqtt-restart")
+	id, topic := uniq("dev"), uniq("qos2")+"/t"
+	login := func() *rawConn {
+		c := dialRaw(t, broker.MQTTPort)
+		c.send(mqttPacket(0x10, append(append(mqttString("MQTT"), 4, 0, 0, 60), mqttString(id)...)))
+		if typ, body := c.packet(); typ != 0x20 || body[1] != 0 {
+			t.Fatalf("CONNACK: %x %x", typ, body)
+		}
+		return c
+	}
+	publish := func(c *rawConn, first byte) {
+		c.send(mqttPacket(first, append(append(mqttString(topic), 0, 7), "once"...)))
+		if typ, body := c.packet(); typ != 0x50 || !bytes.Equal(body, []byte{0, 7}) {
+			t.Fatalf("PUBREC: %x %x", typ, body)
+		}
+	}
+	// Brokers may pass the message on when it is received or when it is
+	// released, before or after the restart: the total counts.
+	ch := make(chan mqtt.Message, 10)
+	watcher := uniq("watcher")
+	watch := func(o *mqtt.ClientOptions) {
+		o.SetCleanSession(false).SetDefaultPublishHandler(func(_ mqtt.Client, m mqtt.Message) { ch <- m })
+	}
+	sub := connectMQTT(t, watcher, watch)
+	wait(t, sub.Subscribe(topic, 1, nil))
+	publish(login(), 0x34)
+	time.Sleep(200 * time.Millisecond)
+	sub.Disconnect(100)
+	broker.Stop()
+	if err := broker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	connectMQTT(t, watcher, watch)
+	c := login()
+	publish(c, 0x3c)
+	c.send(mqttPacket(0x62, []byte{0, 7}))
+	if typ, _ := c.packet(); typ != 0x70 {
+		t.Fatalf("PUBCOMP: %x", typ)
+	}
+	recv(t, ch)
+	select {
+	case m := <-ch:
+		t.Fatalf("delivered twice: %q", m.Payload())
+	case <-time.After(500 * time.Millisecond):
 	}
 }

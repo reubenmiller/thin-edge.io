@@ -74,6 +74,8 @@ nix = { workspace = true, features = ["fs", "mman", "net"] }
 pretty_assertions = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+# To pause the time in tests of timeouts
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Only where the `service` feature builds

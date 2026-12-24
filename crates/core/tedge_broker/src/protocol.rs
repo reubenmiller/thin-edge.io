@@ -312,6 +312,11 @@ fn put_decimal(out: &mut BytesMut, n: usize) {
     out.put_slice(&digits[start..]);
 }
 
+/// Tokens a subject can have. nats-server has no limit but the length of a
+/// line. MQTT topics have fewer levels ([crate::mqtt]), which leaves room for
+/// the prefix of a JetStream API subject that ends in a filter.
+pub(crate) const MAX_TOKENS: usize = 256;
+
 /// Checks a subject that messages are published to: non-empty tokens
 ///
 /// Like nats-server outside pedantic mode, wildcard characters are allowed:
@@ -339,6 +344,7 @@ pub(crate) fn is_valid_subscribe_subject(subject: &[u8]) -> bool {
 fn is_valid_subject(subject: &[u8]) -> bool {
     !subject.is_empty()
         && subject.split(|b| *b == b'.').all(|t| !t.is_empty())
+        && subject.iter().filter(|b| **b == b'.').count() < MAX_TOKENS
         && !subject.iter().any(|b| b.is_ascii_whitespace())
 }
 
@@ -484,6 +490,10 @@ mod tests {
         assert!(!is_valid_subscribe_subject(b"a.>.b"));
         assert!(is_valid_subscribe_subject(b"a.*.b.>"));
         assert!(!is_valid_subscribe_subject(b"a..b"));
+        let long = |tokens: usize| vec!["a"; tokens].join(".");
+        assert!(is_valid_subscribe_subject(long(MAX_TOKENS).as_bytes()));
+        assert!(!is_valid_subscribe_subject(long(MAX_TOKENS + 1).as_bytes()));
+        assert!(!is_valid_publish_subject(long(MAX_TOKENS + 1).as_bytes()));
     }
 
     #[test]

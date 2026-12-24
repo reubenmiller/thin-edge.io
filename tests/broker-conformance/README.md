@@ -137,6 +137,8 @@ always runs every check. Currently:
 | Test | Reference | Why |
 |---|---|---|
 | `TestMQTTRestart_OfflineQueueSurvivesCrash`, `TestMQTTRestart_RetainedSurvivesCrash` | mosquitto | it writes its persistence file only on autosave or shutdown, so a crash loses what was acknowledged since |
+| `TestMQTT_TopicsWithSpaces` | nats-server | it refuses topics with spaces |
+| `TestMQTTRobust_TopicsWithTooManyLevelsAreRefused` | nats-server | it has no limit; skipped |
 | `TestMQTTRestart_RetainedSurvivesCrash` (the cleared topic) | nats-server | a retained message cleared just before a crash can come back |
 | `TestMQTTFlow_SlowSubscriberLosesNothing` | mosquitto | it drops QoS 1 messages beyond `max_queued_messages` (1000) for a slow subscriber |
 | `TestMQTT5_SessionAndPropertiesSurviveACrash` | mosquitto | as for the `mqtt-restart` tier: a crash loses what was acknowledged since the last autosave |
