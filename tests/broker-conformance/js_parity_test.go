@@ -16,7 +16,7 @@ func init() {
 		Name:        "js-parity",
 		Prefix:      "TestJSParity_",
 		Kinds:       NATSKinds,
-		Description: "JetStream corner cases held to nats-server: consumer filters on mirrors and sources, direct get by time and its limits, rollups taken from an origin",
+		Description: "JetStream corner cases held to nats-server: consumer filters on mirrors and sources, direct get by time and its limits, rollups taken from an origin, redelivery backoff and delay, and what the nats CLI shows",
 	})
 }
 
@@ -335,5 +335,131 @@ func TestJSParity_RollupsTakenFromAnOrigin(t *testing.T) {
 		if st.Msgs != tc.msgs || st.FirstSeq != tc.first {
 			t.Errorf("%s: %d messages from %d, want %d from %d", tc.s.CachedInfo().Config.Name, st.Msgs, st.FirstSeq, tc.msgs, tc.first)
 		}
+	}
+}
+
+// What the nats CLI shows or relies on, besides what client libraries use.
+
+func TestJSParity_StreamSettingsOfTheCLI(t *testing.T) {
+	requireTier(t, "js-parity")
+	js, ctx := newJS(t, connectNATS(t))
+
+	// nats stream add --first-sequence
+	name := uniq("CLIF")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}, FirstSeq: 1000})
+	ack, err := js.Publish(ctx, name, []byte("x"))
+	if err != nil || ack.Sequence != 1000 {
+		t.Errorf("first message of a stream starting at 1000: %+v %v", ack, err)
+	}
+
+	// nats stream gaps
+	publishN(t, js, name, 5)
+	for _, seq := range []uint64{1001, 1003} {
+		if err := s.DeleteMsg(ctx, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := s.Info(ctx, jetstream.WithDeletedDetails(true))
+	if err != nil || fmt.Sprint(info.State.Deleted) != "[1001 1003]" {
+		t.Errorf("deleted messages %v %v, want [1001 1003]", info.State.Deleted, err)
+	}
+
+	// A mirror is up to date although the origin's last messages are gone.
+	if err := s.DeleteMsg(ctx, 1005); err != nil {
+		t.Fatal(err)
+	}
+	mirror := createStream(t, js, ctx, jetstream.StreamConfig{Name: uniq("CLIM"), Mirror: &jetstream.StreamSource{Name: name}})
+	waitMsgs(t, mirror, 3, "mirrored")
+	waitFor(t, "the mirror to have no lag", func() bool {
+		info, err := mirror.Info(ctx)
+		return err == nil && info.Mirror != nil && info.Mirror.Lag == 0
+	})
+
+	// nats stream seal
+	cfg := jetstream.StreamConfig{Name: uniq("CLIS"), MaxAge: time.Hour, AllowRollup: true}
+	createStream(t, js, ctx, cfg)
+	cfg.Sealed = true
+	sealed, err := js.UpdateStream(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := sealed.CachedInfo().Config
+	if c.MaxAge != 0 || c.Discard != jetstream.DiscardNew || !c.DenyDelete || !c.DenyPurge || c.AllowRollup {
+		t.Errorf("a sealed stream can still change: %+v", c)
+	}
+
+	nc := connectNATS(t)
+	for _, subject := range []string{"", "a..b"} {
+		reply, err := nc.Request("$JS.API.STREAM.CREATE.CLIBAD", []byte(fmt.Sprintf(`{"name":"CLIBAD","subjects":[%q],"retention":"limits","storage":"file","num_replicas":1,"max_consumers":-1,"max_msgs":-1,"max_bytes":-1,"max_msgs_per_subject":-1}`, subject)), 2*time.Second)
+		if err != nil || !strings.Contains(string(reply.Data), `"err_code":10052`) {
+			t.Errorf("a stream with subject %q: %v %v", subject, reply, err)
+		}
+	}
+	if ip, err := nc.GetClientIP(); err != nil || !ip.IsLoopback() {
+		t.Errorf("client address in INFO: %v %v", ip, err)
+	}
+}
+
+func TestJSParity_RedeliveryBackoffAndDelay(t *testing.T) {
+	requireTier(t, "js-parity")
+	js, ctx := newJS(t, connectNATS(t))
+	name := uniq("BACK")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	publishN(t, js, name, 1)
+	next := func(c jetstream.Consumer) (*jetstream.MsgMetadata, jetstream.Msg) {
+		t.Helper()
+		m, err := c.Next(jetstream.FetchMaxWait(5 * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := m.Metadata()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta, m
+	}
+
+	c, err := s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "backoff", AckPolicy: jetstream.AckExplicitPolicy,
+		MaxDeliver: 4, BackOff: []time.Duration{200 * time.Millisecond, 900 * time.Millisecond}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.CachedInfo().Config.AckWait; got != 200*time.Millisecond {
+		t.Errorf("ack wait %v, want the first backoff", got)
+	}
+	var last time.Time
+	for i, least := range []time.Duration{0, 200 * time.Millisecond, 900 * time.Millisecond, 900 * time.Millisecond} {
+		meta, _ := next(c)
+		if waited := time.Since(last); waited < least-50*time.Millisecond {
+			t.Errorf("delivery %d came after %v, want at least %v", i+1, waited, least)
+		}
+		last = time.Now()
+		if meta.NumDelivered != uint64(i+1) || meta.Sequence.Consumer != uint64(i+1) {
+			t.Errorf("delivery %d: %+v", i+1, meta)
+		}
+	}
+	_, err = s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "bad", AckPolicy: jetstream.AckExplicitPolicy,
+		MaxDeliver: 1, BackOff: []time.Duration{time.Second, time.Second}})
+	expectErrCode(t, "more backoffs than deliveries", err, 10116)
+
+	c, err = s.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Durable: "delay", AckPolicy: jetstream.AckExplicitPolicy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, m := next(c)
+	if err := m.NakWithDelay(700 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, m = next(c)
+	if waited := time.Since(start); waited < 600*time.Millisecond {
+		t.Errorf("came again %v after a nak with a delay of 700ms", waited)
+	}
+	if err := m.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.Info(ctx)
+	if err != nil || info.Delivered.Last == nil || info.AckFloor.Last == nil {
+		t.Errorf("times of the last delivery and ack: %+v %v", info, err)
 	}
 }

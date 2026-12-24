@@ -165,7 +165,8 @@ impl Stream {
                 created,
             },
         )?;
-        let store = StreamStore::open(&dir.join("msgs"), store_config(&config))?;
+        let mut store = StreamStore::open(&dir.join("msgs"), store_config(&config))?;
+        store.skip_to(config.first_seq)?;
         Stream {
             json_name: json_string(&config.name),
             name: config.name.clone(),
@@ -299,7 +300,8 @@ impl Stream {
             self.sources_dirty = true;
         }
         let source = &mut self.sources[index];
-        source.lag = origin_last.saturating_sub(source.seq);
+        // The messages left to look at: the origin may have dropped its last ones.
+        source.lag = origin.store.count_from(source.seq + 1);
         if taken == 0 && source.error.as_ref().is_some_and(|e| e.code == 404) {
             source.error = None;
         }
@@ -645,6 +647,9 @@ impl Stream {
                     duplicate: true,
                 });
             }
+        }
+        if header(headers, "Nats-Batch-Id").is_some() {
+            return Err(ApiError::new(400, 10174, "atomic publish is disabled"));
         }
         let state = self.store.state();
         if let Some(expected) = header(headers, "Nats-Expected-Last-Msg-Id") {

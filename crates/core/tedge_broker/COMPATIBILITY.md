@@ -81,15 +81,21 @@ until it lands, treat it as not supported.
 | Rollup headers (`Nats-Rollup`) | supported | `sub` and `all`, with `allow_rollup_hdrs` |
 | Mirrors and sources | supported | streams of the same server, with filters and subject transforms; `external` (other domains or accounts) is not supported; tier `js-advanced` |
 | Stream subject transforms, republish, per-message TTL, counters, scheduling | not supported | refused with error 10052; features of newer nats-server versions than the one reported |
+| Atomic and fast batch publish | not supported | `allow_atomic` and `allow_batched` are taken off the configuration, as clients set them for any server version; a message of an atomic batch is refused with error 10174 |
+| Backup and restore (`STREAM.SNAPSHOT`, `STREAM.RESTORE`), `CONSUMER.RESET` | not supported | error 10003 |
+| Advisories and metrics (`$JS.EVENT.>`), message tracing | not supported | |
+| First sequence of a stream (`first_seq`), `deleted_details` | supported | at most 100,000 deleted sequences are listed; tier `js-parity` |
 | Consumers: durable and ephemeral, pull and push | supported | tier `js` |
 | Deliver policies: all, last, new, by start sequence, by start time, last per subject | supported | |
 | Ack policies: explicit, all, none; `ack_wait` redelivery, `max_deliver`, `max_ack_pending` | supported | |
-| Replay policy `instant` | supported | `original` (replay at the original pace) is not supported: messages are delivered at once |
+| Replay policy `instant` | supported | `original` (replay at the original pace) is refused with error 10012 |
+| `backoff`, negative acks with a delay | supported | tier `js-parity` |
 | Filter subjects (one or several), `headers_only`, idle heartbeats | supported | |
 | Pull request limits: `max_waiting`, `max_batch`, `max_expires`, `max_bytes` | supported | 409 and 408 statuses as nats-server sends them; tier `js-advanced` |
 | Flow control for push consumers | supported | asks for an answer after about 1 MiB, stops at 2 MiB until answered |
 | Pausing consumers (`pause_until`, `CONSUMER.PAUSE`) | supported | |
-| `backoff`, `rate_limit_bps`, `sample_freq`, pinned or overflow priority groups | not supported | |
+| `rate_limit_bps`, priority groups, ack policy `flow_control` | not supported | refused with error 10012 |
+| `sample_freq` | ignored | it only asks for metrics |
 | Key/value buckets (through client libraries) | supported | tier `kv` |
 | Object store (through client libraries) | supported | tier `objstore` |
 | Clustering, replicas > 1, leader election | out of scope | an edge broker runs as one server; a stream keeps one copy whatever `num_replicas` says (nats-server without a cluster refuses replicas > 1) |

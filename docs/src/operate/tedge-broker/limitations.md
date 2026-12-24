@@ -31,12 +31,32 @@ It does not have the following.
   - file storage only; memory streams are refused;
   - JetStream in at most one account;
   - no stream subject transforms, republish, per-message TTL, counters or scheduling;
-  - no consumer `backoff`, `rate_limit_bps`, `sample_freq` or priority groups, and no replay at the original pace;
+  - no atomic or fast batch publishing;
+  - no consumer `rate_limit_bps` or priority groups, no replay at the original pace, and no `flow_control` ack policy: a consumer asking for one is refused;
+  - no backup and restore of streams, no resetting of consumers, and no advisories or metrics (`$JS.EVENT.>`, so `sample_freq` has no effect);
+  - `compression` is accepted, but messages are stored uncompressed;
   - mirrors and sources only from streams of the same server.
 - **Accounts and operator mode**: no activation tokens, no account or user limits, and account updates
   need a restart (no `nats push`).
 - **Lame duck mode** and cluster `connect_urls` are not supported: clients reconnect after a restart.
 - **Websockets**: no compression (clients fall back to uncompressed frames), and a client certificate is never mapped to a user.
+
+## With the `nats` command line tool
+
+The [`nats` CLI](https://github.com/nats-io/natscli) works with `tedge-broker` for publishing, subscribing, requests and services,
+and for managing streams, consumers, key-value buckets and object stores. These commands do not work:
+
+| Command | Why |
+|---|---|
+| `nats server list`, `info`, `report` and others, `nats account report`, `nats top` | They need the `$SYS` account |
+| `nats backup`, `nats stream backup` and `restore`, `nats account backup` | Streams can not be backed up over the network. To back up the broker, stop it and copy its data directory |
+| `nats consumer reset`, `nats consumer unpin` | Not supported |
+| `nats events`, `nats trace` | The broker sends no events and does not trace messages: `events` shows nothing, and `trace` times out |
+| `nats bench js pub atomic` and `fast`, `nats counter` | They need features of newer nats-server versions |
+
+`nats server check jetstream` reports a stream created with more than one replica as unhealthy, as the broker only keeps one copy.
+`nats stream info` and `report` show smaller sizes than for nats-server, because the broker counts the subject, headers and payload of a message, without the overhead of storing it.
+The limit `max_bytes` counts the same way.
 
 ## Packaging
 

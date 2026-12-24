@@ -973,6 +973,25 @@ impl StreamStore {
             .map_or(self.last_seq + 1, |s| s.first_seq)
     }
 
+    /// The sequences after `first_seq` that hold no message, up to `max` of them
+    pub fn deleted_seqs(&self, max: usize) -> Vec<u64> {
+        let mut missing: Vec<u64> = self
+            .deleted
+            .range(self.first_seq..)
+            .copied()
+            .take(max)
+            .collect();
+        // Sequences skipped between segments are not in `deleted`.
+        for pair in self.segments.windows(2) {
+            let gap = pair[0].next_seq.max(self.first_seq)..pair[1].first_seq;
+            missing.extend(gap.take(max));
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        missing.truncate(max);
+        missing
+    }
+
     /// Moves `first_seq` past deleted messages and unused sequences
     fn skip_dead_front(&mut self) {
         loop {

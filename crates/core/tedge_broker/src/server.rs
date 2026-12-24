@@ -673,7 +673,7 @@ impl Broker {
             return;
         };
         // As nats-server: INFO in plain text, then the client starts TLS.
-        if let Err(e) = stream.write_all(self.info(id).as_bytes()).await {
+        if let Err(e) = stream.write_all(self.info(id, &peer).as_bytes()).await {
             debug!("Client {id} ({peer}) closed: {e}");
             return;
         }
@@ -730,7 +730,8 @@ impl Broker {
             blocked: Vec::new(),
         };
         debug!("Client {id} connected from {peer}");
-        match conn.run(stream, send_info).await {
+        let info = send_info.then(|| self.info(id, &peer));
+        match conn.run(stream, info).await {
             Ok(()) => debug!("Client {id} ({peer}) disconnected"),
             Err(e) => debug!("Client {id} ({peer}) closed: {e}"),
         }
@@ -1236,8 +1237,12 @@ impl Broker {
         }
     }
 
-    fn info(&self, client_id: u64) -> String {
-        format!("INFO {}\r\n", self.info_json(client_id))
+    fn info(&self, client_id: u64, peer: &str) -> String {
+        let mut info = self.info_json(client_id);
+        if let Ok(peer) = peer.parse::<std::net::SocketAddr>() {
+            info["client_ip"] = peer.ip().to_canonical().to_string().into();
+        }
+        format!("INFO {info}\r\n")
     }
 
     /// The fields of INFO; websocket clients get it with their listener's
@@ -1364,7 +1369,7 @@ enum ConnectionError {
 }
 
 impl Connection {
-    async fn run<S>(&mut self, stream: S, send_info: bool) -> Result<(), ConnectionError>
+    async fn run<S>(&mut self, stream: S, info: Option<String>) -> Result<(), ConnectionError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -1378,10 +1383,8 @@ impl Connection {
         let mut ping =
             tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
 
-        if send_info {
-            writer
-                .write_all(self.broker.info(self.client.id).as_bytes())
-                .await?;
+        if let Some(info) = info {
+            writer.write_all(info.as_bytes()).await?;
         }
         let auth_deadline = tokio::time::sleep(self.auth.timeout);
         tokio::pin!(auth_deadline);

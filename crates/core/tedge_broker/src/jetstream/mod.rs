@@ -72,6 +72,9 @@ const QUEUE: usize = 65_536;
 const MAX_BATCH: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
 const PAGE: usize = 256;
+/// Deleted sequences `STREAM.INFO` lists at most, to bound the size of its answer
+const MAX_DELETED_DETAILS: usize = 100_000;
+
 /// Subjects per page of `STREAM.INFO` with `subjects_filter`
 const SUBJECTS_PAGE: usize = 100_000;
 
@@ -715,6 +718,7 @@ impl Engine {
         config.normalize();
         config.check_storage()?;
         config.validate(Some(&self.stream(name)?.config))?;
+        config.apply_seal();
         if self.has_cycle(name, &config) {
             return Err(ApiError::detected_cycle());
         }
@@ -752,6 +756,12 @@ impl Engine {
         let request: StreamInfoRequest = parse_or_default(payload)?;
         let stream = self.stream(name)?;
         let mut info = stream.info()?;
+        if request.deleted_details {
+            let deleted = stream.store.deleted_seqs(MAX_DELETED_DETAILS);
+            if !deleted.is_empty() {
+                info["state"]["deleted"] = json!(deleted);
+            }
+        }
         if let Some(filter) = request.subjects_filter.filter(|f| !f.is_empty()) {
             // Messages per subject, paged as nats-server pages them.
             let counts = stream.subject_counts(filter.as_bytes())?;

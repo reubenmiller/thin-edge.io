@@ -285,6 +285,122 @@ fn pull_consumer_delivers_with_ack_subjects_and_redelivers_unacked() {
 }
 
 #[test]
+fn every_delivery_takes_a_consumer_sequence() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    t.publish("S", None, "a");
+    t.publish("S", None, "b");
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "explicit"}),
+    );
+    let first = t.fetch("S", "w", 1);
+    t.send(&first[0].1, None, None, "-NAK");
+    let again = t.fetch("S", "w", 1);
+    assert!(again[0].1.starts_with("$JS.ACK.S.w.2.1.2."), "{again:?}");
+    let next = t.fetch("S", "w", 1);
+    assert!(next[0].1.starts_with("$JS.ACK.S.w.1.2.3."), "{next:?}");
+
+    // The floor counts from the first delivery of what is pending.
+    let before = t.request("CONSUMER.INFO.S.w", Value::Null);
+    assert_eq!(before["delivered"]["consumer_seq"], 3);
+    assert_eq!(before["ack_floor"]["consumer_seq"], 0);
+    assert!(before["delivered"]["last_active"].is_string(), "{before}");
+    assert_eq!(before["ack_floor"].get("last_active"), None);
+    t.send(&again[0].1, None, None, "+ACK");
+    let after = t.request("CONSUMER.INFO.S.w", Value::Null);
+    assert!(after["ack_floor"]["last_active"].is_string(), "{after}");
+}
+
+#[test]
+fn a_nak_can_delay_the_next_delivery() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    t.publish("S", None, "a");
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "explicit"}),
+    );
+    let got = t.fetch("S", "w", 1);
+    t.send(&got[0].1, None, None, "-NAK {\"delay\": 3600000000000}");
+    assert!(t.fetch("S", "w", 1).is_empty());
+    t.send(&got[0].1, None, None, "-NAK {\"delay\": 1}");
+    assert_eq!(t.fetch("S", "w", 1).len(), 1);
+}
+
+#[test]
+fn backoff_sets_how_long_each_delivery_waits_for_its_ack() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    t.publish("S", None, "a");
+    let hour = 3_600_000_000_000i64;
+    let config = json!({"durable_name": "w", "ack_policy": "explicit",
+                        "backoff": [1, hour], "max_deliver": 5});
+    let info = create_consumer(&mut t, "S", config);
+    assert_eq!(info["config"]["ack_wait"], 1);
+    assert_eq!(info["config"]["backoff"], json!([1, hour]));
+    // Due again at once after the first delivery, in an hour after the second.
+    assert_eq!(t.fetch("S", "w", 1).len(), 1);
+    assert_eq!(t.fetch("S", "w", 1).len(), 1);
+    assert!(t.fetch("S", "w", 1).is_empty());
+
+    let reply = t.request(
+        "CONSUMER.CREATE.S.x",
+        json!({"stream_name": "S", "config": {"durable_name": "x", "ack_policy": "explicit",
+               "backoff": [1, 2, 3], "max_deliver": 2}}),
+    );
+    assert_eq!(error_code(&reply), 10116, "{reply}");
+}
+
+#[test]
+fn unsupported_consumer_settings_are_refused() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    for setting in [
+        json!({"rate_limit_bps": 1000}),
+        json!({"replay_policy": "original"}),
+        json!({"priority_policy": "overflow", "priority_groups": ["g"]}),
+        json!({"priority_policy": "pinned_client"}),
+        json!({"ack_policy": "flow_control"}),
+    ] {
+        let mut config = json!({"durable_name": "w"});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(setting.as_object().unwrap().clone());
+        let reply = t.request(
+            "CONSUMER.CREATE.S.w",
+            json!({"stream_name": "S", "config": config}),
+        );
+        assert_eq!(error_code(&reply), 10012, "{reply}");
+    }
+    create_consumer(
+        &mut t,
+        "S",
+        json!({"durable_name": "w", "ack_policy": "none", "rate_limit_bps": 0,
+               "replay_policy": "instant", "priority_policy": "none", "sample_freq": "100%"}),
+    );
+}
+
+#[test]
+fn a_mirror_has_no_lag_once_it_has_all_messages_the_origin_holds() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "O"}));
+    for i in 1..=4 {
+        t.publish("O", None, &i.to_string());
+    }
+    // The origin's last messages are gone, so the mirror never gets there.
+    for seq in [3, 4] {
+        t.request("STREAM.MSG.DELETE.O", json!({"seq": seq}));
+    }
+    let info = create_stream(&mut t, json!({"name": "M", "mirror": {"name": "O"}}));
+    assert_eq!(info["state"]["messages"], 2, "{info}");
+    assert_eq!(info["mirror"]["lag"], 0, "{info}");
+}
+
+#[test]
 fn waiting_pull_requests_take_turns() {
     let mut t = TestEngine::new();
     create_stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
@@ -727,6 +843,65 @@ fn deny_delete_deny_purge_and_sealed_protect_messages() {
 }
 
 #[test]
+fn a_sealed_stream_no_longer_expires_messages() {
+    let mut t = TestEngine::new();
+    let day = 86_400_000_000_000i64;
+    create_stream(
+        &mut t,
+        json!({"name": "S", "max_age": day, "allow_rollup_hdrs": true}),
+    );
+    let reply = t.request(
+        "STREAM.UPDATE.S",
+        json!({"name": "S", "max_age": day, "allow_rollup_hdrs": true, "sealed": true}),
+    );
+    let config = &reply["config"];
+    assert_eq!(config["max_age"], 0, "{reply}");
+    assert_eq!(config["discard"], "new");
+    assert_eq!(config["deny_delete"], true);
+    assert_eq!(config["deny_purge"], true);
+    assert_eq!(config["allow_rollup_hdrs"], false);
+}
+
+#[test]
+fn a_stream_starts_at_its_first_sequence_also_after_a_restart() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S", "first_seq": 1000}));
+    t.restart();
+    assert_eq!(t.publish("S", None, "a")["seq"], 1000);
+    t.restart();
+    assert_eq!(info(&mut t, "S")["state"]["first_seq"], 1000);
+    assert_eq!(t.publish("S", None, "b")["seq"], 1001);
+}
+
+#[test]
+fn stream_subjects_have_to_be_valid() {
+    let mut t = TestEngine::new();
+    for subject in ["", "a..b", "a.>.b", "a b"] {
+        let reply = t.request(
+            "STREAM.CREATE.S",
+            json!({"name": "S", "subjects": [subject]}),
+        );
+        assert_eq!(error_code(&reply), 10052, "{subject:?}: {reply}");
+    }
+}
+
+#[test]
+fn stream_info_lists_deleted_messages_when_asked() {
+    let mut t = TestEngine::new();
+    create_stream(&mut t, json!({"name": "S"}));
+    for i in 1..=6 {
+        t.publish("S", None, &i.to_string());
+    }
+    for seq in [1, 3, 5] {
+        t.request("STREAM.MSG.DELETE.S", json!({"seq": seq}));
+    }
+    assert_eq!(info(&mut t, "S")["state"].get("deleted"), None);
+    let details = t.request("STREAM.INFO.S", json!({"deleted_details": true}));
+    // The first message is not a gap: the stream now starts at 2.
+    assert_eq!(details["state"]["deleted"], json!([3, 5]));
+}
+
+#[test]
 fn discard_new_refuses_with_the_limit_that_was_hit() {
     let mut t = TestEngine::new();
     let reply = t.request(
@@ -840,6 +1015,12 @@ fn unsupported_stream_settings_are_refused() {
         let reply = t.request("STREAM.CREATE.S", config);
         assert_eq!(error_code(&reply), 10052, "{reply}");
     }
+    // Atomic batches are only turned off: clients that set it for any server
+    // version still get their stream, and see that it is off.
+    let info = create_stream(&mut t, json!({"name": "B", "allow_atomic": true}));
+    assert_eq!(info["config"].get("allow_atomic"), None);
+    let reply = t.publish("B", Some("NATS/1.0\r\nNats-Batch-Id: 1\r\n\r\n"), "x");
+    assert_eq!(error_code(&reply), 10174, "{reply}");
     // Settings turned off are fine.
     create_stream(
         &mut t,

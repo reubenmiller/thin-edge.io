@@ -63,6 +63,9 @@ pub(crate) struct StreamConfig {
     pub allow_rollup_hdrs: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub discard_new_per_subject: bool,
+    /// Sequence of the first message; 0 for 1
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub first_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<SourceConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -80,8 +83,20 @@ const UNSUPPORTED_STREAM_SETTINGS: &[(&str, &str)] = &[
     ("allow_msg_ttl", "per-message TTL"),
     ("subject_delete_marker_ttl", "subject delete markers"),
     ("allow_msg_counter", "counters"),
-    ("allow_atomic", "atomic batch publish"),
     ("allow_msg_schedules", "message schedules"),
+];
+
+/// Settings that a server of the version this broker reports does not know,
+/// and which clients such as `nats bench js pub` set whatever the version:
+/// taken off the configuration, so that clients see they are off. The broker
+/// refuses to store an atomic batch, rather than store it as single messages.
+const IGNORED_STREAM_SETTINGS: &[&str] = &["allow_atomic", "allow_batched"];
+
+/// Settings of nats-server consumers that change what is delivered or when,
+/// and that this broker does not implement
+const UNSUPPORTED_CONSUMER_SETTINGS: &[(&str, &str)] = &[
+    ("rate_limit_bps", "a rate limit"),
+    ("priority_groups", "priority groups"),
 ];
 
 /// Where a mirror or a source takes its messages from
@@ -296,6 +311,9 @@ impl StreamConfig {
             };
         }
         self.num_replicas = self.num_replicas.max(1);
+        for key in IGNORED_STREAM_SETTINGS {
+            self.extra.remove(*key);
+        }
         for source in self.mirror.iter_mut().chain(self.sources.iter_mut()) {
             if source.filter_subject.as_deref() == Some("") {
                 source.filter_subject = None;
@@ -314,6 +332,13 @@ impl StreamConfig {
                     format!("{what} ({key}) is not supported"),
                 ));
             }
+        }
+        if self
+            .subjects
+            .iter()
+            .any(|s| !crate::protocol::is_valid_subscribe_subject(s.as_bytes()))
+        {
+            return Err(ApiError::new(500, 10052, "invalid subject"));
         }
         if !matches!(self.retention.as_str(), "limits" | "interest" | "workqueue") {
             return Err(ApiError::bad_request(format!(
@@ -363,6 +388,13 @@ impl StreamConfig {
                     400,
                     10031,
                     "stream mirrors can not also contain other sources",
+                ));
+            }
+            if self.first_seq > 0 {
+                return Err(ApiError::new(
+                    400,
+                    10143,
+                    "stream mirrors can not have first sequence configured",
                 ));
             }
             if mirror.filter_subject.is_some() && !mirror.subject_transforms.is_empty() {
@@ -429,6 +461,18 @@ impl StreamConfig {
             ));
         }
         Ok(())
+    }
+
+    /// A sealed stream never changes again, so nothing may expire, be
+    /// replaced or be removed; nats-server sets the same settings
+    pub fn apply_seal(&mut self) {
+        if self.sealed {
+            self.max_age = 0;
+            self.discard = "new".into();
+            self.deny_delete = true;
+            self.deny_purge = true;
+            self.allow_rollup_hdrs = false;
+        }
     }
 
     /// Only file storage is supported: refuses memory storage as nats-server
@@ -521,6 +565,10 @@ pub(crate) struct ConsumerConfig {
     /// Nanoseconds
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub ack_wait: i64,
+    /// Nanoseconds to wait for an ack of the first delivery, the second and
+    /// so on, instead of `ack_wait`; the last one repeats
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backoff: Vec<i64>,
     #[serde(default = "unlimited")]
     pub max_deliver: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,6 +617,9 @@ impl ConsumerConfig {
             self.name = self.durable_name.clone();
         }
         if self.acks() {
+            if let Some(first) = self.backoff.first() {
+                self.ack_wait = *first;
+            }
             if self.ack_wait <= 0 {
                 self.ack_wait = DEFAULT_ACK_WAIT;
             }
@@ -592,6 +643,41 @@ impl ConsumerConfig {
 
     /// Checks the settings nats-server checks against each other
     pub fn validate(&self) -> Result<(), ApiError> {
+        for (key, what) in UNSUPPORTED_CONSUMER_SETTINGS {
+            if self.extra.get(*key).is_some_and(is_set) {
+                return Err(ApiError::unsupported_consumer(what, key));
+            }
+        }
+        let is = |key: &str, off: &str| {
+            self.extra
+                .get(key)
+                .is_none_or(|v| !is_set(v) || v.as_str() == Some(off))
+        };
+        if !is("replay_policy", "instant") {
+            return Err(ApiError::unsupported_consumer(
+                "replay at the original pace",
+                "replay_policy",
+            ));
+        }
+        if !is("priority_policy", "none") {
+            return Err(ApiError::unsupported_consumer(
+                "priority groups",
+                "priority_policy",
+            ));
+        }
+        if !matches!(self.ack_policy.as_str(), "none" | "all" | "explicit") {
+            return Err(ApiError::unsupported_consumer(
+                &format!("ack policy {:?}", self.ack_policy),
+                "ack_policy",
+            ));
+        }
+        if self.max_deliver > 0 && self.backoff.len() as i64 > self.max_deliver {
+            return Err(ApiError::new(
+                400,
+                10116,
+                "max deliver is required to be > length of backoff values",
+            ));
+        }
         let push = self.deliver_subject.is_some();
         if !push && (self.idle_heartbeat > 0 || self.flow_control) {
             return Err(ApiError::new(
@@ -663,6 +749,13 @@ impl ConsumerConfig {
         Ok(())
     }
 
+    /// How long to wait for the ack of delivery number `count`
+    pub fn ack_wait_of(&self, count: u32) -> Duration {
+        let i = (count.max(1) as usize - 1).min(self.backoff.len().saturating_sub(1));
+        let wait = self.backoff.get(i).copied().unwrap_or(self.ack_wait);
+        nanos(wait).unwrap_or(Duration::from_secs(30))
+    }
+
     pub fn is_durable(&self) -> bool {
         self.durable_name.is_some()
     }
@@ -709,6 +802,16 @@ pub(crate) struct StreamInfoRequest {
     /// Count the messages of each subject matching this
     pub subjects_filter: Option<String>,
     pub offset: usize,
+    /// List the sequences of deleted messages
+    pub deleted_details: bool,
+}
+
+/// The JSON after `-NAK`: how long to wait before the next delivery
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct NakOptions {
+    /// Nanoseconds
+    pub delay: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -834,6 +937,10 @@ impl ApiError {
 
     pub fn bad_request(description: impl std::fmt::Display) -> Self {
         ApiError::new(400, 10003, format!("bad request: {description}"))
+    }
+
+    fn unsupported_consumer(what: &str, key: &str) -> Self {
+        ApiError::new(400, 10012, format!("{what} ({key}) is not supported"))
     }
 
     pub fn stream_not_found() -> Self {

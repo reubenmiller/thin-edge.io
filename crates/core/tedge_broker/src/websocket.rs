@@ -212,7 +212,7 @@ impl Listener {
         match serve {
             Serve::Nats => {
                 let id = self.broker.next_client_id();
-                let info = format!("INFO {}\r\n", self.info(id)).into_bytes();
+                let info = format!("INFO {}\r\n", self.info(id, peer)).into_bytes();
                 if let Err(e) = io.write_all(&info).await {
                     debug!("Websocket client {peer} closed: {e}");
                     return;
@@ -295,8 +295,9 @@ impl Listener {
 
     /// INFO for a client of this listener: its address and TLS, not the
     /// NATS listener's
-    fn info(&self, client_id: u64) -> serde_json::Value {
+    fn info(&self, client_id: u64, peer: SocketAddr) -> serde_json::Value {
         let mut info = self.broker.info_json(client_id);
+        info["client_ip"] = peer.ip().to_canonical().to_string().into();
         info["host"] = self.config.listen.ip().to_string().into();
         info["port"] = self.config.listen.port().into();
         info["tls_required"] = self.tls.is_some().into();

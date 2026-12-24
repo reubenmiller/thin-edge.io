@@ -13,6 +13,7 @@ use super::api::status_headers;
 use super::api::subject_matches;
 use super::api::ApiError;
 use super::api::ConsumerConfig;
+use super::api::NakOptions;
 use super::api::PullRequest;
 use super::Router;
 use crate::protocol::Message;
@@ -55,8 +56,10 @@ pub(super) struct SavedConsumer {
 }
 
 struct Delivery {
+    /// Consumer sequence of its first delivery
     dseq: u64,
-    at: Instant,
+    /// When it is delivered again without an ack; `None` for never
+    due: Option<Instant>,
 }
 
 struct Waiting {
@@ -121,6 +124,9 @@ pub(super) struct Consumer {
     state: ConsumerState,
     dseq: u64,
     deliveries: HashMap<u64, Delivery>,
+    /// No delivery is due again before this, `None` for never: saves looking
+    /// at every pending message for each one delivered
+    redeliver_at: Option<Instant>,
     next_seq: u64,
     /// Messages to deliver before `next_seq`, for `last_per_subject`
     initial: VecDeque<u64>,
@@ -129,6 +135,9 @@ pub(super) struct Consumer {
     waiting: VecDeque<Waiting>,
     last_active: Instant,
     last_heartbeat: Instant,
+    /// When a message was last delivered, and last acknowledged, since the start
+    last_delivery: Option<i64>,
+    last_ack: Option<i64>,
     unsaved: bool,
     last_save: Instant,
     flow: FlowControl,
@@ -151,12 +160,16 @@ impl Consumer {
             state: ConsumerState::default(),
             dseq: 0,
             deliveries: HashMap::new(),
+            // Looks once, at what was pending before a restart.
+            redeliver_at: Some(now),
             next_seq: 1,
             initial: VecDeque::new(),
             filtered_pending: 0,
             waiting: VecDeque::new(),
             last_active: now,
             last_heartbeat: now,
+            last_delivery: None,
+            last_ack: None,
             unsaved: true,
             last_save: now,
             flow: FlowControl::default(),
@@ -180,12 +193,16 @@ impl Consumer {
             state: saved.state,
             dseq: saved.dseq,
             deliveries: HashMap::new(),
+            // Looks once, at what was pending before a restart.
+            redeliver_at: Some(now),
             next_seq: saved.next_seq.max(first_seq),
             initial,
             filtered_pending: 0,
             waiting: VecDeque::new(),
             last_active: now,
             last_heartbeat: now,
+            last_delivery: None,
+            last_ack: None,
             unsaved: false,
             last_save: now,
             flow: FlowControl::default(),
@@ -667,7 +684,9 @@ impl Consumer {
         store: &mut StreamStore,
         now: Instant,
     ) -> Result<Option<StoredMessage>, ApiError> {
-        let wait = nanos(self.config.ack_wait).unwrap_or(Duration::from_secs(30));
+        if self.redeliver_at.is_none_or(|at| now < at) {
+            return Ok(None);
+        }
         let due: Vec<u64> = self
             .state
             .pending
@@ -676,7 +695,7 @@ impl Consumer {
             .filter(|seq| {
                 self.deliveries
                     .get(seq)
-                    .is_none_or(|d| now.duration_since(d.at) >= wait)
+                    .is_none_or(|d| d.due.is_some_and(|due| now >= due))
             })
             .collect();
         for seq in due {
@@ -692,7 +711,16 @@ impl Consumer {
             self.deliveries.remove(&seq);
             self.unsaved = true;
         }
+        self.redeliver_at = self.deliveries.values().filter_map(|d| d.due).min();
         Ok(None)
+    }
+
+    /// Looks for redeliveries again at `due`, or earlier
+    fn wake_at(&mut self, due: Option<Instant>) {
+        self.redeliver_at = match (self.redeliver_at, due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -707,16 +735,11 @@ impl Consumer {
         router: &dyn Router,
         now: Instant,
     ) -> Delivered {
-        let (count, dseq) = match source {
-            Source::Redelivery => {
-                let count = self.state.pending.get(&msg.seq).copied().unwrap_or(0) + 1;
-                let dseq = self
-                    .deliveries
-                    .get(&msg.seq)
-                    .map_or(self.dseq.saturating_add(1), |d| d.dseq);
-                (count, dseq)
-            }
-            Source::Initial | Source::New => (1, self.dseq.saturating_add(1)),
+        // Every delivery takes a consumer sequence, a redelivery too.
+        let dseq = self.dseq.saturating_add(1);
+        let count = match source {
+            Source::Redelivery => self.state.pending.get(&msg.seq).copied().unwrap_or(0) + 1,
+            Source::Initial | Source::New => 1,
         };
         let pending_after = match source {
             Source::Redelivery => self.num_pending(store),
@@ -769,19 +792,24 @@ impl Consumer {
             Source::Redelivery => {}
             Source::Initial => {
                 self.initial.pop_front();
-                self.dseq = dseq;
             }
             Source::New => {
                 self.next_seq = msg.seq + 1;
                 if !self.filters.is_empty() {
                     self.filtered_pending = self.filtered_pending.saturating_sub(1);
                 }
-                self.dseq = dseq;
             }
         }
+        self.dseq = dseq;
+        self.last_delivery = Some(now_nanos());
         if self.config.acks() {
             self.state.deliver(msg.seq);
-            self.deliveries.insert(msg.seq, Delivery { dseq, at: now });
+            let due = now.checked_add(self.config.ack_wait_of(count));
+            self.deliveries
+                .entry(msg.seq)
+                .and_modify(|d| d.due = due)
+                .or_insert(Delivery { dseq, due });
+            self.wake_at(due);
         } else {
             self.state.delivered = self.state.delivered.max(msg.seq);
             self.state.ack_floor = self.state.delivered;
@@ -797,18 +825,24 @@ impl Consumer {
     pub fn ack(&mut self, seq: u64, payload: &[u8]) -> Vec<u64> {
         let now = Instant::now();
         self.last_active = now;
-        let kind = payload.split(|b| *b == b' ').next().unwrap_or_default();
+        let (kind, options) = match payload.iter().position(|b| *b == b' ') {
+            Some(i) => (&payload[..i], &payload[i..]),
+            None => (payload, &b""[..]),
+        };
         match kind {
             b"-NAK" => {
                 if let Some(d) = self.deliveries.get_mut(&seq) {
-                    let wait = nanos(self.config.ack_wait).unwrap_or_default();
-                    d.at = now.checked_sub(wait).unwrap_or(d.at);
+                    let options: NakOptions = serde_json::from_slice(options).unwrap_or_default();
+                    let due = now.checked_add(nanos(options.delay).unwrap_or_default());
+                    d.due = due;
+                    self.wake_at(due);
                 }
                 Vec::new()
             }
             b"+WPI" => {
                 if let Some(d) = self.deliveries.get_mut(&seq) {
-                    d.at = now;
+                    let count = self.state.pending.get(&seq).copied().unwrap_or(1);
+                    d.due = now.checked_add(self.config.ack_wait_of(count));
                 }
                 Vec::new()
             }
@@ -824,7 +858,10 @@ impl Consumer {
                     self.deliveries.remove(s);
                     self.release(*s);
                 }
-                self.unsaved |= !acked.is_empty();
+                if !acked.is_empty() {
+                    self.unsaved = true;
+                    self.last_ack = Some(now_nanos());
+                }
                 acked
             }
         }
@@ -938,6 +975,14 @@ impl Consumer {
             "num_pending": self.num_pending(store),
             "ts": rfc3339(now_nanos()),
         });
+        for (key, time) in [
+            ("delivered", self.last_delivery),
+            ("ack_floor", self.last_ack),
+        ] {
+            if let Some(time) = time {
+                info[key]["last_active"] = json!(rfc3339(time));
+            }
+        }
         if let Some(remaining) = self.pause_remaining() {
             info["paused"] = json!(true);
             info["pause_remaining"] = json!(remaining);
