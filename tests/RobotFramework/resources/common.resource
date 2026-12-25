@@ -43,10 +43,12 @@ MQTT Broker Is tedge-broker
 Apply MQTT Broker Configuration
     [Documentation]    After a change to mosquitto's configuration and the MQTT client settings in tedge.toml:
     ...    restart mosquitto, or, where tedge-broker replaces it, make tedge-broker serve the
-    ...    listener the clients use, as a user would (tedge broker use tedge-broker)
+    ...    listener the clients use, as a user would (tedge broker use tedge-broker).
+    ...    Some of these listeners require a client certificate, which tedge-broker's port for the
+    ...    clients on the device does not: that has to be allowed.
     ${tedge_broker}=    MQTT Broker Is tedge-broker
     IF    ${tedge_broker}
-        Execute Command    tedge broker use tedge-broker
+        Execute Command    tedge broker use tedge-broker --allow-wider-access
     ELSE
         Restart Service    mosquitto
     END

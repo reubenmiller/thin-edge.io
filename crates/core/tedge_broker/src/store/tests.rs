@@ -1177,6 +1177,7 @@ fn what_the_limits_removed_does_not_come_back_once_others_are_deleted() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "a directory cannot stand in for a damaged file")]
 fn a_segment_that_cannot_be_read_costs_only_its_messages() {
     for damaged in ["first", "middle", "last"] {
         let t = TestStore::new();
@@ -1267,6 +1268,7 @@ fn a_purge_that_cannot_be_read_for_now_is_not_undone() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "a directory cannot stand in for a damaged file")]
 fn a_head_file_that_cannot_be_read_does_not_make_the_messages_unusable() {
     let t = TestStore::new();
     append(&mut t.open(StoreConfig::default()), "s", "a");

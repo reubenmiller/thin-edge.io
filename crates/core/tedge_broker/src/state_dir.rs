@@ -66,13 +66,25 @@ pub(crate) fn open(dir: &Utf8Path) -> anyhow::Result<StateDir> {
     Ok(StateDir { _lock: lock })
 }
 
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn lock(dir: &Utf8Path) -> anyhow::Result<Option<File>> {
     let path = dir.join(LOCK_FILE);
     let mut options = File::options();
     let locked = crate::files::private(options.create(true).write(true).truncate(false))
         .open(&path)
         .map_err(TryLockError::Error)
-        .and_then(|file| file.try_lock().map(|()| file));
+        .and_then(|file| {
+            // A program that the process of the previous broker was starting has the
+            // file open too, for a moment
+            for _ in 0..25 {
+                match file.try_lock() {
+                    Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_RETRY),
+                    locked => return locked.map(|()| file),
+                }
+            }
+            file.try_lock().map(|()| file)
+        });
     match locked {
         Ok(file) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => {
@@ -156,6 +168,9 @@ mod tests {
         std::fs::write(dir.join(FORMAT_FILE), [0xff, 0xff]).unwrap();
         open(&dir).unwrap();
         assert_eq!(std::fs::read(dir.join(FORMAT_FILE)).unwrap(), b"1\n");
+        if cfg!(windows) {
+            return;
+        }
         // Reading a directory fails, as reading a bad block of the flash does
         std::fs::remove_file(dir.join(FORMAT_FILE)).unwrap();
         std::fs::create_dir(dir.join(FORMAT_FILE)).unwrap();
