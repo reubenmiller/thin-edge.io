@@ -101,7 +101,7 @@ purge_broker_state() {
     # What tedge-broker stored, and the messages saved by tedge broker use. Only in
     # the default directory: /var/tedge itself may hold files of the user
     rm -rf /var/tedge/broker
-    rm -f /var/tedge/broker-retained-*.jsonl
+    rm -f /var/tedge/broker-retained-*.jsonl /var/tedge/last-retained-*.jsonl
 }
 
 remove_shell_completion_scripts() {
