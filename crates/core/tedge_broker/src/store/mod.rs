@@ -438,7 +438,11 @@ impl StreamStore {
             let following = store.segments.last().map(|s: &Segment| s.first_seq);
             let is_last = following.is_none();
             let mut scan = match scan_segment(&path, is_last, true) {
-                Err(StoreError::Io { source, .. }) if is_unreadable(&source) => {
+                Err(StoreError::Io {
+                    action: "read",
+                    source,
+                    ..
+                }) if is_unreadable(&source) => {
                     // Out of the way: a new segment may get its name
                     let kept = Utf8PathBuf::from(format!("{path}.damaged"));
                     let renamed = std::fs::rename(&path, &kept);

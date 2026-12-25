@@ -1223,6 +1223,47 @@ fn a_segment_that_cannot_be_read_costs_only_its_messages() {
     }
 }
 
+/// Whose name leads to itself: reading it fails, but not because the disk does.
+/// A stand-in for a broker that has too many open files
+#[cfg(unix)]
+fn replace_with_loop(path: &Utf8Path) {
+    std::fs::remove_file(path).unwrap();
+    std::os::unix::fs::symlink(path, path).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_segment_that_cannot_be_read_for_now_stays() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=60 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    drop(store);
+    let files = t.segment_files();
+    let first = t.path.join(&files[0]);
+    let content = std::fs::read(&first).unwrap();
+    replace_with_loop(&first);
+    assert!(StreamStore::open(&t.path, small_segments()).is_err());
+    assert_eq!(t.segment_files(), files);
+
+    std::fs::remove_file(&first).unwrap();
+    std::fs::write(&first, content).unwrap();
+    assert_eq!(t.open(small_segments()).state().msgs, 60);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_purge_that_cannot_be_read_for_now_is_not_undone() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    append(&mut store, "s", "a");
+    store.purge().unwrap();
+    drop(store);
+    replace_with_loop(&t.path.join(HEAD_FILE));
+    assert!(StreamStore::open(&t.path, StoreConfig::default()).is_err());
+}
+
 #[test]
 fn a_head_file_that_cannot_be_read_does_not_make_the_messages_unusable() {
     let t = TestStore::new();
