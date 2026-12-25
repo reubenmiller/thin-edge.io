@@ -31,7 +31,11 @@ for platform in $platforms; do
     if [ -n "$given" ]; then
         cp "$given" "$here/bin/tedge-$arch"
     else
-        (cd "$root" && cargo zigbuild --release --target "$target" -p tedge)
+        # With the musl of rust, as packaged: the malloc of zig keeps more memory
+        musl=$(cd "$root" && rustc --print target-libdir --target "$target")/self-contained/libc.a
+        target_env=$(echo "$target" | tr '[:lower:]-' '[:upper:]_')
+        (cd "$root" && env "CARGO_TARGET_${target_env}_RUSTFLAGS=-Clink-arg=$musl" \
+            cargo zigbuild --release --target "$target" -p tedge)
         cp "${CARGO_TARGET_DIR:-$root/target}/$target/release/tedge" "$here/bin/tedge-$arch"
     fi
     image=tedge-broker-bench:$arch

@@ -80,7 +80,9 @@ jobs:
       - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
       - uses: taiki-e/install-action@just
       - name: Build, as released
-        run: just release ${{ matrix.target }} --toolchain ${{ steps.rust_version.outputs.value }}
+        # "auto" as in build-workflow.yml: a build with zig has another malloc, so
+        # its memory use and throughput are not those of the released packages
+        run: just release ${{ matrix.target }} --toolchain ${{ steps.rust_version.outputs.value }} --build-with auto
       - uses: actions/upload-artifact@v7
         with:
           name: tedge-${{ matrix.target }}

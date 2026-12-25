@@ -21,6 +21,9 @@ It does not have the following.
   Reconnecting clients, and stopping and starting the broker, do not cause duplicates.
 - **argon2id password hashes** in a mosquitto password file are refused.
 - **Higher memory use when idle**, as the broker is part of the `tedge` binary. Inside `tedge run all`, that cost is shared with the agent and the mappers.
+- **More memory on riscv64 over time**: its packages are linked with zig, whose memory allocator keeps freed memory. In a test
+  with that allocator on arm64, the process grew from 6 to 27 MB in 20 minutes of heavy load, and stayed at 4 MB with the
+  allocator of musl, which the packages for the other processors use.
 
 ## Compared with nats-server
 

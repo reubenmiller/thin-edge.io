@@ -309,8 +309,20 @@ func TestRobust_ConnectionsAboveTheLimitAreRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tryNATS(b); err == nil || !strings.Contains(err.Error(), "maximum connections exceeded") {
-		t.Fatalf("client above the limit: got %v", err)
+	// The broker closes the connection after telling why. A client that writes
+	// its CONNECT after that may see the write fail instead of the reason.
+	for {
+		nc, err := tryNATS(b)
+		if err == nil {
+			nc.Close()
+			t.Fatal("client above the limit was let in")
+		}
+		if strings.Contains(err.Error(), "maximum connections exceeded") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("client above the limit: got %v", err)
+		}
 	}
 	clients[0].Close()
 	for {

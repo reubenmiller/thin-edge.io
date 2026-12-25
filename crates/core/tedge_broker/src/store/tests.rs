@@ -324,6 +324,8 @@ fn appends_are_refused_while_the_buffer_cannot_be_written() {
     assert_eq!(store.state().msgs, appended + 1);
 }
 
+// Directories are not synced on Windows, so that cannot fail there
+#[cfg(unix)]
 #[test]
 fn a_failed_sync_is_tried_again_with_the_next() {
     let t = TestStore::new();

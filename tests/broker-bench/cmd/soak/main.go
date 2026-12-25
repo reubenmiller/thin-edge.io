@@ -22,10 +22,10 @@
 //     device was offline;
 //   - after the warm-up (the first fifth, by which the stream is full), the
 //     broker's live heap (tedge-broker, read from TEDGE_HEAP_STATS_FILE), open
-//     files, threads and store do not keep growing. The process's anonymous
-//     memory is only checked for runaway growth: musl's allocator keeps some
-//     of the memory freed under this load, so it creeps up while the heap
-//     stays flat.
+//     files, threads and store do not keep growing, and neither does the
+//     process's anonymous memory. That one also depends on the allocator: a
+//     musl build linked by zig 0.16 or later uses the malloc of zig, which
+//     keeps most of the memory freed under this load, and fails here.
 //
 // It writes soak.md (the summary) and soak.csv (the samples) to -out.
 package main
@@ -512,9 +512,9 @@ func growth(samples []sample, o options) []string {
 	if med(early, func(s sample) int64 { return s.heapKiB }) >= 0 {
 		heap := med(early, func(s sample) int64 { return s.heapKiB })
 		check("live heap (KiB)", func(s sample) int64 { return s.heapKiB }, max(heap/4, 1024))
-		// Only runaway growth: the allocator keeps some freed memory
+		// The allocator may keep some freed memory, but not ever more
 		anon := med(early, func(s sample) int64 { return s.anonKiB })
-		check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon, 16384))
+		check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon/4, 4096))
 	} else {
 		anon := med(early, func(s sample) int64 { return s.anonKiB })
 		check("anonymous memory (KiB)", func(s sample) int64 { return s.anonKiB }, max(anon/10, 2048))
