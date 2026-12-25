@@ -133,6 +133,8 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(20);
 const WRITE_BUFFER: usize = 64 * 1024;
 /// Answers a client may leave unread before nothing more is read from it
 const MAX_UNREAD_ANSWERS: usize = 256 * 1024;
+/// Refused filters that are logged as warnings, per connection
+const MAX_REFUSALS_LOGGED: usize = 10;
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
 /// Largest packet read from a client before it is let in: room for a will of
@@ -245,6 +247,9 @@ struct Session {
     ack_prefix: Bytes,
     /// A stream refused the last publish, which was logged
     refused: bool,
+    /// Filters refused on this connection because the broker, unlike others,
+    /// does not support them
+    refused_filters: usize,
     /// Subscriptions changed: save them before answering
     save_now: bool,
     /// A publish added records to the journal since the last commit started
@@ -860,6 +865,7 @@ impl Mqtt {
             next_ack: 0,
             ack_prefix: Bytes::new(),
             refused: false,
+            refused_filters: 0,
             save_now: false,
             commit_now: false,
             committed_below: 0,
@@ -1207,10 +1213,19 @@ impl Mqtt {
         if level == 0 {
             return Self::refuse(&mut writer, 0, reason::UNSUPPORTED_PROTOCOL_VERSION).await;
         }
+        // As mosquitto. They end up in the log, where a line break could
+        // pass off the rest as another message
+        if !topic::is_text(connect.client_id.as_bytes()) {
+            return Self::refuse(&mut writer, level, reason::CLIENT_ID_NOT_VALID).await;
+        }
+        let user_name = connect.username.as_deref().unwrap_or_default();
+        if !topic::is_text(user_name.as_bytes()) {
+            return Self::refuse(&mut writer, level, reason::BAD_USER_NAME_OR_PASSWORD).await;
+        }
         if connect.props.auth_method.is_some() {
             debug!(
                 "Refusing MQTT client {:?}: enhanced authentication is not supported",
-                connect.client_id
+                brief(&connect.client_id)
             );
             return Self::refuse(&mut writer, level, reason::BAD_AUTHENTICATION_METHOD).await;
         }
@@ -1224,14 +1239,14 @@ impl Mqtt {
                 props.assigned_client_id = Some(connect.client_id.clone());
             }
         }
+        let id = brief(&connect.client_id);
         let mut keep_alive = connect.keep_alive;
         if let Some(max) = self.max_keepalive {
             if keep_alive == 0 || keep_alive > max {
                 if !v5 {
                     // MQTT 3.1.1 cannot tell the client, so it is refused, as by mosquitto.
                     info!(
-                        "Refusing MQTT client {:?}: keep alive {keep_alive}s is not within max_keepalive {max}s",
-                        connect.client_id
+                        "Refusing MQTT client {id:?}: keep alive {keep_alive}s is not within max_keepalive {max}s"
                     );
                     return Self::refuse(&mut writer, level, reason::CLIENT_ID_NOT_VALID).await;
                 }
@@ -1252,16 +1267,15 @@ impl Mqtt {
             Ok(user) => user,
             Err(_) => {
                 info!(
-                    "MQTT client {:?} failed to authenticate as {:?}",
-                    connect.client_id,
-                    connect.username.as_deref().unwrap_or_default()
+                    "MQTT client {id:?} failed to authenticate as {:?}",
+                    brief(connect.username.as_deref().unwrap_or_default())
                 );
                 return Self::refuse(&mut writer, level, reason::NOT_AUTHORIZED).await;
             }
         };
         connections::logged_in();
         let will = match connect.will.take() {
-            Some(will) => self.check_will(&connect.client_id, &user, will),
+            Some(will) => self.check_will(id, &user, will),
             None => None,
         };
         let expiry = match (v5, connect.clean_start) {
@@ -1277,7 +1291,7 @@ impl Mqtt {
             .await;
         let (mut session, present, ended_will) = match taken {
             Err(e @ MqttError::SessionBusy) => {
-                warn!("Refusing MQTT client {:?}: {e}", connect.client_id);
+                warn!("Refusing MQTT client {id:?}: {e}");
                 return Self::refuse(&mut writer, level, reason::SERVER_UNAVAILABLE).await;
             }
             taken => taken?,
@@ -1298,6 +1312,7 @@ impl Mqtt {
             .props
             .maximum_packet_size
             .map_or(usize::MAX, |n| n as usize);
+        session.refused_filters = 0;
         session.aliases_in = Vec::new();
         session.aliases_out = Aliases::new(
             connect
@@ -1309,9 +1324,8 @@ impl Mqtt {
         self.set_persistent_filters(&session);
         // In the words of mosquitto's connection messages, which scripts look for
         info!(
-            "New client connected from {} as {} (p{}, c{}, k{keep_alive}{}).",
+            "New client connected from {} as {id} (p{}, c{}, k{keep_alive}{}).",
             peer.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
-            connect.client_id,
             match level {
                 3 => 1,
                 4 => 2,
@@ -1321,12 +1335,9 @@ impl Mqtt {
             connect
                 .username
                 .as_ref()
-                .map_or(String::new(), |u| format!(", u'{u}'")),
+                .map_or(String::new(), |u| format!(", u'{}'", brief(u))),
         );
-        debug!(
-            "MQTT client {:?}: session expiry {expiry}, resumed: {present}",
-            connect.client_id
-        );
+        debug!("MQTT client {id:?}: session expiry {expiry}, resumed: {present}");
         if v5 {
             props.topic_alias_maximum = Some(TOPIC_ALIAS_MAXIMUM);
             let max_packet = self.max_packet + 2;
@@ -1366,11 +1377,11 @@ impl Mqtt {
         self.broker.remove_subscription(&ack_sub);
         match &result {
             Err(MqttError::Codec(CodecError::TooLarge(size))) => warn!(
-                "Disconnecting MQTT client {:?}: it sent a packet of {size} bytes, more than the {} allowed",
-                connect.client_id, self.max_packet
+                "Disconnecting MQTT client {id:?}: it sent a packet of {size} bytes, more than the {} allowed",
+                self.max_packet
             ),
             Err(e @ (MqttError::Protocol(_) | MqttError::TopicAlias(_) | MqttError::Codec(_))) => {
-                warn!("Disconnecting MQTT client {:?}: {e}", connect.client_id)
+                warn!("Disconnecting MQTT client {id:?}: {e}")
             }
             _ => {}
         }
@@ -1390,7 +1401,6 @@ impl Mqtt {
             }
         };
 
-        let id = &connect.client_id;
         match &result {
             Ok(Closed::Normal | Closed::WithWill) => {
                 info!("Received DISCONNECT from {id}");
@@ -1837,8 +1847,16 @@ impl Mqtt {
                     let (subjects, group) = match filter_subjects(&f.filter) {
                         Ok(parts) => parts,
                         Err(e) => {
+                            // Fine for other brokers, so the user has to know
                             if matches!(e, TopicError::NatsWildcard | TopicError::TooManyLevels) {
-                                warn!("Refusing subscription to {:?}: {e}", f.filter);
+                                session.refused_filters += 1;
+                                if session.refused_filters <= MAX_REFUSALS_LOGGED {
+                                    warn!(
+                                        "Refusing the subscription of MQTT client {:?} to {:?}: {e}",
+                                        brief(&session.client_id),
+                                        brief(&String::from_utf8_lossy(&f.filter))
+                                    );
+                                }
                             } else {
                                 debug!("Refusing subscription to {:?}: {e}", f.filter);
                             }
@@ -1938,9 +1956,9 @@ impl Mqtt {
         }
         let subject = topic::topic_to_subject(&publish.topic).inspect_err(|e| {
             warn!(
-                "Disconnecting MQTT client {}: invalid publish topic {:?}: {e}",
-                session.client_id,
-                String::from_utf8_lossy(&publish.topic)
+                "Disconnecting MQTT client {:?}: invalid publish topic {:?}: {e}",
+                brief(&session.client_id),
+                brief(&String::from_utf8_lossy(&publish.topic))
             )
         })?;
         let reply = match publish
@@ -2385,6 +2403,13 @@ fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
 
 fn may_receive(user: &Option<Arc<User>>, topic: &[u8]) -> bool {
     user.is_none() || topic::topic_to_subject(topic).is_ok_and(|s| may_subscribe(user, &s))
+}
+
+/// The start of a name that a client chose, which can be 64 KiB long, for the log
+fn brief(name: &str) -> &str {
+    name.char_indices()
+        .nth(100)
+        .map_or(name, |(end, _)| &name[..end])
 }
 
 /// The subjects of a topic filter, and the queue group if it is that of a
@@ -3617,6 +3642,26 @@ mod tests {
                 String::from_utf8_lossy(filter)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn names_that_could_forge_lines_in_the_log_are_refused() {
+        let mqtt = memory_only();
+        for id in ["evil\nforged line", "evil\u{85}", "evil\u{1b}[31m"] {
+            let mut client = TestClient::connect(&mqtt, id, true).await;
+            assert_eq!(client.read().await, Packet::ConnAck(false, 2), "{id:?}");
+            let mut client = TestClient::connect5(&mqtt, id, true, 0, None).await;
+            assert!(matches!(
+                client.read().await,
+                Packet::ConnAck5(false, 0x85, _)
+            ));
+        }
+        let mut client = TestClient::open(&mqtt);
+        let connect = b"\x00\x04MQTT\x04\x82\x00\x00\x00\x01c\x00\x03a\nb";
+        client.packet(0x10, connect).await;
+        assert_eq!(client.read().await, Packet::ConnAck(false, 4));
+        assert_eq!(brief("sensor"), "sensor");
+        assert_eq!(brief(&"\u{e9}".repeat(200)), "\u{e9}".repeat(100));
     }
 
     fn in_memory(config: BrokerConfig, auth: Authenticator) -> Arc<Mqtt> {
