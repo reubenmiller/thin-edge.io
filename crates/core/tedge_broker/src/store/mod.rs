@@ -21,7 +21,9 @@
 //!
 //! A write that fails, such as on a full disk, leaves nothing behind in the
 //! file: what it was to write stays in memory, and the next write tries again.
-//! Damage to a file costs the messages it hits, not the rest of the store.
+//! Damage to a file costs the messages it hits, not the rest of the store. A
+//! segment that cannot be read at all when the store is opened is renamed, to
+//! `00000000000000000001.seg.damaged`, and not used again.
 //!
 //! The API is synchronous. The broker calls it from a blocking task, never
 //! directly from async code.
@@ -34,6 +36,7 @@ pub use consumer::ConsumerState;
 pub use consumer::ConsumerStateError;
 
 use crate::files::create_private_dir;
+use crate::files::is_unreadable;
 use crate::files::private;
 use crate::files::read_at;
 use crate::files::write_atomically;
@@ -60,6 +63,9 @@ use tracing::warn;
 
 const SEGMENT_SUFFIX: &str = ".seg";
 const HEAD_FILE: &str = "head.json";
+/// Timestamps before 2001 are those of a device without a real-time clock,
+/// until its time is set
+const CLOCK_IS_SET: i64 = 1_000_000_000_000_000_000;
 /// Appends are collected in memory up to this size, then written with one call
 const WRITE_BUFFER: usize = 64 * 1024;
 /// Reads fetch at least this much, so replaying consecutive messages takes
@@ -182,6 +188,8 @@ struct Segment {
     next_seq: u64,
     /// Timestamp of the last message, base for the next timestamp delta
     last_ts: i64,
+    /// The latest one, which is another if the clock went back
+    max_ts: i64,
     len: u64,
     /// How many of its messages are still stored, and their bytes
     msgs: u64,
@@ -429,7 +437,22 @@ impl StreamStore {
             }
             let following = store.segments.last().map(|s: &Segment| s.first_seq);
             let is_last = following.is_none();
-            let mut scan = scan_segment(&path, is_last, true)?;
+            let mut scan = match scan_segment(&path, is_last, true) {
+                Err(StoreError::Io { source, .. }) if is_unreadable(&source) => {
+                    // Out of the way: a new segment may get its name
+                    let kept = Utf8PathBuf::from(format!("{path}.damaged"));
+                    let renamed = std::fs::rename(&path, &kept);
+                    error!(
+                        "Stored messages are lost: {path} cannot be read ({source}){}",
+                        match renamed {
+                            Ok(()) => format!(". It is kept as {kept}"),
+                            Err(e) => format!(", nor renamed ({e})"),
+                        }
+                    );
+                    continue;
+                }
+                scan => scan?,
+            };
             // Only a damaged or tampered directory has overlapping files;
             // using them whole would give two messages the same sequence.
             let room = following.unwrap_or(u64::MAX) - first_seq;
@@ -469,6 +492,7 @@ impl StreamStore {
                 first_seq,
                 next_seq,
                 last_ts: scan.last_ts,
+                max_ts: scan.max_ts,
                 len: scan.len,
                 msgs,
                 live,
@@ -646,6 +670,9 @@ impl StreamStore {
 
     /// Appends a message and returns its sequence number
     ///
+    /// Until the clock of the device is set, it gets the time of the one before
+    /// it, if there is one: it would be too old for `max_age` once it is set.
+    ///
     /// It fails without appending while earlier messages cannot be written and
     /// fill the buffer. A message it did append may still fail to be written:
     /// [`Self::flush`] tells.
@@ -664,6 +691,10 @@ impl StreamStore {
             });
         }
         let seq = self.last_seq + 1;
+        let timestamp = match self.segments.iter().rfind(|s| s.next_seq > s.first_seq) {
+            Some(last) if timestamp < CLOCK_IS_SET => timestamp.max(last.last_ts),
+            _ => timestamp,
+        };
         if self.wbuf.len() >= WRITE_BUFFER {
             self.flush()?;
         }
@@ -697,6 +728,7 @@ impl StreamStore {
         segment.live += len as u64;
         segment.next_seq = seq + 1;
         segment.last_ts = timestamp;
+        segment.max_ts = segment.max_ts.max(timestamp);
         self.last_seq = seq;
         self.msgs += 1;
         self.bytes += len as u64;
@@ -898,7 +930,7 @@ impl StreamStore {
     /// Returns the sequence of the first message stored at or after `timestamp`
     pub fn seq_at_time(&mut self, timestamp: i64) -> Result<Option<u64>, StoreError> {
         for i in 0..self.segments.len() {
-            if self.segments[i].last_ts < timestamp || self.segments[i].next_seq <= self.first_seq {
+            if self.segments[i].max_ts < timestamp || self.segments[i].next_seq <= self.first_seq {
                 continue;
             }
             self.load_index(i)?;
@@ -908,9 +940,11 @@ impl StreamStore {
                 .as_ref()
                 .expect("index was just loaded")
                 .entries;
-            let start = entries.partition_point(|e| e.ts < timestamp);
-            let found = (start..entries.len())
-                .map(|k| segment.first_seq + k as u64)
+            // One by one, as the clock may have gone back in between
+            let found = (segment.first_seq..)
+                .zip(entries)
+                .filter(|(_, e)| e.ts >= timestamp)
+                .map(|(seq, _)| seq)
                 .find(|seq| *seq >= self.first_seq && !self.deleted.contains(*seq));
             if found.is_some() {
                 return Ok(found);
@@ -1157,6 +1191,7 @@ impl StreamStore {
             first_seq: next_seq,
             next_seq,
             last_ts: 0,
+            max_ts: i64::MIN,
             len: 0,
             msgs: 0,
             live: 0,
@@ -1626,6 +1661,7 @@ struct Scan {
     entries: Vec<IndexEntry>,
     tombstones: Vec<u64>,
     last_ts: i64,
+    max_ts: i64,
     len: u64,
 }
 
@@ -1650,6 +1686,7 @@ fn scan(data: &[u8], path: &Utf8Path, is_last: bool, report: bool) -> Result<Sca
         entries: Vec::new(),
         tombstones: Vec::new(),
         last_ts: 0,
+        max_ts: i64::MIN,
         len: 0,
     };
     let mut offset = 0usize;
@@ -1665,6 +1702,7 @@ fn scan(data: &[u8], path: &Utf8Path, is_last: bool, report: bool) -> Result<Sca
                     Record::Message { ts_delta, .. } => {
                         // As appended: the difference may wrap around.
                         scan.last_ts = scan.last_ts.wrapping_add(ts_delta);
+                        scan.max_ts = scan.max_ts.max(scan.last_ts);
                         scan.entries.push(IndexEntry {
                             offset: offset as u32,
                             len: len as u32,
@@ -1747,6 +1785,10 @@ fn read_head(dir: &Utf8Path) -> Result<Option<Head>, StoreError> {
             .inspect_err(|e| error!("Ignoring {path}, which is damaged: {e}"))
             .ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if is_unreadable(&e) => {
+            error!("Ignoring {path}, which cannot be read: {e}");
+            Ok(None)
+        }
         Err(e) => Err(e).ctx("read", &path),
     }
 }

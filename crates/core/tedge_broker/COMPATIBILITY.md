@@ -168,6 +168,9 @@ relaxes those checks for the reference only (`knownDeviation` in the suite):
   can bring it back.
 - A slow MQTT subscriber slows the publisher down rather than losing QoS 1
   messages; mosquitto drops them beyond `max_queued_messages`.
+- A message stored in a stream before the clock of the device is set (before
+  2001) gets the time of the one before it, so that `max_age` does not remove
+  it once the clock is set; nats-server keeps the wrong time.
 - MQTT 5 sessions, with their subscription options and identifiers, and the
   properties of queued and retained messages survive a crash; mosquitto saves
   them only on autosave or shutdown, and only for sessions that did not

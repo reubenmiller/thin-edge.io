@@ -18,6 +18,16 @@ pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<usize>
     std::os::windows::fs::FileExt::seek_read(file, buf, offset)
 }
 
+/// Whether a file that cannot be read is to be treated as a damaged one: the
+/// disk fails, for example, rather than the user or the memory of the broker
+pub(crate) fn is_unreadable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    !matches!(
+        e.kind(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::OutOfMemory
+    )
+}
+
 /// Makes file creations, renames and removals in `dir` durable
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Utf8Path) -> Result<()> {
