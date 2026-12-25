@@ -1026,6 +1026,113 @@ fn files_are_private_to_the_user() {
     assert!(seen > 5);
 }
 
+/// An overflow would end the broker
+#[test]
+fn extreme_values_from_clients_do_no_harm() {
+    let mut t = TestEngine::new();
+    stream(
+        &mut t,
+        json!({"name": "S", "subjects": ["s.>"], "allow_direct": true, "max_age": i64::MAX}),
+    );
+    let extremes = [
+        json!(i64::MAX),
+        json!(i64::MIN),
+        json!(u64::MAX),
+        json!(0),
+        json!(-1),
+    ];
+    let fields = [
+        "ack_wait",
+        "backoff",
+        "max_deliver",
+        "max_ack_pending",
+        "inactive_threshold",
+        "opt_start_seq",
+        "idle_heartbeat",
+        "max_batch",
+        "max_expires",
+    ];
+    for value in &extremes {
+        for field in fields {
+            let value = match field {
+                "backoff" => json!([value, value]),
+                _ => value.clone(),
+            };
+            let mut config = json!({"durable_name": "x", "ack_policy": "explicit", field: value});
+            if field == "opt_start_seq" {
+                config["deliver_policy"] = json!("by_start_sequence");
+            }
+            create_consumer(&mut t, "S", config);
+            t.publish("s.a", None, "x");
+            pull(&mut t, "S", "x", json!({"batch": 2, "no_wait": true}));
+            t.engine.tick();
+            t.restart();
+            t.request("CONSUMER.DELETE.S.x", Value::Null);
+        }
+        durable(&mut t, "S", "c", json!({}));
+        for field in ["batch", "expires", "max_bytes", "idle_heartbeat"] {
+            pull(&mut t, "S", "c", json!({"batch": 1, field: value}));
+        }
+        for (api, field) in [
+            ("STREAM.MSG.GET.S", "seq"),
+            ("STREAM.MSG.DELETE.S", "seq"),
+            ("STREAM.PURGE.S", "seq"),
+            ("STREAM.PURGE.S", "keep"),
+            ("CONSUMER.LIST.S", "offset"),
+        ] {
+            t.request(api, json!({field: value}));
+            t.publish("s.a", None, "x");
+        }
+        for field in ["seq", "batch", "max_bytes", "up_to_seq"] {
+            let request = json!({"multi_last": ["s.>"], "batch": 2, field: value});
+            t.send(
+                "$JS.API.DIRECT.GET.S",
+                Some("other"),
+                None,
+                &request.to_string(),
+            );
+            let request = json!({"next_by_subj": "s.>", "seq": 1, "batch": 2, field: value});
+            t.send(
+                "$JS.API.DIRECT.GET.S",
+                Some("other"),
+                None,
+                &request.to_string(),
+            );
+        }
+        for payload in ["+ACK", "+TERM", "+WPI", "+NXT", "+NXT 18446744073709551615"] {
+            for number in ["0", "18446744073709551615", "9223372036854775808"] {
+                let ack = format!("$JS.ACK.S.c.{number}.{number}.{number}.{number}.{number}");
+                t.send(&ack, Some("other"), None, payload);
+            }
+        }
+        let headers = format!(
+            "NATS/1.0\r\nNats-Expected-Last-Sequence: {value}\r\n\
+             Nats-Expected-Last-Subject-Sequence: {value}\r\n\r\n"
+        );
+        t.publish("s.a", Some(&headers), "x");
+        t.engine.tick();
+        t.request("CONSUMER.DELETE.S.c", Value::Null);
+    }
+    durable(&mut t, "S", "c", json!({}));
+    for delay in [
+        "{\"delay\": 9223372036854775807}",
+        "{\"delay\": -9223372036854775808}",
+        "9223372036854775807h",
+        "-9223372036854775808ns",
+        "1e400h",
+        ".",
+        "",
+    ] {
+        t.publish("s.a", None, "x");
+        for (_, ack) in t.fetch("S", "c", 1) {
+            t.send(&ack, Some("other"), None, &format!("-NAK {delay}"));
+        }
+        t.engine.tick();
+        t.restart();
+    }
+    assert!(t.consumer("S", "c").get("error").is_none());
+}
+
 // --- The queue and the thread
 
 struct NoRouter;
