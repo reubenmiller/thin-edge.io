@@ -500,8 +500,9 @@ impl BrokerUseCmd {
         ) {
             return Ok(());
         }
-        self.start_at_boot().await?;
-        say(format!("{target}, not {previous}, is started at boot"));
+        if self.start_at_boot().await? {
+            say(format!("{target}, not {previous}, is started at boot"));
+        }
         Ok(())
     }
 
@@ -644,8 +645,9 @@ impl BrokerUseCmd {
         Ok(())
     }
 
-    /// Makes the new broker the one that starts at boot
-    async fn start_at_boot(&self) -> anyhow::Result<()> {
+    /// Makes the new broker the one that starts at boot; returns whether the
+    /// other one no longer does
+    async fn start_at_boot(&self) -> anyhow::Result<bool> {
         let manager = &*self.service_manager;
         let (target, previous) = (self.broker.service(), self.broker.other().service());
         let previous_service = SystemService::new(previous);
@@ -653,6 +655,14 @@ impl BrokerUseCmd {
             .enable_service(SystemService::new(target))
             .await
             .with_context(|| format!("Failed to enable {target}"))?;
+        // It is an alias of the new one, or a second broker that somebody wants.
+        // Disabling an alias disables the service, and systemd loses its process
+        if matches!(manager.is_service_running(previous_service).await, Ok(true)) {
+            say(format!(
+                "{previous} is running too, or is another name of {target}: not changing whether it starts at boot"
+            ));
+            return Ok(false);
+        }
         if let Err(err) = manager.disable_service(previous_service).await {
             // rc-update of OpenRC fails for a service that is not enabled
             match manager.is_service_enabled(previous_service).await {
@@ -665,7 +675,7 @@ impl BrokerUseCmd {
                 )),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Makes the previous broker the one of the device again, with the retained
@@ -1638,7 +1648,12 @@ mod tests {
             &self,
             service: SystemService<'_>,
         ) -> Result<bool, SystemServiceError> {
-            Ok(self.running().contains(&service.to_string()))
+            let alias = self.fail.lock().unwrap().contains(&"mosquitto is an alias");
+            let name = match alias {
+                true => "tedge-broker".to_string(),
+                false => service.to_string(),
+            };
+            Ok(self.running().contains(&name))
         }
 
         async fn is_service_enabled(
@@ -1924,6 +1939,19 @@ mod tests {
         device.use_broker(BrokerName::TedgeBroker).await.unwrap();
         assert_eq!(device.running(), ["tedge-broker"]);
         assert_eq!(device.enabled(), ["tedge-broker"]);
+    }
+
+    #[tokio::test]
+    async fn an_alias_of_the_broker_is_not_disabled() {
+        let device = Device::with_mosquitto(&[]).await;
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        device.fail.lock().unwrap().push("mosquitto is an alias");
+        let both = vec!["mosquitto".to_string(), "tedge-broker".into()];
+        *device.enabled.lock().unwrap() = both.clone();
+
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(device.enabled(), both);
+        assert_eq!(device.running(), ["tedge-broker"]);
     }
 
     /// Kills the process when the test ends
