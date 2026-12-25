@@ -1184,18 +1184,22 @@ impl Mqtt {
                 .serve_connection(stream, peer, Vec::new(), &security.auth)
                 .await;
         };
-        let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
-            .await
-            .map_err(|_| MqttError::NotConnected)??;
-        let identities = stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(|cert| certificate_identities(cert))
-            .unwrap_or_default();
-        self.serve_connection(stream, peer, identities, &security.auth)
-            .await
+        // Boxed, as connections without TLS would take the memory for it too
+        Box::pin(async move {
+            let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
+                .await
+                .map_err(|_| MqttError::NotConnected)??;
+            let identities = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| certificate_identities(cert))
+                .unwrap_or_default();
+            self.serve_connection(stream, peer, identities, &security.auth)
+                .await
+        })
+        .await
     }
 
     /// Refuses a connection with a CONNACK

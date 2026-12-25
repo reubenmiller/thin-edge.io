@@ -176,7 +176,8 @@ impl Listener {
         };
         // The certificate, if verified, only let the client in: it is not
         // a login (see the module documentation)
-        self.upgrade(stream, peer, true).await
+        // Boxed, as connections without TLS would take the memory for it too
+        Box::pin(self.upgrade(stream, peer, true)).await
     }
 
     /// Answers the HTTP upgrade request and serves the client

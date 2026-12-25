@@ -81,27 +81,28 @@ impl Drop for OpenConnection {
 }
 
 tokio::task_local! {
-    /// Held by the task of a connection until the client has logged in
-    static LOGIN: RefCell<Option<OwnedSemaphorePermit>>;
+    static ADMITTED: Admission;
 }
 
 /// The client served by this task has logged in, or needs no login
 pub(crate) fn logged_in() {
     // Not set for connections that no listener accepted, as in tests
-    let _ = LOGIN.try_with(|login| login.take());
+    let _ = ADMITTED.try_with(|admission| admission.login.take());
 }
 
 /// A connection within the limits
 pub(crate) struct Admission {
-    connection: OpenConnection,
-    login: OwnedSemaphorePermit,
+    _connection: OpenConnection,
+    /// Held until the client has logged in
+    login: RefCell<Option<OwnedSemaphorePermit>>,
 }
 
 impl Admission {
     /// Serves the connection, which counts towards the limits until `serve` is done
-    pub async fn serve(self, serve: impl Future<Output = ()>) {
-        let _connection = self.connection;
-        LOGIN.scope(RefCell::new(Some(self.login)), serve).await
+    ///
+    /// Not an async function, which would take the memory of `serve` twice.
+    pub fn serve<F: Future<Output = ()>>(self, serve: F) -> impl Future<Output = ()> {
+        ADMITTED.scope(self, serve)
     }
 }
 
@@ -154,10 +155,10 @@ impl Acceptor {
             if let Err(e) = stream.set_nodelay(true) {
                 debug!("Cannot set TCP_NODELAY for {peer}: {e}");
             }
-            let admission = self
-                .connections
-                .open()
-                .map(|connection| Admission { connection, login });
+            let admission = self.connections.open().map(|connection| Admission {
+                _connection: connection,
+                login: RefCell::new(Some(login)),
+            });
             if admission.is_none() {
                 self.warn(format_args!(
                     "Refusing {} client {peer}: {} clients are connected, as many as allowed (max_connections)",
