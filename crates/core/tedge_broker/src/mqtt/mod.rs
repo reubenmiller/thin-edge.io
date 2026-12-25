@@ -1039,9 +1039,12 @@ impl Mqtt {
                 .lock()
                 .unwrap()
                 .values_mut()
-                .any(|slot| match slot {
-                    Slot::Online { .. } => true,
-                    Slot::Offline(session) => session.settle(self.sync_always),
+                // All of them, as the time may be over before the first is settled
+                .fold(false, |busy, slot| {
+                    busy | match slot {
+                        Slot::Online { .. } => true,
+                        Slot::Offline(session) => session.settle(self.sync_always),
+                    }
                 });
             if !busy {
                 break;
@@ -2691,11 +2694,13 @@ impl Session {
             .is_some_and(|filter| filter.options & 3 == 0)
     }
 
-    /// Whether retained messages are to be sent before the next one in `rx`
+    /// Whether retained messages are to be sent before the next one in `rx`. That one
+    /// may be waiting for a slot, which those that need none do not wait for.
     fn retained_due(&self) -> bool {
         self.retained
             .first_key_value()
             .is_some_and(|(_, (after, _))| *after <= self.received)
+            || (!self.has_slot() && self.retained_at_qos_0())
     }
 
     /// Sends the retained messages for a filter, from the start if it was at

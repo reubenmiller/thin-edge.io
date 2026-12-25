@@ -204,7 +204,11 @@ impl Journal {
                         StreamStore::open(dir, recent_config.clone())
                     }
                 })
-                .inspect_err(|e| warn!("The {name} go to disk directly: {e}"))
+                .inspect_err(|e| {
+                    warn!("The {name} go to disk directly: {e}");
+                    // Far from the ids of those in there, which are not known
+                    next_id = next_id.saturating_add(UNREAD_IDS);
+                })
                 .ok()
         });
         let mut inner = Inner {
@@ -707,6 +711,8 @@ fn compact(store: &mut StreamStore, segment: u64) -> Result<Vec<(u64, u64)>, Sto
 
 /// The largest id of a record; a larger one is damaged, and none is left after it
 const MAX_ID: u64 = u64::MAX / 2;
+/// More ids than were ever given to records in RAM that are not on disk
+const UNREAD_IDS: u64 = 1 << 40;
 
 /// The id of a record: in its header, or the sequence it was written with, in
 /// logs of earlier versions

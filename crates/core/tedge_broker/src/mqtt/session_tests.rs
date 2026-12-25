@@ -2226,3 +2226,170 @@ async fn messages_from_before_a_reconnect_are_not_overtaken() {
         assert_eq!(got, ["old1", "old2", "old3", "old4", "old5", "new"]);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_client_gets_state_at_qos_0_while_commands_wait_for_it() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher
+        .send(&publish_with("state", "on", 1, 1, true, false))
+        .await;
+    assert_eq!(publisher.read().await.unwrap().0, PUBACK);
+    let login = Login {
+        id: "dev",
+        v5: Some((0, 1)),
+        ..Login::default()
+    };
+    let (mut dev, _) = Client::login(&mqtt, login).await;
+    let subscribe5 =
+        |topic: &str, qos: u8| packet(0x82, &[&[0, 1, 0], &string(topic)[..], &[qos]].concat());
+    dev.send(&subscribe5("cmd", 1)).await;
+    dev.ping().await;
+    publisher.publish("cmd", "do 1").await;
+    publisher.publish("cmd", "do 2").await;
+    assert_eq!(dev.packets().await.len(), 1);
+    dev.send(&subscribe5("state", 0)).await;
+    let mut got = Vec::new();
+    while let Ok(Some((first, _))) = dev.read_within(Duration::from_secs(30)).await {
+        got.push(first);
+    }
+    assert_eq!(got, [0x90, 0x31]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_gets_state_at_qos_0_with_more_commands_than_the_window() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    publisher
+        .send(&publish_with("state", "on", 1, 1, true, false))
+        .await;
+    assert_eq!(publisher.read().await.unwrap().0, PUBACK);
+    let mut dev = Client::connect(&mqtt, "dev").await;
+    dev.subscribe("cmd", 1).await;
+    for _ in 0..MAX_INFLIGHT + 1 {
+        publisher.publish("cmd", "do").await;
+    }
+    assert_eq!(dev.packets().await.len(), MAX_INFLIGHT);
+    dev.send(&subscribe("state", 0)).await;
+    let got: Vec<u8> = dev
+        .packets()
+        .await
+        .iter()
+        .map(|(first, _)| *first)
+        .collect();
+    assert_eq!(got, [0x90, 0x31]);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn retained_messages_survive_a_start_that_cannot_read_those_in_ram() {
+    let (_guard, dir) = temp();
+    let (disk, ram) = (dir.join("disk"), dir.join("ram"));
+    let open = || RetainedStore::open(&disk, Some(&ram), false).unwrap();
+    let value = |s: &RetainedStore, k: &str| {
+        s.iter()
+            .find(|(t, _)| *t == k.as_bytes())
+            .map(|(_, r)| String::from_utf8_lossy(&r.payload).into_owned())
+    };
+    // Run 1: ids 1, 2, 3 in RAM; the broker crashes
+    let mut store = open();
+    for (k, v) in [("a", "a1"), ("b", "b1"), ("cfg", "old")] {
+        store.set(k.into(), v.into(), 1, None);
+    }
+    assert!(store.log().unwrap().clone().commit().await);
+    drop(store);
+    // Run 2: too many open files, for the store in RAM
+    let file = ram.join("00000000000000000001.seg");
+    let content = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    let mut store = open();
+    store.set("cfg".into(), "new".into(), 1, None);
+    let log = store.log().unwrap().clone();
+    assert!(log.clone().sync(Duration::ZERO).await);
+    assert_eq!(value(&store, "cfg").as_deref(), Some("new"));
+    drop((store, log));
+    // Run 3
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, content).unwrap();
+    let store = open();
+    let got = ["a", "b", "cfg"].map(|k| value(&store, k));
+    assert_eq!(
+        got,
+        [Some("a1".into()), Some("b1".into()), Some("new".into())]
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn queued_messages_survive_a_start_that_cannot_read_those_in_ram() {
+    let (_guard, dir) = temp();
+    let (disk, ram) = (dir.join("disk"), dir.join("ram"));
+    let open = || Journal::open(&disk, Some(&ram), false).unwrap();
+    let (journal, _) = open();
+    let journal = Arc::new(journal);
+    journal.append(b"dev", b"t", b"first", 1, false).unwrap();
+    assert!(journal.clone().commit().await);
+    drop(journal);
+    let file = ram.join("00000000000000000001.seg");
+    let content = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&file, &file).unwrap();
+    let (journal, _) = open();
+    let journal = Arc::new(journal);
+    journal.append(b"dev", b"t", b"second", 1, false).unwrap();
+    assert!(journal.clone().sync(Duration::ZERO).await);
+    drop(journal);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, content).unwrap();
+    let (_journal, owed) = open();
+    let got: Vec<_> = owed["dev"]
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .collect();
+    assert_eq!(got, ["first", "second"]);
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_stop_keeps_what_was_answered_though_another_session_is_busy() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let ids: Vec<String> = (0..10).map(|i| format!("b{i}")).collect();
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        for id in &ids {
+            let mut c = Client::resume(&mqtt, id).await;
+            c.send(&publish("s/a", id, 2, 7)).await;
+            c.ping().await;
+            c.vanish().await;
+        }
+    }
+    // The answers may come after that to a later request, as they wait for the disk
+    assert_eq!(stored_in_stream(&mqtt).await, 10);
+    let answered = || {
+        let sessions = mqtt.sessions.lock().unwrap();
+        let answered = |slot: &Slot| matches!(slot, Slot::Offline(s) if s.store_acks.len() == 1);
+        sessions.values().filter(|slot| answered(slot)).count()
+    };
+    while answered() < 10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut a = Client::resume(&mqtt, "a").await;
+    let held = gate.held.lock().unwrap();
+    api(&mqtt, "STREAM.NAMES", "nobody", "");
+    a.send(&publish("s/a", "a", 2, 7)).await;
+    a.ping().await;
+    a.vanish().await;
+    mqtt.shutdown().await;
+    drop(held);
+    let known: Vec<_> = mqtt
+        .snapshot(true)
+        .sessions
+        .into_iter()
+        .filter(|s| s.exchanges.as_ref().is_some_and(|e| e.incoming == [7]))
+        .map(|s| s.client_id)
+        .collect();
+    assert_eq!(known, ids);
+}
