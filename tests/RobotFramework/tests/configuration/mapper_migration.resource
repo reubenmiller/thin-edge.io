@@ -139,6 +139,12 @@ Migration Suite Setup
     Execute Command    mkdir -p /tmp/tedge-backup
     Execute Command    sudo cp -r /etc/tedge/* /tmp/tedge-backup/ 2>/dev/null || true
 
+Read Only Migration Suite Setup
+    [Documentation]    For tests that take away write permissions: without a configuration, c8y-firmware-plugin
+    ...    restarts every few seconds, and each start runs tedge init, which gives them back
+    Migration Suite Setup
+    Execute Command    sudo systemctl stop c8y-firmware-plugin
+
 Migration Suite Teardown
     [Documentation]    Common suite teardown for migration tests
     Get Suite Logs

@@ -9,7 +9,7 @@ Resource            ../../resources/common.resource
 Resource            ./mapper_migration.resource
 Library             ThinEdgeIO
 
-Suite Setup         Migration Suite Setup
+Suite Setup         Read Only Migration Suite Setup
 Suite Teardown      Migration Suite Teardown
 Test Setup          Prepare Clean Environment
 Test Teardown       Test Cleanup
