@@ -1359,3 +1359,50 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
         assert_eq!(session.refused, refused);
     }
 }
+
+/// A subscriber with a full queue, most of which is kept outside of its
+/// channel, as after it reconnected
+async fn full_backlog(mqtt: &Arc<Mqtt>) -> (Client, Client) {
+    let login = || Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((1000, 1)),
+        ..Login::default()
+    };
+    let (mut dev, _) = Client::login(mqtt, login()).await;
+    dev.send(&packet(0x82, &[0, 1, 0, 0, 1, b't', 1])).await;
+    dev.ping().await;
+    dev.vanish().await;
+    let mut publisher = Client::connect(mqtt, "publisher").await;
+    for i in 0..12 {
+        publisher.publish("t", &i.to_string()).await;
+    }
+    Client::login(mqtt, login()).await.0.vanish().await;
+    let (dev, _) = Client::login(mqtt, login()).await;
+    (dev, publisher)
+}
+
+// In real time: with a paused clock, a busy loop would never let time advance
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_message_is_queued_once_there_is_room() {
+    let mqtt = broker("", "max_queued_messages: 10", None);
+    let (mut dev, mut publisher) = full_backlog(&mqtt).await;
+    let first = dev.messages().await;
+    assert_eq!(first.len(), 1);
+    // Takes the place of the message that is now in flight
+    publisher.send(&publish("t", "fill", 1, 1)).await;
+    assert!(publisher
+        .read_within(Duration::from_millis(500))
+        .await
+        .is_ok());
+    publisher.send(&publish("t", "held", 1, 2)).await;
+    assert!(publisher
+        .read_within(Duration::from_millis(500))
+        .await
+        .is_err());
+    let at = std::time::Instant::now();
+    dev.send(&ack(PUBACK, first[0].pid)).await;
+    assert!(publisher.read_within(Duration::from_secs(10)).await.is_ok());
+    let took = at.elapsed();
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}

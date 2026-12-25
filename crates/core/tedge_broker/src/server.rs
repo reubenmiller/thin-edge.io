@@ -338,8 +338,13 @@ impl ClientHandle {
     /// [kept](Self::set_kept) and the limit on bytes. One always fits an
     /// empty queue, however large it is.
     fn has_room(&self, size: usize) -> bool {
+        self.has_room_behind(queued(self), size)
+    }
+
+    /// [Self::has_room] behind so many messages in the queue itself
+    fn has_room_behind(&self, queued: usize, size: usize) -> bool {
         let kept = self.kept.load(Ordering::Relaxed);
-        if kept > 0 && kept + queued(self) >= self.tx.max_capacity() {
+        if kept > 0 && kept + queued >= self.tx.max_capacity() {
             return false;
         }
         if self.max_queued_bytes == usize::MAX {
@@ -483,7 +488,8 @@ impl Held {
             }
             let retry = tokio::time::Instant::now() + Duration::from_millis(100);
             match tokio::time::timeout_at(retry.min(deadline), client.tx.reserve()).await {
-                Ok(Ok(permit)) if client.has_room(size) => {
+                // The place reserved for this message counts as queued already
+                Ok(Ok(permit)) if client.has_room_behind(queued(&client) - 1, size) => {
                     if let Some(out) = self.out.take() {
                         if client.max_queued_bytes != usize::MAX {
                             client.queued_bytes.fetch_add(size, Ordering::Relaxed);
