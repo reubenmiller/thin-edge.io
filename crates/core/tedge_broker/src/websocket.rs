@@ -24,6 +24,7 @@
 
 use crate::config::WebsocketConfig;
 use crate::connections::Acceptor;
+use crate::connections::Io;
 use crate::mqtt::Mqtt;
 use crate::security::Authenticator;
 use crate::security::Tls;
@@ -159,11 +160,12 @@ impl Listener {
     }
 
     /// Serves a TCP client, over TLS if it is configured
-    async fn serve_socket(self: Arc<Self>, stream: TcpStream, peer: SocketAddr) {
+    async fn serve_socket(self: Arc<Self>, mut stream: TcpStream, peer: SocketAddr) {
         let Some(tls) = &self.tls else {
-            return self.upgrade(stream, peer, false).await;
+            return self.upgrade(&mut stream, peer, false).await;
         };
-        let stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await {
+        let mut stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await
+        {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 debug!("TLS handshake with websocket client {peer} failed: {e}");
@@ -177,17 +179,14 @@ impl Listener {
         // The certificate, if verified, only let the client in: it is not
         // a login (see the module documentation)
         // Boxed, as connections without TLS would take the memory for it too
-        Box::pin(self.upgrade(stream, peer, true)).await
+        Box::pin(self.upgrade(&mut stream, peer, true)).await
     }
 
     /// Answers the HTTP upgrade request and serves the client
-    async fn upgrade<S>(self: Arc<Self>, mut stream: S, peer: SocketAddr, secure: bool)
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    async fn upgrade(self: Arc<Self>, stream: &mut dyn Io, peer: SocketAddr, secure: bool) {
         // The request is dropped once answered: a connection keeps only
         // what follows it
-        let Some((serve, rest)) = self.handshake(&mut stream, peer, secure).await else {
+        let Some((serve, rest)) = self.handshake(stream, peer, secure).await else {
             return;
         };
         let mut io = WsIo::new(stream, &rest);
@@ -231,15 +230,12 @@ impl Listener {
 
     /// Reads and answers the upgrade request; returns what to serve and
     /// the bytes the client sent after the request
-    async fn handshake<S>(
+    async fn handshake(
         &self,
-        stream: &mut S,
+        stream: &mut dyn Io,
         peer: SocketAddr,
         secure: bool,
-    ) -> Option<(Serve, Vec<u8>)>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    ) -> Option<(Serve, Vec<u8>)> {
         let request =
             tokio::time::timeout(self.config.handshake_timeout, read_request(stream)).await;
         let (head, rest) = match request {
@@ -412,10 +408,7 @@ fn accept_key(key: &str) -> String {
 
 /// Reads the request head; returns it and the bytes read after it, or `None`
 /// if the client closed the connection first
-async fn read_request<S>(stream: &mut S) -> io::Result<Option<(Vec<u8>, Vec<u8>)>>
-where
-    S: AsyncRead + Unpin,
-{
+async fn read_request(stream: &mut dyn Io) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {

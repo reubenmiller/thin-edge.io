@@ -29,6 +29,7 @@ mod topic;
 
 use crate::connections;
 use crate::connections::Acceptor;
+use crate::connections::Io;
 use crate::jetstream;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::Router;
@@ -1180,18 +1181,18 @@ impl Mqtt {
     /// Serves a TCP client, over TLS if it is configured
     async fn serve_socket(
         self: Arc<Self>,
-        stream: tokio::net::TcpStream,
+        mut stream: tokio::net::TcpStream,
         security: &Security,
     ) -> Result<(), MqttError> {
         let peer = stream.peer_addr().ok();
         let Some(tls) = &security.tls else {
             return self
-                .serve_connection(stream, peer, Vec::new(), &security.auth)
+                .serve_connection(&mut stream, peer, Vec::new(), &security.auth)
                 .await;
         };
         // Boxed, as connections without TLS would take the memory for it too
         Box::pin(async move {
-            let stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
+            let mut stream = tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream))
                 .await
                 .map_err(|_| MqttError::NotConnected)??;
             let identities = stream
@@ -1201,7 +1202,7 @@ impl Mqtt {
                 .and_then(|certs| certs.first())
                 .map(|cert| certificate_identities(cert))
                 .unwrap_or_default();
-            self.serve_connection(stream, peer, identities, &security.auth)
+            self.serve_connection(&mut stream, peer, identities, &security.auth)
                 .await
         })
         .await
@@ -1221,16 +1222,13 @@ impl Mqtt {
     }
 
     /// Serves a client connected over any transport, such as a websocket
-    pub(crate) async fn serve_connection<S>(
+    pub(crate) async fn serve_connection(
         self: Arc<Self>,
-        stream: S,
+        stream: &mut dyn Io,
         peer: Option<std::net::SocketAddr>,
         certificate: Vec<String>,
         auth: &Authenticator,
-    ) -> Result<(), MqttError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    ) -> Result<(), MqttError> {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let mut rbuf = BytesMut::with_capacity(READ_BUFFER);
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, async {
@@ -3831,12 +3829,12 @@ mod tests {
 
     impl TestClient {
         fn open(mqtt: &Arc<Mqtt>) -> TestClient {
-            let (client, server) = duplex(64 * 1024);
+            let (client, mut server) = duplex(64 * 1024);
             let mqtt = mqtt.clone();
             tokio::spawn(async move {
                 let security = mqtt.security.clone();
                 let _ = mqtt
-                    .serve_connection(server, None, Vec::new(), &security.auth)
+                    .serve_connection(&mut server, None, Vec::new(), &security.auth)
                     .await;
             });
             TestClient {

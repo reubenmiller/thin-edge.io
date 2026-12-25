@@ -12,6 +12,7 @@ use crate::config::BrokerConfig;
 use crate::connections;
 use crate::connections::Acceptor;
 use crate::connections::Connections;
+use crate::connections::Io;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
 use crate::jetstream::Router;
@@ -45,7 +46,6 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
@@ -825,12 +825,12 @@ impl Broker {
     }
 
     /// Serves a TCP client, starting TLS after INFO if it is configured
-    async fn serve_socket(self: Arc<Self>, stream: TcpStream, peer: String) {
+    async fn serve_socket(self: Arc<Self>, mut stream: TcpStream, peer: String) {
         let id = self.next_client_id();
         let auth = self.auth.clone();
         if self.tls.is_none() {
             return self
-                .serve_connection(stream, peer, id, true, Vec::new(), auth)
+                .serve_connection(&mut stream, peer, id, true, Vec::new(), auth)
                 .await;
         }
         // Boxed: a TLS connection's state is several times larger than a plain
@@ -849,7 +849,8 @@ impl Broker {
             debug!("Client {id} ({peer}) closed: {e}");
             return;
         }
-        let stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await {
+        let mut stream = match tokio::time::timeout(tls.timeout, tls.acceptor.accept(stream)).await
+        {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 debug!("TLS handshake with {peer} failed: {e}");
@@ -867,21 +868,19 @@ impl Broker {
             .and_then(|certs| certs.first())
             .map(|cert| certificate_identities(cert))
             .unwrap_or_default();
-        self.serve_connection(stream, peer, id, false, identities, auth)
+        self.serve_connection(&mut stream, peer, id, false, identities, auth)
             .await
     }
 
-    pub async fn serve_connection<S>(
+    pub(crate) async fn serve_connection(
         self: Arc<Self>,
-        stream: S,
+        stream: &mut dyn Io,
         peer: String,
         id: u64,
         send_info: bool,
         certificate: Vec<String>,
         auth: Arc<Authenticator>,
-    ) where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    ) {
         let mut conn = self.connection(id, certificate, auth);
         if conn.authenticated {
             connections::logged_in();
@@ -1602,10 +1601,11 @@ enum ConnectionError {
 }
 
 impl Connection {
-    async fn run<S>(&mut self, stream: S, info: Option<String>) -> Result<(), ConnectionError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
+    async fn run(
+        &mut self,
+        stream: &mut dyn Io,
+        info: Option<String>,
+    ) -> Result<(), ConnectionError> {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let parser = Parser {
             max_payload: self.broker.config.max_payload,
@@ -2795,16 +2795,15 @@ mod tests {
 
     impl TestClient {
         async fn connect(broker: &Arc<Broker>) -> TestClient {
-            let (client, server) = duplex(64 * 1024);
+            let (client, mut server) = duplex(64 * 1024);
             let id = broker.next_client_id();
-            let task = tokio::spawn(broker.clone().serve_connection(
-                server,
-                "test".into(),
-                id,
-                true,
-                Vec::new(),
-                broker.auth().clone(),
-            ));
+            let broker = broker.clone();
+            let task = tokio::spawn(async move {
+                let auth = broker.auth().clone();
+                broker
+                    .serve_connection(&mut server, "test".into(), id, true, Vec::new(), auth)
+                    .await
+            });
             let (reader, writer) = tokio::io::split(client);
             let mut client = TestClient {
                 reader: BufReader::new(reader),

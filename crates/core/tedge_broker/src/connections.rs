@@ -19,12 +19,19 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tracing::debug;
 use tracing::warn;
+
+/// A connection, whatever its transport. The code that serves clients takes it as
+/// `dyn`, to be compiled once instead of for each transport: that is 50 KiB each
+pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Clients of a listener that have not logged in yet, at a time
 const MAX_LOGINS: usize = 128;

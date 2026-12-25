@@ -166,12 +166,12 @@ impl Client {
 
     /// Also returns the task that serves the connection
     fn open_with_task(mqtt: &Arc<Mqtt>) -> (Client, tokio::task::JoinHandle<()>) {
-        let (stream, server) = duplex(64 * 1024);
+        let (stream, mut server) = duplex(64 * 1024);
         let mqtt = mqtt.clone();
         let task = tokio::spawn(async move {
             let security = mqtt.security.clone();
             let _ = mqtt
-                .serve_connection(server, None, Vec::new(), &security.auth)
+                .serve_connection(&mut server, None, Vec::new(), &security.auth)
                 .await;
         });
         let client = Client {

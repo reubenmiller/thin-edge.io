@@ -269,7 +269,7 @@ pub fn session(config: &str, dir: Option<&Utf8Path>, steps: &[(u8, Protocol, Vec
                 }
             }
             if slot.is_none() {
-                let (local, remote) = tokio::io::duplex(16 * 1024);
+                let (local, mut remote) = tokio::io::duplex(16 * 1024);
                 let (mut read, write) = tokio::io::split(local);
                 tasks.push(tokio::spawn(async move {
                     let mut sink = vec![0; 16 * 1024];
@@ -278,14 +278,21 @@ pub fn session(config: &str, dir: Option<&Utf8Path>, steps: &[(u8, Protocol, Vec
                 let server = match protocol {
                     Protocol::Nats => {
                         let id = broker.next_client_id();
-                        tokio::spawn(broker.clone().serve_connection(
-                            remote,
-                            "fuzz".to_string(),
-                            id,
-                            true,
-                            vec!["CN=fuzz".to_string()],
-                            broker.auth().clone(),
-                        ))
+                        let broker = broker.clone();
+                        tokio::spawn(async move {
+                            let auth = broker.auth().clone();
+                            let certificate = vec!["CN=fuzz".to_string()];
+                            broker
+                                .serve_connection(
+                                    &mut remote,
+                                    "fuzz".to_string(),
+                                    id,
+                                    true,
+                                    certificate,
+                                    auth,
+                                )
+                                .await
+                        })
                     }
                     Protocol::Mqtt => {
                         tokio::spawn(crate::mqtt::fuzzing::serve(mqtt.clone(), remote))

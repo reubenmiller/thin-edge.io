@@ -12,6 +12,7 @@ use super::InterestKey;
 use super::Leaf;
 use super::Outbound;
 use super::Remote;
+use crate::connections::Io;
 use crate::protocol::Message;
 use crate::server::Broker;
 use crate::server::COMPATIBLE_NATS_VERSION;
@@ -63,9 +64,6 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
 /// nats-server's delay before reconnecting after the hub reported a
 /// permissions violation, a loop or another leaf with the same name
 const RECONNECT_AFTER_VIOLATION: Duration = Duration::from_secs(30);
-
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Keeps the remote connected until shutdown
 pub(super) async fn run(

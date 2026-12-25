@@ -7,6 +7,7 @@ use super::snapshot::Snapshot;
 use super::topic;
 use super::Mqtt;
 use super::Persistence;
+use crate::connections::Io;
 use crate::protocol::is_valid_publish_subject;
 use crate::protocol::is_valid_subscribe_subject;
 use crate::security::Authenticator;
@@ -15,8 +16,6 @@ use bytes::BytesMut;
 use camino::Utf8Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncRead;
-use tokio::io::AsyncWrite;
 
 /// Decodes packets from `data`, delivered in reads of a size taken from its
 /// first byte, whose top bit selects MQTT 5 rather than MQTT 3.1.1
@@ -158,12 +157,14 @@ pub(crate) fn start(broker: Arc<Broker>, dir: Option<&Utf8Path>, auth: Authentic
 }
 
 /// Serves one MQTT client over `stream`
-pub(crate) async fn serve<S>(mqtt: Arc<Mqtt>, stream: S)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+pub(crate) async fn serve(mqtt: Arc<Mqtt>, mut stream: impl Io) {
     let security = mqtt.security.clone();
     let _ = mqtt
-        .serve_connection(stream, None, vec!["CN=fuzz".to_string()], &security.auth)
+        .serve_connection(
+            &mut stream,
+            None,
+            vec!["CN=fuzz".to_string()],
+            &security.auth,
+        )
         .await;
 }

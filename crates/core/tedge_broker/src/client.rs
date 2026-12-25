@@ -11,6 +11,7 @@
 //! server's PINGs then. That suits a command-line tool, not a long-running
 //! service.
 
+use crate::connections::Io;
 use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -27,9 +28,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::io::ReadHalf;
 use tokio::io::WriteHalf;
@@ -271,9 +270,6 @@ pub enum ReplayStart {
     Sequence(u64),
     Time(OffsetDateTime),
 }
-
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 enum ServerOp {
     Info,
