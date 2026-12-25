@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct RecordingRouter {
-    sent: Mutex<Vec<(String, Message)>>,
-    interest: Mutex<HashSet<String>>,
+pub(super) struct RecordingRouter {
+    pub sent: Mutex<Vec<(String, Message)>>,
+    pub interest: Mutex<HashSet<String>>,
 }
 
 impl Router for RecordingRouter {
@@ -27,15 +27,15 @@ impl Router for RecordingRouter {
     }
 }
 
-struct TestEngine {
-    _dir: tempfile::TempDir,
-    config: JetStreamConfig,
-    router: Arc<RecordingRouter>,
-    engine: Engine,
+pub(super) struct TestEngine {
+    pub _dir: tempfile::TempDir,
+    pub config: JetStreamConfig,
+    pub router: Arc<RecordingRouter>,
+    pub engine: Engine,
 }
 
 impl TestEngine {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = JetStreamConfig {
             runtime_dir: None,
@@ -53,7 +53,7 @@ impl TestEngine {
     }
 
     /// Stops the engine as a clean shutdown would and opens the store again
-    fn restart(&mut self) {
+    pub fn restart(&mut self) {
         for stream in self.engine.streams.values_mut() {
             stream.flush().unwrap();
         }
@@ -61,7 +61,13 @@ impl TestEngine {
             Engine::open(self.config.clone(), self.router.clone(), Arc::default()).unwrap();
     }
 
-    fn send(&mut self, subject: &str, reply: Option<&str>, headers: Option<&str>, payload: &str) {
+    pub fn send(
+        &mut self,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&str>,
+        payload: &str,
+    ) {
         self.engine.handle(Message {
             subject: Bytes::from(subject.to_string()),
             reply: reply.map(|r| Bytes::from(r.to_string())),
@@ -71,12 +77,12 @@ impl TestEngine {
         self.engine.commit();
     }
 
-    fn take(&self) -> Vec<(String, Message)> {
+    pub fn take(&self) -> Vec<(String, Message)> {
         std::mem::take(&mut *self.router.sent.lock().unwrap())
     }
 
     /// Sends an API request and returns the JSON reply
-    fn request(&mut self, api: &str, payload: Value) -> Value {
+    pub fn request(&mut self, api: &str, payload: Value) -> Value {
         self.take();
         let body = if payload.is_null() {
             String::new()
@@ -89,7 +95,7 @@ impl TestEngine {
         serde_json::from_slice(&msg.payload).unwrap()
     }
 
-    fn publish(&mut self, subject: &str, headers: Option<&str>, payload: &str) -> Value {
+    pub fn publish(&mut self, subject: &str, headers: Option<&str>, payload: &str) -> Value {
         self.take();
         self.send(subject, Some("ack"), headers, payload);
         let sent = self.take();
@@ -98,7 +104,7 @@ impl TestEngine {
     }
 
     /// Pulls a batch and returns the delivered payloads and ack subjects
-    fn fetch(&mut self, stream: &str, consumer: &str, batch: u64) -> Vec<(String, String)> {
+    pub fn fetch(&mut self, stream: &str, consumer: &str, batch: u64) -> Vec<(String, String)> {
         self.take();
         self.send(
             &format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"),
@@ -119,14 +125,14 @@ impl TestEngine {
     }
 }
 
-fn create_stream(t: &mut TestEngine, config: Value) -> Value {
+pub(super) fn create_stream(t: &mut TestEngine, config: Value) -> Value {
     let name = config["name"].as_str().unwrap().to_string();
     let reply = t.request(&format!("STREAM.CREATE.{name}"), config);
     assert!(reply.get("error").is_none(), "{reply}");
     reply
 }
 
-fn create_consumer(t: &mut TestEngine, stream: &str, config: Value) -> Value {
+pub(super) fn create_consumer(t: &mut TestEngine, stream: &str, config: Value) -> Value {
     let name = config["durable_name"].as_str().unwrap().to_string();
     t.request(
         &format!("CONSUMER.CREATE.{stream}.{name}"),
@@ -180,11 +186,11 @@ fn message_ids_outside_the_duplicate_window_are_forgotten_on_restart() {
     let mut t = TestEngine::new();
     create_stream(
         &mut t,
-        json!({"name": "S", "subjects": ["s.>"], "duplicate_window": 1_000_000}),
+        json!({"name": "S", "subjects": ["s.>"], "duplicate_window": 100_000_000}),
     );
     let id = Some("NATS/1.0\r\nNats-Msg-Id: m-1\r\n\r\n");
     assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 1}));
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(110));
     t.restart();
 
     assert_eq!(t.publish("s.a", id, "x"), json!({"stream": "S", "seq": 2}));
@@ -534,7 +540,8 @@ fn last_per_subject_delivers_the_newest_message_of_each_subject() {
     let info = create_consumer(
         &mut t,
         "S",
-        json!({"durable_name": "w", "deliver_policy": "last_per_subject", "ack_policy": "none"}),
+        json!({"durable_name": "w", "deliver_policy": "last_per_subject",
+            "filter_subject": ">", "ack_policy": "none"}),
     );
     assert_eq!(info["num_pending"], 2);
     let got: Vec<String> = t.fetch("S", "w", 5).into_iter().map(|(p, _)| p).collect();
@@ -551,7 +558,8 @@ fn last_per_subject_consumer_keeps_its_undelivered_messages_over_a_restart() {
     create_consumer(
         &mut t,
         "S",
-        json!({"durable_name": "w", "deliver_policy": "last_per_subject", "ack_policy": "none"}),
+        json!({"durable_name": "w", "deliver_policy": "last_per_subject",
+            "filter_subject": ">", "ack_policy": "none"}),
     );
     let got: Vec<String> = t.fetch("S", "w", 1).into_iter().map(|(p, _)| p).collect();
     assert_eq!(got, vec!["b1"]);
@@ -752,11 +760,11 @@ fn a_pull_request_that_never_expires_is_accepted() {
     assert_eq!(deliveries(&t.take(), "inbox"), vec!["late"]);
 }
 
-fn info(t: &mut TestEngine, stream: &str) -> Value {
+pub(super) fn info(t: &mut TestEngine, stream: &str) -> Value {
     t.request(&format!("STREAM.INFO.{stream}"), Value::Null)
 }
 
-fn error_code(reply: &Value) -> u64 {
+pub(super) fn error_code(reply: &Value) -> u64 {
     reply["error"]["err_code"].as_u64().unwrap_or(0)
 }
 
@@ -1128,7 +1136,12 @@ fn work_queue_consumers_must_ack_explicitly_and_not_overlap() {
 }
 
 /// Sends a pull request and returns the status lines and payloads it got
-fn pull(t: &mut TestEngine, stream: &str, consumer: &str, request: Value) -> Vec<String> {
+pub(super) fn pull(
+    t: &mut TestEngine,
+    stream: &str,
+    consumer: &str,
+    request: Value,
+) -> Vec<String> {
     t.take();
     t.send(
         &format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"),
@@ -1139,7 +1152,7 @@ fn pull(t: &mut TestEngine, stream: &str, consumer: &str, request: Value) -> Vec
     replies_to(&t.take(), "inbox")
 }
 
-fn replies_to(sent: &[(String, Message)], to: &str) -> Vec<String> {
+pub(super) fn replies_to(sent: &[(String, Message)], to: &str) -> Vec<String> {
     sent.iter()
         .filter(|(subject, _)| subject == to)
         .map(|(_, m)| match &m.headers {

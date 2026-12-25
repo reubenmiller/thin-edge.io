@@ -355,6 +355,9 @@ pub(crate) enum Blocked {
     /// moment to catch up, all of them together within one [STALL]. A read
     /// batch has at most one, however many subscribers lag.
     Stall(Vec<Arc<ClientHandle>>),
+    /// JetStream has much to store: the publisher stops reading until it has
+    /// caught up. A read batch has at most one.
+    Storing(Arc<crate::jetstream::Queued>),
 }
 
 pub(crate) struct Held {
@@ -369,6 +372,7 @@ impl Blocked {
         match self {
             Blocked::Held(held) => held.wait().await,
             Blocked::Stall(clients) => stall(&clients).await,
+            Blocked::Storing(queued) => queued.catch_up().await,
         }
     }
 
@@ -450,7 +454,7 @@ async fn stall(clients: &[Arc<ClientHandle>]) {
 fn add_stall(blocked: &mut Vec<Blocked>, client: &Arc<ClientHandle>) {
     let stalled = blocked.iter_mut().find_map(|b| match b {
         Blocked::Stall(clients) => Some(clients),
-        Blocked::Held(_) => None,
+        Blocked::Held(_) | Blocked::Storing(_) => None,
     });
     match stalled {
         Some(clients) if clients.iter().any(|c| c.id == client.id) => {}
@@ -808,7 +812,7 @@ impl Broker {
         from_wants_no_responders: bool,
         qos: u8,
         store_ack: Option<Bytes>,
-        blocked: Option<&mut Vec<Blocked>>,
+        mut blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
     ) -> bool {
         let msg = match self.leaf.get().filter(|_| self.is_home(account)) {
@@ -829,6 +833,11 @@ impl Broker {
                     }
                     acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
                     claimed = true;
+                    if let (Some(blocked), Some(queued)) = (blocked.as_mut(), js.backlog()) {
+                        if !blocked.iter().any(|b| matches!(b, Blocked::Storing(_))) {
+                            blocked.push(Blocked::Storing(queued));
+                        }
+                    }
                 }
             } else if msg.subject.starts_with(b"$JS.API.")
                 && !account

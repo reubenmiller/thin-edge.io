@@ -6,14 +6,19 @@
 use super::api::header;
 use super::api::nanos;
 use super::api::rfc3339;
+use super::api::subject_is_subset;
 use super::api::subject_matches;
+use super::api::AckKind;
 use super::api::ApiError;
 use super::api::ConsumerConfig;
 use super::api::PurgeRequest;
 use super::api::SourceConfig;
 use super::api::SubjectMapping;
+use super::consumer::saved_path;
 use super::consumer::Consumer;
 use super::consumer::SavedConsumer;
+use super::error_log::ErrorLog;
+use super::subjects::SubjectIndex;
 use super::Router;
 use crate::protocol::Message;
 use crate::store::now_nanos;
@@ -31,8 +36,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use tracing::error;
+use tracing::info;
 use tracing::warn;
 
 use super::api::StreamConfig;
@@ -47,17 +55,13 @@ pub(super) struct Stream {
     pub name: String,
     /// `name` as a JSON string, for hand-formatted publish acks
     pub json_name: String,
+    /// `name` again, for the replies held back
+    pub shared_name: Arc<str>,
     pub config: StreamConfig,
     created: i64,
     dir: Utf8PathBuf,
     pub store: StreamStore,
-    /// Sequence of the newest message on each subject; checked against the
-    /// store before use because limits remove messages behind its back
-    last_by_subject: HashMap<Bytes, u64>,
-    /// Sequences per subject, kept only when `max_msgs_per_subject` is set
-    per_subject: HashMap<Bytes, VecDeque<u64>>,
-    /// Entries in `last_by_subject` and `per_subject` after their last pruning
-    subjects_pruned_at: usize,
+    subjects: SubjectIndex,
     dedupe: HashMap<String, u64>,
     dedupe_order: VecDeque<(Instant, String)>,
     /// `Nats-Msg-Id` of the last message, for `Nats-Expected-Last-Msg-Id`
@@ -70,6 +74,28 @@ pub(super) struct Stream {
     /// Source positions set aside until the messages they cover are on
     /// disk, with the store's sync mark for those messages
     sources_unsynced: Option<(u64, BTreeMap<String, SavedSource>)>,
+    pub errors: StreamErrors,
+}
+
+/// What of a stream fails at the moment
+#[derive(Default)]
+pub(super) struct StreamErrors {
+    pub write: ErrorLog,
+    pub sync: ErrorLog,
+    pub confirm: ErrorLog,
+    /// Publishes that no reply told about
+    pub refused: ErrorLog,
+    expire: ErrorLog,
+    pub save: ErrorLog,
+}
+
+/// What a client that asked for a reply to its ack waits for
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Confirm {
+    /// The ack is on disk
+    Saved,
+    /// Nothing
+    Now,
 }
 
 /// Messages taken from one origin per call, so the engine stays responsive
@@ -158,6 +184,7 @@ pub(super) struct PubAck {
 impl Stream {
     pub fn create(dir: Utf8PathBuf, config: StreamConfig) -> Result<Self, ApiError> {
         let created = now_nanos();
+        crate::files::create_private_dir(&dir).map_err(ApiError::internal)?;
         save_json(
             &dir.join("config.json"),
             &SavedStream {
@@ -169,14 +196,13 @@ impl Stream {
         store.skip_to(config.first_seq)?;
         Stream {
             json_name: json_string(&config.name),
+            shared_name: config.name.as_str().into(),
             name: config.name.clone(),
+            subjects: SubjectIndex::new(tracks_subjects(&config)),
             config,
             created,
             dir,
             store,
-            last_by_subject: HashMap::new(),
-            per_subject: HashMap::new(),
-            subjects_pruned_at: 0,
             dedupe: HashMap::new(),
             dedupe_order: VecDeque::new(),
             last_msg_id: None,
@@ -184,6 +210,7 @@ impl Stream {
             sources: Vec::new(),
             sources_dirty: false,
             sources_unsynced: None,
+            errors: StreamErrors::default(),
         }
         .with_sources(HashMap::new())
     }
@@ -464,8 +491,7 @@ impl Stream {
         saved.config.storage = "file".to_string();
         let mut store = StreamStore::open(&dir.join("msgs"), store_config(&saved.config))?;
 
-        let mut last_by_subject = HashMap::new();
-        let mut per_subject: HashMap<Bytes, VecDeque<u64>> = HashMap::new();
+        let mut subjects = SubjectIndex::new(tracks_subjects(&saved.config));
         // Message ids published within the duplicate window are still
         // duplicates after a restart, as with nats-server.
         let mut dedupe = HashMap::new();
@@ -473,8 +499,6 @@ impl Stream {
         let (now, now_ts) = (Instant::now(), now_nanos());
         let window = nanos(saved.config.duplicate_window).unwrap_or(Duration::ZERO);
         let dedupe_from = now_ts.saturating_sub(window.as_nanos().try_into().unwrap_or(i64::MAX));
-        let tracks_subjects =
-            saved.config.max_msgs_per_subject > 0 || saved.config.allow_rollup_hdrs;
         let mut last_msg_id = None;
         let mut saved_sources: HashMap<String, SavedSource> =
             read_json(&dir.join("sources.json")).unwrap_or_default();
@@ -510,47 +534,48 @@ impl Stream {
                     dedupe_order.push_back((at, id.to_string()));
                 }
             }
-            let subject = msg.subject;
-            if tracks_subjects {
-                per_subject
-                    .entry(subject.clone())
-                    .or_default()
-                    .push_back(seq);
-            }
-            last_by_subject.insert(subject, seq);
+            subjects.add(&msg.subject, seq);
         }
 
         let mut consumers = BTreeMap::new();
         let consumer_dir = dir.join("consumers");
+        let releases = saved.config.is_work_queue() || saved.config.is_interest();
+        let mut all_restored = true;
         if let Ok(entries) = consumer_dir.read_dir_utf8() {
             for entry in entries.flatten() {
                 if entry.path().extension() != Some("json") {
                     continue;
                 }
                 match read_json::<SavedConsumer>(entry.path())
-                    .and_then(|saved| Consumer::restore(saved, &mut store))
+                    .and_then(|saved| Consumer::restore(saved, &mut store, &subjects))
                 {
                     Ok(mut consumer) => {
-                        consumer.track_releases(
-                            saved.config.is_work_queue() || saved.config.is_interest(),
-                        );
+                        if !consumer.config.is_durable() {
+                            // Of a clean shutdown: not to come back after a crash
+                            let _ = std::fs::remove_file(entry.path());
+                        } else if consumer.is_unsaved() {
+                            consumer.save(&consumer_dir)?;
+                        }
+                        consumer.track_releases(releases);
                         consumers.insert(consumer.name.clone(), consumer);
                     }
-                    Err(e) => warn!("Skipping consumer {}: {}", entry.path(), e.description),
+                    Err(e) => {
+                        all_restored = false;
+                        warn!("Skipping consumer {}: {}", entry.path(), e.description);
+                    }
                 }
             }
         }
 
-        Stream {
+        let stream = Stream {
             json_name: json_string(&saved.config.name),
+            shared_name: saved.config.name.as_str().into(),
             name: saved.config.name.clone(),
             config: saved.config,
             created: saved.created,
             dir,
             store,
-            last_by_subject,
-            per_subject,
-            subjects_pruned_at: 0,
+            subjects,
             dedupe,
             dedupe_order,
             last_msg_id,
@@ -558,8 +583,15 @@ impl Stream {
             sources: Vec::new(),
             sources_dirty: false,
             sources_unsynced: None,
+            errors: StreamErrors::default(),
+        };
+        let mut stream = stream.with_sources(saved_sources)?;
+        if all_restored && !stream.consumers.is_empty() {
+            // What was kept for an ephemeral consumer, gone after a crash. If
+            // there are only such, the next consumer gets the messages.
+            stream.drop_uninteresting()?;
         }
-        .with_sources(saved_sources)
+        Ok(stream)
     }
 
     pub fn update(&mut self, config: StreamConfig) -> Result<(), ApiError> {
@@ -571,7 +603,6 @@ impl Stream {
             },
         )?;
         self.store.reconfigure(store_config(&config))?;
-        let tracked = self.tracks_subjects();
         let sources_changed = config.sources != self.config.sources;
         let lowered = config.max_msgs_per_subject > 0
             && (self.config.max_msgs_per_subject <= 0
@@ -581,23 +612,12 @@ impl Stream {
             self.set_sources(&mut HashMap::new())?;
             self.save_sources(false)?;
         }
-        if !self.tracks_subjects() {
-            self.per_subject.clear();
-        } else if !tracked {
-            let mut seq = 0;
-            while let Some(msg) = self.store.next_from(seq + 1)? {
-                seq = msg.seq;
-                self.per_subject
-                    .entry(msg.subject)
-                    .or_default()
-                    .push_back(seq);
-            }
-        }
+        let all = tracks_subjects(&self.config);
+        self.subjects.track_all(all, &mut self.store)?;
         if lowered {
             // A lower per-subject limit applies to what is stored already.
             let limit = self.config.max_msgs_per_subject as usize;
-            let subjects: Vec<Bytes> = self.per_subject.keys().cloned().collect();
-            for subject in subjects {
+            for subject in self.subjects.subjects() {
                 self.trim_subject(&subject, limit)?;
             }
         }
@@ -605,13 +625,72 @@ impl Stream {
         let releases = self.releases_messages();
         for consumer in self.consumers.values_mut() {
             consumer.track_releases(releases);
-            consumer.on_purge(&mut self.store)?;
+        }
+        self.after_purge()?;
+        if !self.consumers.is_empty() {
+            self.drop_uninteresting()?;
         }
         Ok(())
     }
 
-    pub fn delete(self) -> Result<(), ApiError> {
-        std::fs::remove_dir_all(&self.dir).map_err(ApiError::internal)
+    /// Tells the consumers that any number of messages were removed
+    fn after_purge(&mut self) -> Result<(), ApiError> {
+        self.store.take_removed();
+        self.subjects.prune(&mut self.store)?;
+        for consumer in self.consumers.values_mut() {
+            consumer.forget_removed(&self.store);
+            consumer.count_undelivered(&mut self.store, &self.subjects)?;
+        }
+        Ok(())
+    }
+
+    /// Asks the store to tell which messages the limits remove, of those the
+    /// consumers have to know about
+    fn watch_removals(&mut self) {
+        let (mut from, mut subjects_from) = (u64::MAX, u64::MAX);
+        for consumer in self.consumers.values() {
+            let (a, b) = consumer.watches();
+            from = from.min(a);
+            subjects_from = subjects_from.min(b);
+        }
+        self.store.watch_removals(from, subjects_from);
+    }
+
+    /// Tells the consumers which messages the limits removed
+    fn after_limits(&mut self) -> Result<(), ApiError> {
+        let removed = self.store.take_removed();
+        for consumer in self.consumers.values_mut() {
+            for (seq, subject) in &removed.messages {
+                consumer.on_removed(*seq, subject.as_deref());
+            }
+            if removed.more {
+                consumer.forget_removed(&self.store);
+                consumer.count_undelivered(&mut self.store, &self.subjects)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes a message on `subject`, and tells the consumers
+    fn remove(&mut self, seq: u64, subject: &[u8]) -> Result<bool, ApiError> {
+        let removed = self.store.delete(seq)?;
+        if removed {
+            for consumer in self.consumers.values_mut() {
+                consumer.on_removed(seq, Some(subject));
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The consumers end, and what waits on them is told
+    pub fn on_delete(&mut self, router: &dyn Router) {
+        for consumer in self.consumers.values_mut() {
+            consumer.on_delete(router);
+        }
+    }
+
+    pub fn dir(&self) -> &Utf8Path {
+        &self.dir
     }
 
     /// Stores a published message, unless a header condition rejects it
@@ -671,8 +750,19 @@ impl Stream {
                 ));
             }
         }
-        if let Some(expected) = header(headers, "Nats-Expected-Last-Subject-Sequence") {
-            let last = self.last_seq_for_subject(&msg.subject)?.unwrap_or(0);
+        let other = header(headers, "Nats-Expected-Last-Subject-Sequence-Subject");
+        let other = other.filter(|s| !s.is_empty());
+        let expected = header(headers, "Nats-Expected-Last-Subject-Sequence");
+        if other.is_some() && expected.is_none() {
+            return Err(ApiError::new(
+                400,
+                10193,
+                "missing sequence for expected last sequence per subject",
+            ));
+        }
+        if let Some(expected) = expected {
+            let subject = other.map_or(&msg.subject[..], str::as_bytes);
+            let last = self.last_matching(subject)?.map_or(0, |m| m.seq);
             if expected.parse::<u64>().ok() != Some(last) {
                 return Err(ApiError::new(
                     400,
@@ -727,7 +817,8 @@ impl Stream {
                 return Err(ApiError::new(503, 10077, "maximum bytes exceeded"));
             }
             if self.config.discard_new_per_subject
-                && self.live_count(subject) as i64 >= self.config.max_msgs_per_subject
+                && self.subjects.stored_on(&self.store, subject) as i64
+                    >= self.config.max_msgs_per_subject
             {
                 return Err(ApiError::new(
                     503,
@@ -739,35 +830,52 @@ impl Stream {
         if self.config.is_interest() && !self.consumers.values().any(|c| c.wants(subject)) {
             // Nobody would ever read it: take its sequence and drop it, as
             // nats-server does.
-            let seq = self.store.skip_msg(timestamp)?;
+            let skipped = self.store.skip_msg(timestamp);
+            let seq = skipped.map_err(ApiError::store_failed)?;
             return Ok(PubAck {
                 seq,
                 duplicate: false,
             });
         }
 
-        let seq = self.store.append(subject, headers, payload, timestamp)?;
-        self.last_by_subject.insert(subject.clone(), seq);
-        if self.tracks_subjects() {
-            self.per_subject
-                .entry(subject.clone())
-                .or_default()
-                .push_back(seq);
+        self.watch_removals();
+        let seq = self
+            .store
+            .append(subject, headers, payload, timestamp)
+            .map_err(ApiError::store_failed)?;
+        // From here on the message is stored, whatever else goes wrong: an
+        // error reply would make the publisher send it again.
+        self.subjects.add(subject, seq);
+        if let Err(e) = self.after_append(seq, subject, rollup, router) {
+            error!(
+                "Stream {}, after message {seq}: {}",
+                self.name, e.description
+            );
         }
+        Ok(PubAck {
+            seq,
+            duplicate: false,
+        })
+    }
+
+    fn after_append(
+        &mut self,
+        seq: u64,
+        subject: &[u8],
+        rollup: Option<Rollup>,
+        router: &dyn Router,
+    ) -> Result<(), ApiError> {
+        for consumer in self.consumers.values_mut() {
+            consumer.on_append(seq, subject);
+        }
+        self.after_limits()?;
         match rollup {
             Some(Rollup::Subject) => {
                 self.trim_subject(subject, 1)?;
             }
             Some(Rollup::All) => {
                 self.store.purge_before(seq)?;
-                self.per_subject.retain(|s, _| s == subject);
-                if let Some(seqs) = self.per_subject.get_mut(subject) {
-                    seqs.retain(|s| *s == seq);
-                }
-                self.last_by_subject.retain(|s, _| s == subject);
-                for consumer in self.consumers.values_mut() {
-                    consumer.on_purge(&mut self.store)?;
-                }
+                self.after_purge()?;
             }
             None => {
                 if self.config.max_msgs_per_subject > 0 {
@@ -776,45 +884,18 @@ impl Stream {
             }
         }
         for consumer in self.consumers.values_mut() {
-            consumer.on_append(seq, subject);
-            consumer.pump(&self.name, &mut self.store, router)?;
+            let pumped = consumer.pump(&self.name, &mut self.store, router);
+            log_consumer(&self.name, consumer, pumped);
         }
         self.apply_retention()?;
-        self.prune_subjects();
-        Ok(PubAck {
-            seq,
-            duplicate: false,
-        })
+        self.subjects.prune_if_grown(&mut self.store)?;
+        Ok(())
     }
 
     /// Subjects held in memory, including those of removed messages not yet pruned
     #[cfg(test)]
     pub(super) fn tracked_subjects(&self) -> usize {
-        self.last_by_subject.len() + self.per_subject.len()
-    }
-
-    /// Forgets the subjects whose messages the limits removed from the store.
-    /// Done once the entries have doubled since the last time, so the cost per
-    /// message stays constant, and a stream of ever new subjects (a command id
-    /// in the topic) does not grow these maps without bound.
-    fn prune_subjects(&mut self) {
-        let entries = self.last_by_subject.len() + self.per_subject.len();
-        if entries <= 2 * self.subjects_pruned_at + 1024 {
-            return;
-        }
-        let store = &self.store;
-        self.last_by_subject.retain(|_, seq| store.contains(*seq));
-        self.per_subject.retain(|_, seqs| {
-            seqs.retain(|s| store.contains(*s));
-            !seqs.is_empty()
-        });
-        if self.last_by_subject.capacity() > 4 * self.last_by_subject.len() {
-            self.last_by_subject.shrink_to_fit();
-        }
-        if self.per_subject.capacity() > 4 * self.per_subject.len() {
-            self.per_subject.shrink_to_fit();
-        }
-        self.subjects_pruned_at = self.last_by_subject.len() + self.per_subject.len();
+        self.subjects.entries()
     }
 
     /// The rollup a `Nats-Rollup` header asks for
@@ -834,41 +915,12 @@ impl Stream {
         }
     }
 
-    /// Whether sequences are kept per subject, for per-subject limits and rollups
-    fn tracks_subjects(&self) -> bool {
-        self.config.max_msgs_per_subject > 0 || self.config.allow_rollup_hdrs
-    }
-
-    /// Stored messages on exactly this subject
-    fn live_count(&mut self, subject: &[u8]) -> usize {
-        let store = &self.store;
-        match self.per_subject.get_mut(subject) {
-            Some(seqs) => {
-                seqs.retain(|s| store.contains(*s));
-                seqs.len()
-            }
-            None => 0,
-        }
-    }
-
     /// Removes the oldest messages on `subject` beyond the newest `keep`
-    fn trim_subject(&mut self, subject: &[u8], keep: usize) -> Result<u64, ApiError> {
-        let Some(seqs) = self.per_subject.get_mut(subject) else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        if seqs.len() > keep {
-            let store = &self.store;
-            seqs.retain(|s| store.contains(*s));
-            while seqs.len() > keep {
-                if let Some(old) = seqs.pop_front() {
-                    if self.store.delete(old)? {
-                        removed += 1;
-                    }
-                }
-            }
+    fn trim_subject(&mut self, subject: &[u8], keep: usize) -> Result<(), ApiError> {
+        for seq in self.subjects.trim(&self.store, subject, keep) {
+            self.remove(seq, subject)?;
         }
-        Ok(removed)
+        Ok(())
     }
 
     fn expire_dedupe(&mut self) {
@@ -883,48 +935,9 @@ impl Stream {
         }
     }
 
-    pub fn last_seq_for_subject(&mut self, subject: &[u8]) -> Result<Option<u64>, ApiError> {
-        Ok(self.last_for_subject(subject)?.map(|m| m.seq))
-    }
-
-    pub fn last_for_subject(&mut self, subject: &[u8]) -> Result<Option<StoredMessage>, ApiError> {
-        let Some(&seq) = self.last_by_subject.get(subject) else {
-            return Ok(None);
-        };
-        if let Some(msg) = self.store.get(seq)? {
-            return Ok(Some(msg));
-        }
-        // The newest message on this subject was removed; look further back.
-        let found = self.store.last_for_subject(subject)?;
-        match &found {
-            Some(msg) => {
-                self.last_by_subject
-                    .insert(Bytes::copy_from_slice(subject), msg.seq);
-            }
-            None => {
-                self.last_by_subject.remove(subject);
-            }
-        }
-        Ok(found)
-    }
-
     /// Newest message on a subject matching `filter`, which may hold wildcards
     pub fn last_matching(&mut self, filter: &[u8]) -> Result<Option<StoredMessage>, ApiError> {
-        let wildcard = filter.split(|b| *b == b'.').any(|t| t == b"*" || t == b">");
-        if !wildcard {
-            return self.last_for_subject(filter);
-        }
-        let state = self.store.state();
-        let mut seq = state.last_seq;
-        while seq >= state.first_seq && seq > 0 {
-            if let Some(msg) = self.store.get(seq)? {
-                if subject_matches(filter, &msg.subject) {
-                    return Ok(Some(msg));
-                }
-            }
-            seq -= 1;
-        }
-        Ok(None)
+        Ok(self.subjects.last_matching(&mut self.store, &[filter])?)
     }
 
     /// Sequence of the first message stored at or after `time`, or the one
@@ -939,18 +952,10 @@ impl Stream {
     /// Without a filter it is counted from the store's bookkeeping; with one
     /// the messages are read, one at a time.
     pub fn count_pending(&mut self, seq: u64, filter: Option<&[u8]>) -> Result<u64, ApiError> {
-        let Some(filter) = filter else {
-            return Ok(self.store.count_from(seq));
-        };
-        let mut count = 0;
-        let mut seq = seq;
-        while let Some(msg) = self.store.next_from(seq)? {
-            seq = msg.seq + 1;
-            if subject_matches(filter, &msg.subject) {
-                count += 1;
-            }
-        }
-        Ok(count)
+        let filters: Vec<&[u8]> = filter.into_iter().collect();
+        Ok(self
+            .subjects
+            .count_matching(&mut self.store, &filters, seq)?)
     }
 
     /// Sequences of the newest message up to `up_to` on each subject matching
@@ -961,6 +966,9 @@ impl Stream {
         up_to: u64,
         limit: usize,
     ) -> Result<Option<Vec<u64>>, ApiError> {
+        if up_to >= self.store.state().last_seq {
+            return Ok(self.subjects.last_seqs(&mut self.store, filters, limit)?);
+        }
         let mut last: HashMap<Bytes, u64> = HashMap::new();
         let mut seq = 0;
         while let Some(msg) = self.store.next_from(seq + 1)? {
@@ -1025,43 +1033,21 @@ impl Stream {
             .filter
             .as_deref()
             .filter(|f| !f.is_empty() && *f != ">");
+        let filter = match filter {
+            None => None,
+            Some(f) => match self.subjects.all_or_none(f.as_bytes()) {
+                Some(false) => return Ok(0),
+                Some(true) => None,
+                None => Some(f),
+            },
+        };
         let purged = match filter {
-            None if request.keep == 0 => {
-                let purged = if request.seq > 0 {
-                    self.store.purge_before(request.seq)?
-                } else {
-                    self.store.purge()?
-                };
-                let store = &self.store;
-                self.per_subject.retain(|_, seqs| {
-                    seqs.retain(|s| store.contains(*s));
-                    !seqs.is_empty()
-                });
-                self.last_by_subject.retain(|_, seq| store.contains(*seq));
-                purged
+            None if request.keep > 0 => {
+                let before = self.first_of_newest(request.keep);
+                self.store.purge_before(before)?
             }
-            None => {
-                let state = self.store.state();
-                // Keep the newest `keep` messages.
-                let mut kept = 0;
-                let mut cutoff = state.last_seq + 1;
-                let mut seq = state.last_seq;
-                while seq >= state.first_seq && seq > 0 && kept < request.keep {
-                    if self.store.contains(seq) {
-                        kept += 1;
-                        cutoff = seq;
-                    }
-                    seq -= 1;
-                }
-                let purged = self.store.purge_before(cutoff)?;
-                let store = &self.store;
-                self.per_subject.retain(|_, seqs| {
-                    seqs.retain(|s| store.contains(*s));
-                    !seqs.is_empty()
-                });
-                self.last_by_subject.retain(|_, seq| store.contains(*seq));
-                purged
-            }
+            None if request.seq > 0 => self.store.purge_before(request.seq)?,
+            None => self.store.purge()?,
             Some(filter) => {
                 let mut matching = Vec::new();
                 let mut seq = 0;
@@ -1082,32 +1068,30 @@ impl Stream {
                         purged += 1;
                     }
                 }
-                let store = &self.store;
-                self.per_subject.retain(|s, seqs| {
-                    if subject_matches(filter.as_bytes(), s) {
-                        seqs.retain(|s| store.contains(*s));
-                    }
-                    !seqs.is_empty()
-                });
-                let stale: Vec<Bytes> = self
-                    .last_by_subject
-                    .iter()
-                    .filter(|(s, seq)| {
-                        subject_matches(filter.as_bytes(), s) && !store.contains(**seq)
-                    })
-                    .map(|(s, _)| s.clone())
-                    .collect();
-                for subject in stale {
-                    // The newest message is gone; an older one may remain.
-                    self.last_for_subject(&subject)?;
-                }
                 purged
             }
         };
-        for consumer in self.consumers.values_mut() {
-            consumer.on_purge(&mut self.store)?;
-        }
+        self.after_purge()?;
         Ok(purged)
+    }
+
+    /// The sequence that the newest `n` messages start at
+    fn first_of_newest(&self, n: u64) -> u64 {
+        let state = self.store.state();
+        // `low` has at least `n` messages from it on, `high` has fewer
+        let (mut low, mut high) = (state.first_seq, state.last_seq + 1);
+        if self.store.count_from(low) <= n {
+            return low;
+        }
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if self.store.count_from(middle) >= n {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
     }
 
     pub fn delete_message(&mut self, seq: u64) -> Result<bool, ApiError> {
@@ -1121,35 +1105,127 @@ impl Stream {
         if self.config.deny_delete {
             return Err(ApiError::new(500, 10057, "message delete not permitted"));
         }
-        Ok(self.store.delete(seq)?)
+        match self.store.get(seq)? {
+            Some(msg) => self.remove(seq, &msg.subject),
+            None => Ok(false),
+        }
     }
 
-    pub fn add_consumer(&mut self, config: ConsumerConfig) -> Result<&Consumer, ApiError> {
+    /// Creates a consumer, or updates the one of that name; with `create`,
+    /// that one has to be the same
+    pub fn add_consumer(
+        &mut self,
+        config: ConsumerConfig,
+        create: bool,
+    ) -> Result<&mut Consumer, ApiError> {
         let name = config.name.clone().unwrap_or_default();
+        if create
+            && self
+                .consumers
+                .get(&name)
+                .is_some_and(|c| !c.is_same(&config))
+        {
+            return Err(ApiError::new(400, 10148, "consumer already exists"));
+        }
+        let deliver = config.deliver_subject.as_deref();
+        let cycle = deliver.is_some_and(|d| {
+            let subjects = &mut self.config.subjects.iter();
+            subjects.any(|s| subject_is_subset(d.as_bytes(), s.as_bytes()))
+        });
+        if cycle {
+            return Err(ApiError::new(
+                400,
+                10081,
+                "consumer deliver subject forms a cycle",
+            ));
+        }
         if self.config.is_work_queue() {
             self.check_work_queue_consumer(&name, &config)?;
         }
         if let Some(existing) = self.consumers.get_mut(&name) {
-            existing.update(config, &mut self.store)?;
+            existing.update(config, &mut self.store, &self.subjects)?;
+            // Other filters may leave messages that nobody wants any more
+            self.drop_uninteresting()?;
         } else {
             let max = self.config.max_consumers;
             if max > 0 && self.consumers.len() as i64 >= max {
                 return Err(ApiError::new(400, 10026, "maximum consumers limit reached"));
             }
-            let mut consumer = Consumer::create(config, &mut self.store)?;
+            let mut consumer = Consumer::create(config, &mut self.store, &mut self.subjects)?;
             consumer.track_releases(self.releases_messages());
             self.consumers.insert(name.clone(), consumer);
         }
-        let consumer = self
-            .consumers
+        self.save_consumer(&name)?;
+        self.consumers
             .get_mut(&name)
-            .ok_or_else(ApiError::consumer_not_found)?;
-        consumer.save(&self.dir.join("consumers"))?;
-        Ok(consumer)
+            .ok_or_else(ApiError::consumer_not_found)
+    }
+
+    /// Writes the state of a consumer to disk, if it changed
+    pub fn save_consumer(&mut self, name: &str) -> Result<(), ApiError> {
+        let dir = self.consumer_dir();
+        let releases = self.releases_messages();
+        let Some(consumer) = self.consumers.get_mut(name) else {
+            return Ok(());
+        };
+        if !consumer.is_unsaved() && consumer.waits_for().is_none() {
+            return Ok(());
+        }
+        if releases {
+            // Otherwise a power cut may bring back a message that this
+            // consumer has done with, and nobody would ever take it.
+            self.store.sync()?;
+        }
+        consumer.save(&dir)
+    }
+
+    /// Puts what was acknowledged to a consumer on disk
+    pub fn confirm(&mut self, name: &str) -> Result<(), ApiError> {
+        if self.config.is_work_queue() {
+            // The message is gone from the stream, which is all there is to know
+            return Ok(self.store.sync()?);
+        }
+        self.save_consumer(name)
+    }
+
+    /// Takes the state of the consumers, to be saved once what was removed or
+    /// stored so far is on disk
+    pub fn set_consumers_aside(&mut self) {
+        let mark = match self.releases_messages() {
+            true => self.store.sync_mark(),
+            // The stream keeps the messages whatever the consumers do
+            false => 0,
+        };
+        for consumer in self.consumers.values_mut() {
+            if let Err(e) = consumer.set_aside(mark) {
+                error!(
+                    "Consumer {}/{}: {}",
+                    self.name, consumer.name, e.description
+                );
+            }
+        }
+    }
+
+    /// Saves the consumers whose state was set aside and may be saved now;
+    /// with `sync`, syncs the store if they wait for that
+    fn save_consumers(&mut self, sync: bool) -> Result<(), ApiError> {
+        let dir = self.consumer_dir();
+        for consumer in self.consumers.values_mut() {
+            let Some(mark) = consumer.waits_for() else {
+                continue;
+            };
+            if sync && !self.store.is_synced(mark) {
+                self.store.sync()?;
+            }
+            if self.store.is_synced(mark) {
+                consumer.save_set_aside(&dir)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether consumers finishing with a message can remove it
-    fn releases_messages(&self) -> bool {
+    pub fn releases_messages(&self) -> bool {
         self.config.is_work_queue() || self.config.is_interest()
     }
 
@@ -1212,12 +1288,10 @@ impl Stream {
             return Ok(false);
         };
         consumer.on_delete(router);
-        if consumer.config.is_durable() {
-            let path = self.dir.join("consumers").join(format!("{name}.json"));
-            if let Err(e) = std::fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(ApiError::internal(e));
-                }
+        let path = saved_path(&self.consumer_dir(), name);
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(ApiError::internal(e));
             }
         }
         self.drop_uninteresting()?;
@@ -1273,51 +1347,77 @@ impl Stream {
     /// Delivers what one consumer can take now
     pub fn pump_consumer(&mut self, name: &str, router: &dyn Router) -> Result<(), ApiError> {
         if let Some(c) = self.consumers.get_mut(name) {
-            c.pump(&self.name, &mut self.store, router)?;
+            let pumped = c.pump(&self.name, &mut self.store, router);
+            log_consumer(&self.name, c, pumped);
         }
         self.apply_retention()
     }
 
-    /// Handles an ack; `confirm` asks for the new state to be on disk first
+    /// Handles an ack; returns what a reply to it has to wait for, `None` if
+    /// there is not to be one
     pub fn ack(
         &mut self,
         consumer: &str,
         seq: u64,
         payload: &[u8],
-        confirm: bool,
+        reply: Option<&Bytes>,
         router: &dyn Router,
-    ) -> Result<(), ApiError> {
-        let Some(c) = self.consumers.get_mut(consumer) else {
-            return Ok(());
+    ) -> Result<Option<Confirm>, ApiError> {
+        let c = self
+            .consumers
+            .get_mut(consumer)
+            .ok_or_else(ApiError::consumer_not_found)?;
+        let kind = AckKind::parse(payload);
+        c.ack(seq, &kind, &mut self.store)?;
+        let confirm = match kind {
+            AckKind::Next(request) => {
+                if let Some(reply) = reply {
+                    c.add_pull(reply.clone(), request, router);
+                }
+                None
+            }
+            AckKind::Ack | AckKind::Term => Some(Confirm::Saved),
+            AckKind::Nak(_) | AckKind::InProgress | AckKind::Unknown => Some(Confirm::Now),
         };
-        c.ack(seq, payload);
-        if confirm {
-            c.save(&self.dir.join("consumers"))?;
-        }
         self.apply_retention()?;
-        self.pump_consumer(consumer, router)
+        self.pump_consumer(consumer, router)?;
+        Ok(confirm)
     }
 
-    /// Periodic work; `sync` says that the engine syncs only on demand, so
-    /// source positions waiting for a sync get one
-    pub fn tick(&mut self, router: &dyn Router, sync: bool) -> Result<(), ApiError> {
+    /// Periodic work, each part of it whether or not another fails; `sync`
+    /// says that the engine syncs only on demand, so positions waiting for a
+    /// sync get one
+    pub fn tick(&mut self, router: &dyn Router, sync: bool) {
         if self.config.max_age > 0 {
-            self.store.expire(now_nanos())?;
+            self.watch_removals();
+            let expired = self.store.expire(now_nanos()).map_err(ApiError::from);
+            let expired = expired.and(self.after_limits());
+            log_change(&mut self.errors.expire, &expired, || {
+                format!("Removing old messages of stream {}", self.name)
+            });
         }
-        self.save_sources(sync)?;
-        let consumer_dir = self.dir.join("consumers");
+        let saved = self.save_sources(sync).and(self.save_consumers(sync));
+        log_change(&mut self.errors.save, &saved, || {
+            format!("Saving the consumers and sources of stream {}", self.name)
+        });
         for c in self.consumers.values_mut() {
-            c.tick(&self.name, &mut self.store, router)?;
-            if c.wants_save() {
-                c.save(&consumer_dir)?;
+            let pumped = c.tick(&self.name, &mut self.store, router);
+            log_consumer(&self.name, c, pumped);
+        }
+        let abandoned: Vec<String> = self
+            .consumers
+            .values()
+            .filter(|c| c.is_abandoned())
+            .map(|c| c.name.clone())
+            .collect();
+        for name in abandoned {
+            if let Err(e) = self.delete_consumer(&name, router) {
+                error!("Consumer {}/{name}: {}", self.name, e.description);
             }
         }
-        let before = self.consumers.len();
-        self.consumers.retain(|_, c| !c.is_abandoned());
-        if self.consumers.len() != before {
-            self.drop_uninteresting()?;
+        if let Err(e) = self.apply_retention() {
+            error!("Stream {}: {}", self.name, e.description);
         }
-        self.apply_retention()
     }
 
     pub fn consumer_dir(&self) -> Utf8PathBuf {
@@ -1330,7 +1430,7 @@ impl Stream {
         self.save_sources(true)?;
         let consumer_dir = self.dir.join("consumers");
         for c in self.consumers.values_mut() {
-            c.save(&consumer_dir)?;
+            c.save_on_shutdown(&consumer_dir)?;
         }
         Ok(())
     }
@@ -1354,12 +1454,6 @@ impl Stream {
         let state = self.store.state();
         let first_ts = self.store.next_from(state.first_seq)?.map(|m| m.timestamp);
         let last_ts = self.store.get(state.last_seq)?.map(|m| m.timestamp);
-        let store = &self.store;
-        let num_subjects = self
-            .last_by_subject
-            .values()
-            .filter(|seq| store.contains(**seq))
-            .count();
         let mut info = json!({
             "config": self.config,
             "created": rfc3339(self.created),
@@ -1370,7 +1464,7 @@ impl Stream {
                 "first_ts": rfc3339(first_ts.unwrap_or(i64::MIN)),
                 "last_seq": state.last_seq,
                 "last_ts": rfc3339(last_ts.unwrap_or(i64::MIN)),
-                "num_subjects": num_subjects,
+                "num_subjects": self.subjects.count(&self.store),
                 "num_deleted": self.store.num_deleted(),
                 "consumer_count": self.consumers.len(),
             },
@@ -1438,6 +1532,32 @@ fn with_source_header(headers: Option<&[u8]>, source: &str) -> Vec<u8> {
     out
 }
 
+/// Logs that something fails, when it starts and now and then, and that it
+/// works again
+pub(super) fn log_change<T>(
+    log: &mut ErrorLog,
+    result: &Result<T, ApiError>,
+    what: impl FnOnce() -> String,
+) {
+    match result {
+        Ok(_) if log.worked() => info!("{} works again", what()),
+        Err(e) if log.failed() => error!("{} fails: {}", what(), e.description),
+        _ => {}
+    }
+}
+
+fn log_consumer(stream: &str, consumer: &mut Consumer, result: Result<(), ApiError>) {
+    let Consumer { errors, name, .. } = consumer;
+    log_change(errors, &result, || {
+        format!("Delivering messages to consumer {stream}/{name}")
+    });
+}
+
+/// Whether every sequence of a subject is needed, for per-subject limits and rollups
+fn tracks_subjects(config: &StreamConfig) -> bool {
+    config.max_msgs_per_subject > 0 || config.allow_rollup_hdrs
+}
+
 fn json_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
@@ -1456,7 +1576,7 @@ fn store_config(config: &StreamConfig) -> StoreConfig {
 
 fn save_json<T: Serialize>(path: &Utf8Path, value: &T) -> Result<(), ApiError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(ApiError::internal)?;
+        crate::files::create_private_dir(parent).map_err(ApiError::internal)?;
     }
     let json = serde_json::to_vec_pretty(value).map_err(ApiError::internal)?;
     crate::files::write_atomically(path, &json).map_err(ApiError::internal)

@@ -11,10 +11,12 @@ use super::api::parse_rfc3339;
 use super::api::rfc3339;
 use super::api::status_headers;
 use super::api::subject_matches;
+use super::api::AckKind;
 use super::api::ApiError;
 use super::api::ConsumerConfig;
-use super::api::NakOptions;
 use super::api::PullRequest;
+use super::error_log::ErrorLog;
+use super::subjects::SubjectIndex;
 use super::Router;
 use crate::protocol::Message;
 use crate::store::now_nanos;
@@ -23,10 +25,13 @@ use crate::store::StoredMessage;
 use crate::store::StreamStore;
 use bytes::Bytes;
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -34,11 +39,6 @@ use std::time::Instant;
 
 /// Pull requests a consumer queues unless its `max_waiting` says otherwise
 const DEFAULT_MAX_WAITING: usize = super::api::DEFAULT_MAX_WAITING as usize;
-
-/// How often unsaved ack progress of a durable consumer is written. A crash
-/// delivers the messages acknowledged since again; saving more often would
-/// write to the flash all the time while a consumer is busy.
-const SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What is saved of a durable consumer
 #[derive(Serialize, Deserialize)]
@@ -53,10 +53,21 @@ pub(super) struct SavedConsumer {
     /// Messages still to deliver before `next_seq`, for `last_per_subject`
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub initial: VecDeque<u64>,
+    /// When it was saved, in nanoseconds since the epoch
+    #[serde(default)]
+    pub saved_at: i64,
+    /// Of the messages waiting for an ack
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<u64, SavedWait>,
 }
 
+/// A message waiting for an ack: the milliseconds from `saved_at` until it is
+/// delivered again, and its consumer sequence
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct SavedWait(u64, u64);
+
 struct Delivery {
-    /// Consumer sequence of its first delivery
+    /// Consumer sequence of its first delivery; 0 if it is not known
     dseq: u64,
     /// When it is delivered again without an ack; `None` for never
     due: Option<Instant>,
@@ -71,6 +82,8 @@ struct Waiting {
     heartbeat: Option<Duration>,
     last_heartbeat: Instant,
     no_wait: bool,
+    /// It got a message
+    served: bool,
 }
 
 impl Waiting {
@@ -116,6 +129,13 @@ enum Source {
     New,
 }
 
+enum Next {
+    Message(StoredMessage, Source),
+    /// Too many messages wait for an ack
+    Blocked,
+    Empty,
+}
+
 pub(super) struct Consumer {
     pub name: String,
     pub config: ConsumerConfig,
@@ -124,14 +144,14 @@ pub(super) struct Consumer {
     state: ConsumerState,
     dseq: u64,
     deliveries: HashMap<u64, Delivery>,
-    /// No delivery is due again before this, `None` for never: saves looking
-    /// at every pending message for each one delivered
-    redeliver_at: Option<Instant>,
+    /// The deliveries by when they are due, so that finding the next one does
+    /// not take looking at all of them
+    due: BTreeSet<(Instant, u64)>,
     next_seq: u64,
     /// Messages to deliver before `next_seq`, for `last_per_subject`
     initial: VecDeque<u64>,
-    /// Matching messages at or after `next_seq`; kept only for filtered consumers
-    filtered_pending: u64,
+    /// Messages in the stream at or after `next_seq` that it will deliver
+    undelivered: u64,
     waiting: VecDeque<Waiting>,
     last_active: Instant,
     last_heartbeat: Instant,
@@ -139,7 +159,9 @@ pub(super) struct Consumer {
     last_delivery: Option<i64>,
     last_ack: Option<i64>,
     unsaved: bool,
-    last_save: Instant,
+    /// The state to save once the store has synced up to a mark
+    set_aside: Option<(u64, Vec<u8>)>,
+    pub errors: ErrorLog,
     flow: FlowControl,
     /// Whether someone listened on the deliver subject at the last look
     push_bound: bool,
@@ -150,71 +172,92 @@ pub(super) struct Consumer {
 }
 
 impl Consumer {
-    pub fn create(config: ConsumerConfig, store: &mut StreamStore) -> Result<Self, ApiError> {
-        let now = Instant::now();
-        let mut consumer = Consumer {
-            name: config.name.clone().unwrap_or_default(),
-            filters: config.filters(),
-            config,
-            created: now_nanos(),
-            state: ConsumerState::default(),
-            dseq: 0,
-            deliveries: HashMap::new(),
-            // Looks once, at what was pending before a restart.
-            redeliver_at: Some(now),
-            next_seq: 1,
-            initial: VecDeque::new(),
-            filtered_pending: 0,
-            waiting: VecDeque::new(),
-            last_active: now,
-            last_heartbeat: now,
-            last_delivery: None,
-            last_ack: None,
-            unsaved: true,
-            last_save: now,
-            flow: FlowControl::default(),
-            push_bound: false,
-            released: None,
-        };
-        consumer.start(store)?;
+    pub fn create(
+        config: ConsumerConfig,
+        store: &mut StreamStore,
+        subjects: &mut SubjectIndex,
+    ) -> Result<Self, ApiError> {
+        let mut consumer = Consumer::new(config, now_nanos());
+        consumer.unsaved = true;
+        consumer.start(store, subjects)?;
         Ok(consumer)
     }
 
-    pub fn restore(saved: SavedConsumer, store: &mut StreamStore) -> Result<Self, ApiError> {
+    fn new(config: ConsumerConfig, created: i64) -> Self {
         let now = Instant::now();
-        let first_seq = store.state().first_seq;
-        let mut initial = saved.initial;
-        initial.retain(|seq| *seq >= first_seq);
-        let mut consumer = Consumer {
-            name: saved.config.name.clone().unwrap_or_default(),
-            filters: saved.config.filters(),
-            config: saved.config,
-            created: saved.created,
-            state: saved.state,
-            dseq: saved.dseq,
+        Consumer {
+            name: config.name.clone().unwrap_or_default(),
+            filters: config.filters(),
+            config,
+            created,
+            state: ConsumerState::default(),
+            dseq: 0,
             deliveries: HashMap::new(),
-            // Looks once, at what was pending before a restart.
-            redeliver_at: Some(now),
-            next_seq: saved.next_seq.max(first_seq),
-            initial,
-            filtered_pending: 0,
+            due: BTreeSet::new(),
+            next_seq: 1,
+            initial: VecDeque::new(),
+            undelivered: 0,
             waiting: VecDeque::new(),
             last_active: now,
             last_heartbeat: now,
             last_delivery: None,
             last_ack: None,
             unsaved: false,
-            last_save: now,
+            set_aside: None,
+            errors: ErrorLog::default(),
             flow: FlowControl::default(),
             push_bound: false,
             released: None,
-        };
-        consumer.state.skip_to(first_seq);
-        consumer.count_filtered_pending(store)?;
+        }
+    }
+
+    /// A consumer as it was saved
+    ///
+    /// The stream may have lost its last messages in a power cut. Their
+    /// sequences are used again, for messages that this consumer has yet to
+    /// deliver, whatever it saved: then [`Self::is_unsaved`] says so, and it
+    /// has to be saved before the stream takes messages.
+    pub fn restore(
+        saved: SavedConsumer,
+        store: &mut StreamStore,
+        subjects: &SubjectIndex,
+    ) -> Result<Self, ApiError> {
+        let mut consumer = Consumer::new(saved.config, saved.created);
+        let stream = store.state();
+        consumer.dseq = saved.dseq;
+        consumer.next_seq = saved.next_seq;
+        consumer.initial = saved.initial;
+        consumer.state = saved.state;
+        let last = stream.last_seq;
+        let state = &mut consumer.state;
+        if consumer.next_seq > last + 1 || state.delivered > last || state.ack_floor > last {
+            consumer.next_seq = consumer.next_seq.min(last + 1);
+            state.delivered = state.delivered.min(last);
+            state.ack_floor = state.ack_floor.min(last);
+            state.pending.retain(|seq, _| *seq <= last);
+            consumer.initial.retain(|seq| *seq <= last);
+            consumer.unsaved = true;
+        }
+        let (now, now_nanos) = (Instant::now(), now_nanos());
+        // The clock may have been set back since
+        let passed = now_nanos.saturating_sub(saved.saved_at).max(0) as u64 / 1_000_000;
+        for seq in consumer.state.pending.keys() {
+            let SavedWait(wait, dseq) = saved.waits.get(seq).copied().unwrap_or(SavedWait(0, 0));
+            let due = now.checked_add(Duration::from_millis(wait.saturating_sub(passed)));
+            consumer.deliveries.insert(*seq, Delivery { dseq, due });
+            consumer.due.extend(due.map(|at| (at, *seq)));
+        }
+        consumer.forget_removed(store);
+        consumer.count_undelivered(store, subjects)?;
         Ok(consumer)
     }
 
-    pub fn saved(&self) -> SavedConsumer {
+    fn saved(&self) -> SavedConsumer {
+        let now = Instant::now();
+        let wait = |d: &Delivery| match d.due {
+            Some(at) => at.saturating_duration_since(now).as_millis() as u64,
+            None => u64::MAX,
+        };
         SavedConsumer {
             config: self.config.clone(),
             created: self.created,
@@ -222,19 +265,82 @@ impl Consumer {
             dseq: self.dseq,
             next_seq: self.next_seq,
             initial: self.initial.clone(),
+            saved_at: now_nanos(),
+            waits: self
+                .deliveries
+                .iter()
+                .map(|(seq, d)| (*seq, SavedWait(wait(d), d.dseq)))
+                .collect(),
         }
     }
 
+    /// Whether its state is written to disk now and then. That of an
+    /// ephemeral consumer is on a clean shutdown only: it spares the flash,
+    /// and after a crash such a client creates another consumer anyway.
+    pub fn is_unsaved(&self) -> bool {
+        self.config.is_durable() && self.unsaved
+    }
+
+    /// Writes the state now. The stream may have to be synced before.
     pub fn save(&mut self, dir: &Utf8Path) -> Result<(), ApiError> {
-        if !self.config.is_durable() {
-            return Ok(());
-        }
-        std::fs::create_dir_all(dir).map_err(ApiError::internal)?;
         let json = serde_json::to_vec(&self.saved()).map_err(ApiError::internal)?;
-        crate::files::write_atomically(&dir.join(format!("{}.json", self.name)), &json)
-            .map_err(ApiError::internal)?;
+        self.write(dir, &json)?;
         self.unsaved = false;
-        self.last_save = Instant::now();
+        self.set_aside = None;
+        Ok(())
+    }
+
+    fn write(&self, dir: &Utf8Path, json: &[u8]) -> Result<(), ApiError> {
+        crate::files::create_private_dir(dir).map_err(ApiError::internal)?;
+        crate::files::write_atomically(&saved_path(dir, &self.name), json)
+            .map_err(ApiError::internal)
+    }
+
+    /// Takes the state as it is now, to be saved once the store has synced up
+    /// to `mark`; does nothing while an earlier one waits to be saved
+    pub fn set_aside(&mut self, mark: u64) -> Result<(), ApiError> {
+        if self.is_unsaved() && self.set_aside.is_none() {
+            let json = serde_json::to_vec(&self.saved()).map_err(ApiError::internal)?;
+            self.set_aside = Some((mark, json));
+            self.unsaved = false;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn pending_acks(&self) -> Vec<u64> {
+        self.state.pending.keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The mark that the state set aside waits for
+    pub fn waits_for(&self) -> Option<u64> {
+        self.set_aside.as_ref().map(|(mark, _)| *mark)
+    }
+
+    /// Saves the state that was set aside
+    pub fn save_set_aside(&mut self, dir: &Utf8Path) -> Result<(), ApiError> {
+        if let Some((mark, json)) = self.set_aside.take() {
+            if let Err(e) = self.write(dir, &json) {
+                self.set_aside = Some((mark, json));
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// On a clean shutdown, everything written so far being synced: saves
+    /// what is not saved yet, and ephemeral consumers too
+    pub fn save_on_shutdown(&mut self, dir: &Utf8Path) -> Result<(), ApiError> {
+        let in_memory = self.config.extra.get("mem_storage") == Some(&Value::Bool(true));
+        let ephemeral = !self.config.is_durable() && !in_memory;
+        if self.is_unsaved() || self.set_aside.is_some() || ephemeral {
+            self.save(dir)?;
+        }
         Ok(())
     }
 
@@ -244,9 +350,12 @@ impl Consumer {
     /// is acknowledged, or whether it is a push or a pull consumer.
     pub fn update(
         &mut self,
-        config: ConsumerConfig,
+        mut config: ConsumerConfig,
         store: &mut StreamStore,
+        subjects: &SubjectIndex,
     ) -> Result<(), ApiError> {
+        // As nats-server: only CONSUMER.PAUSE changes it
+        config.pause_until = self.config.pause_until.clone();
         let old = &self.config;
         let fixed = [
             (
@@ -281,9 +390,18 @@ impl Consumer {
             }
             _ => {}
         }
+        if same_config(old, &config) {
+            return Ok(());
+        }
         let filters = config.filters();
-        self.config = config;
+        let old = std::mem::replace(&mut self.config, config);
         self.unsaved = true;
+        self.shift_ack_waits(&old);
+        if old.deliver_subject != self.config.deliver_subject {
+            // Other subscribers, who answer for what they get only
+            self.push_bound = false;
+            self.flow = FlowControl::default();
+        }
         if filters != self.filters {
             self.filters = filters;
             let mut initial = std::mem::take(&mut self.initial);
@@ -292,13 +410,46 @@ impl Consumer {
                     self.initial.push_back(seq);
                 }
             }
-            self.count_filtered_pending(store)?;
+            self.count_undelivered(store, subjects)?;
         }
         Ok(())
     }
 
+    /// Whether the consumer already is what `config` asks to create
+    pub fn is_same(&self, config: &ConsumerConfig) -> bool {
+        let mut config = config.clone();
+        config.pause_until = self.config.pause_until.clone();
+        same_config(&self.config, &config)
+    }
+
+    /// Applies a new `ack_wait` or `backoff` to the messages already waiting
+    /// for an ack, counted from when they were delivered
+    fn shift_ack_waits(&mut self, old: &ConsumerConfig) {
+        if !self.config.acks()
+            || (old.ack_wait == self.config.ack_wait && old.backoff == self.config.backoff)
+        {
+            return;
+        }
+        let now = Instant::now();
+        for (seq, count) in &self.state.pending {
+            let Some(d) = self.deliveries.get_mut(seq) else {
+                continue;
+            };
+            let (before, after) = (old.ack_wait_of(*count), self.config.ack_wait_of(*count));
+            if let Some(due) = d.due {
+                self.due.remove(&(due, *seq));
+                d.due = (due + after).checked_sub(before).or(Some(now));
+            }
+            self.due.extend(d.due.map(|at| (at, *seq)));
+        }
+    }
+
     /// Positions a new consumer according to its deliver policy
-    fn start(&mut self, store: &mut StreamStore) -> Result<(), ApiError> {
+    fn start(
+        &mut self,
+        store: &mut StreamStore,
+        subjects: &mut SubjectIndex,
+    ) -> Result<(), ApiError> {
         let state = store.state();
         self.next_seq = match self.config.deliver_policy.as_str() {
             "all" | "" => state.first_seq,
@@ -314,52 +465,30 @@ impl Consumer {
                 store.seq_at_time(time)?.unwrap_or(state.last_seq + 1)
             }
             "last" => {
-                let mut seq = state.last_seq;
-                loop {
-                    if seq < state.first_seq || seq == 0 {
-                        break state.last_seq + 1;
-                    }
-                    if let Some(msg) = store.get(seq)? {
-                        if self.wants(&msg.subject) {
-                            break seq;
-                        }
-                    }
-                    seq -= 1;
-                }
+                let last = match self.filters.is_empty() {
+                    true => store.prev_from(state.last_seq)?,
+                    false => subjects.last_matching(store, &self.filters)?,
+                };
+                last.map_or(state.last_seq + 1, |msg| msg.seq)
             }
             "last_per_subject" => {
-                let mut last: HashMap<Bytes, u64> = HashMap::new();
-                let mut seq = state.first_seq;
-                while let Some(msg) = store.next_from(seq)? {
-                    seq = msg.seq + 1;
-                    if self.wants(&msg.subject) {
-                        last.insert(msg.subject, msg.seq);
-                    }
-                }
-                let mut seqs: Vec<u64> = last.into_values().collect();
-                seqs.sort_unstable();
-                self.initial = seqs.into();
+                let last = subjects.last_seqs(store, &self.filters, usize::MAX)?;
+                self.initial = last.unwrap_or_default().into();
                 state.last_seq + 1
             }
             other => return Err(ApiError::bad_request(format!("deliver policy {other}"))),
         };
         self.state.delivered = self.next_seq - 1;
         self.state.ack_floor = self.next_seq - 1;
-        self.count_filtered_pending(store)
+        self.count_undelivered(store, subjects)
     }
 
-    fn count_filtered_pending(&mut self, store: &mut StreamStore) -> Result<(), ApiError> {
-        self.filtered_pending = 0;
-        if self.filters.is_empty() {
-            return Ok(());
-        }
-        let mut seq = self.next_seq;
-        while let Some(msg) = store.next_from(seq)? {
-            seq = msg.seq + 1;
-            if self.wants(&msg.subject) {
-                self.filtered_pending += 1;
-            }
-        }
+    pub fn count_undelivered(
+        &mut self,
+        store: &mut StreamStore,
+        subjects: &SubjectIndex,
+    ) -> Result<(), ApiError> {
+        self.undelivered = subjects.count_matching(store, &self.filters, self.next_seq)?;
         Ok(())
     }
 
@@ -400,36 +529,95 @@ impl Consumer {
     }
 
     /// Messages not yet delivered
-    pub fn num_pending(&self, store: &StreamStore) -> u64 {
-        let initial = self.initial.len() as u64;
-        if !self.filters.is_empty() {
-            return initial + self.filtered_pending;
-        }
-        let state = store.state();
-        let from = self.next_seq.max(state.first_seq);
-        initial + (state.last_seq + 1).saturating_sub(from)
+    pub fn num_pending(&self) -> u64 {
+        self.initial.len() as u64 + self.undelivered
     }
 
     /// A message was appended to the stream
     pub fn on_append(&mut self, seq: u64, subject: &[u8]) {
-        if seq >= self.next_seq && !self.filters.is_empty() && self.wants(subject) {
-            self.filtered_pending += 1;
+        if seq >= self.next_seq && self.wants(subject) {
+            self.undelivered += 1;
         }
     }
 
-    /// The stream dropped every message before `first_seq`
-    pub fn on_purge(&mut self, store: &mut StreamStore) -> Result<(), ApiError> {
+    /// The removals this consumer has to know about: the messages from the
+    /// first sequence on, with their subjects from the second on
+    pub fn watches(&self) -> (u64, u64) {
+        let pending = self.state.pending.keys().next().copied();
+        let initial = self.initial.front().copied();
+        let first = pending.into_iter().chain(initial).min();
+        let subjects_from = match self.filters.is_empty() {
+            true => u64::MAX,
+            false => self.next_seq,
+        };
+        (first.unwrap_or(u64::MAX).min(self.next_seq), subjects_from)
+    }
+
+    /// The stream removed a message; `subject` is needed only if the consumer
+    /// has filters and has not come to the message yet
+    pub fn on_removed(&mut self, seq: u64, subject: Option<&[u8]>) {
+        if seq >= self.next_seq {
+            if self.filters.is_empty() || subject.is_some_and(|s| self.wants(s)) {
+                self.undelivered = self.undelivered.saturating_sub(1);
+            }
+        } else if self.state.pending.contains_key(&seq) {
+            self.settle(seq);
+        } else if let Ok(i) = self.initial.binary_search(&seq) {
+            self.initial.remove(i);
+            self.unsaved = true;
+        }
+    }
+
+    /// The stream removed any number of messages; [`Self::count_undelivered`]
+    /// has to follow
+    pub fn forget_removed(&mut self, store: &StreamStore) {
         let first = store.state().first_seq;
-        self.state.skip_to(first);
-        self.deliveries.retain(|seq, _| *seq >= first);
-        self.initial.retain(|seq| *seq >= first);
+        let (next_seq, initial) = (self.next_seq, self.initial.len());
         self.next_seq = self.next_seq.max(first);
+        self.initial.retain(|seq| store.contains(*seq));
+        let gone: Vec<u64> = self
+            .state
+            .pending
+            .keys()
+            .copied()
+            .filter(|seq| !store.contains(*seq))
+            .collect();
+        for seq in &gone {
+            self.settle(*seq);
+        }
+        self.state.skip_to(first);
+        if next_seq != self.next_seq || initial != self.initial.len() || !gone.is_empty() {
+            self.unsaved = true;
+        }
+    }
+
+    /// Stops waiting for an ack of the message; returns whether it did wait
+    fn settle(&mut self, seq: u64) -> bool {
+        if !self.state.ack(seq) {
+            return false;
+        }
+        if let Some(due) = self.deliveries.remove(&seq).and_then(|d| d.due) {
+            self.due.remove(&(due, seq));
+        }
         self.unsaved = true;
-        self.count_filtered_pending(store)
+        true
+    }
+
+    /// Sets when a message waiting for an ack is delivered again
+    fn redeliver_in(&mut self, seq: u64, wait: Duration, now: Instant) {
+        if let Some(d) = self.deliveries.get_mut(&seq) {
+            if let Some(due) = d.due.take() {
+                self.due.remove(&(due, seq));
+            }
+            // Beyond what an Instant can hold means never
+            d.due = now.checked_add(wait);
+            self.due.extend(d.due.map(|at| (at, seq)));
+            self.unsaved = true;
+        }
     }
 
     /// Queues a pull request, or answers it with the status that refuses it
-    pub fn add_pull(&mut self, reply: Bytes, request: PullRequest, router: &dyn Router) {
+    pub fn add_pull(&mut self, reply: Bytes, request: &[u8], router: &dyn Router) {
         let now = Instant::now();
         self.last_active = now;
         let refuse = |status: String| {
@@ -446,6 +634,10 @@ impl Consumer {
         if self.config.deliver_subject.is_some() {
             return refuse("409 Consumer is push based".into());
         }
+        let request = match PullRequest::parse(request) {
+            Ok(request) => request,
+            Err(e) => return refuse(format!("400 Bad Request - {e}")),
+        };
         let config = &self.config;
         if config.max_batch > 0 && request.batch as i64 > config.max_batch {
             return refuse(format!(
@@ -488,6 +680,7 @@ impl Consumer {
             heartbeat: nanos(request.idle_heartbeat),
             last_heartbeat: now,
             no_wait: request.no_wait,
+            served: false,
         });
     }
 
@@ -498,7 +691,7 @@ impl Consumer {
 
     fn pause_remaining(&self) -> Option<i64> {
         let until = self.config.pause_until.as_deref().and_then(parse_rfc3339)?;
-        let remaining = until - now_nanos();
+        let remaining = until.saturating_sub(now_nanos());
         (remaining > 0).then_some(remaining)
     }
 
@@ -524,9 +717,11 @@ impl Consumer {
         router: &dyn Router,
     ) -> Result<(), ApiError> {
         if self.is_paused() {
+            self.finish_no_wait(false, router);
             return Ok(());
         }
         let now = Instant::now();
+        let mut empty = false;
         loop {
             let (target, budget) = match &self.config.deliver_subject {
                 Some(subject) => {
@@ -546,11 +741,15 @@ impl Consumer {
                     None => break,
                 },
             };
-            let Some((msg, source)) = self.next_message(store, now)? else {
-                break;
+            let (msg, source) = match self.next_message(store, now)? {
+                Next::Message(msg, source) => (msg, source),
+                Next::Blocked => break,
+                Next::Empty => {
+                    empty = true;
+                    break;
+                }
             };
-            let delivered =
-                self.deliver_to(stream, store, &target, &msg, &source, budget, router, now);
+            let delivered = self.deliver_to(stream, &target, &msg, &source, budget, router, now);
             if self.config.deliver_subject.is_some() {
                 match delivered {
                     Delivered::Yes(size) => self.after_push(stream, size, router),
@@ -564,6 +763,7 @@ impl Consumer {
                     // does, so that readers sharing a consumer share the work.
                     if let Some(mut w) = self.waiting.pop_front() {
                         w.remaining -= 1;
+                        w.served = true;
                         if let Some(left) = &mut w.max_bytes {
                             *left = left.saturating_sub(size);
                         }
@@ -583,7 +783,7 @@ impl Consumer {
                 }
             }
         }
-        self.finish_no_wait(router);
+        self.finish_no_wait(empty, router);
         Ok(())
     }
 
@@ -594,6 +794,11 @@ impl Consumer {
             return;
         }
         self.flow.pending_bytes += size;
+        self.request_flow_control(stream, router);
+    }
+
+    /// Asks the subscriber for an answer if enough is unanswered
+    fn request_flow_control(&mut self, stream: &str, router: &dyn Router) {
         if self.flow.outstanding.is_some() || self.flow.pending_bytes < FC_REQUEST_AT {
             return;
         }
@@ -619,7 +824,7 @@ impl Consumer {
     }
 
     /// The subscriber answered a flow control request
-    pub fn flow_control_reply(&mut self, subject: &[u8]) {
+    pub fn flow_control_reply(&mut self, subject: &[u8], stream: &str, router: &dyn Router) {
         let answered = self
             .flow
             .outstanding
@@ -629,42 +834,44 @@ impl Consumer {
             if let Some((_, at)) = self.flow.outstanding.take() {
                 self.flow.pending_bytes = self.flow.pending_bytes.saturating_sub(at);
             }
+            // What was delivered since the request may fill the window on its
+            // own, and then no delivery would come to ask again.
+            self.request_flow_control(stream, router);
         }
     }
 
-    /// Answers `no_wait` requests that could not be filled right away
-    fn finish_no_wait(&mut self, router: &dyn Router) {
+    /// Answers the `no_wait` requests that could not be filled right away;
+    /// `empty` says that there are no more messages
+    fn finish_no_wait(&mut self, empty: bool, router: &dyn Router) {
         self.waiting.retain(|w| {
             if !w.no_wait {
                 return true;
             }
-            // With an expiry, no_wait returns once something was delivered
-            // or the time is up.
-            if w.expires.is_some() {
-                return true;
-            }
-            router.route(&w.reply, w.status("404 No Messages"));
+            // With an expiry, it returns once something was delivered or the
+            // time is up.
+            let status = match w.expires {
+                None => "404 No Messages",
+                Some(_) if empty && w.served => "408 Request Timeout",
+                Some(_) => return true,
+            };
+            router.route(&w.reply, w.status(status));
             false
         });
     }
 
-    fn next_message(
-        &mut self,
-        store: &mut StreamStore,
-        now: Instant,
-    ) -> Result<Option<(StoredMessage, Source)>, ApiError> {
+    fn next_message(&mut self, store: &mut StreamStore, now: Instant) -> Result<Next, ApiError> {
         if self.config.acks() {
             if let Some(msg) = self.next_redelivery(store, now)? {
-                return Ok(Some((msg, Source::Redelivery)));
+                return Ok(Next::Message(msg, Source::Redelivery));
             }
             let max = self.config.max_ack_pending;
             if max > 0 && self.state.pending.len() as i64 >= max {
-                return Ok(None);
+                return Ok(Next::Blocked);
             }
         }
         while let Some(&seq) = self.initial.front() {
             match store.get(seq)? {
-                Some(msg) => return Ok(Some((msg, Source::Initial))),
+                Some(msg) => return Ok(Next::Message(msg, Source::Initial)),
                 None => {
                     self.initial.pop_front();
                 }
@@ -672,11 +879,13 @@ impl Consumer {
         }
         while let Some(msg) = store.next_from(self.next_seq)? {
             if self.wants(&msg.subject) {
-                return Ok(Some((msg, Source::New)));
+                return Ok(Next::Message(msg, Source::New));
             }
             self.next_seq = msg.seq + 1;
         }
-        Ok(None)
+        self.undelivered = 0;
+        self.next_seq = self.next_seq.max(store.state().last_seq + 1);
+        Ok(Next::Empty)
     }
 
     fn next_redelivery(
@@ -684,50 +893,29 @@ impl Consumer {
         store: &mut StreamStore,
         now: Instant,
     ) -> Result<Option<StoredMessage>, ApiError> {
-        if self.redeliver_at.is_none_or(|at| now < at) {
-            return Ok(None);
-        }
-        let due: Vec<u64> = self
-            .state
-            .pending
-            .keys()
-            .copied()
-            .filter(|seq| {
-                self.deliveries
-                    .get(seq)
-                    .is_none_or(|d| d.due.is_some_and(|due| now >= due))
-            })
-            .collect();
-        for seq in due {
+        while let Some(&(due, seq)) = self.due.first() {
+            if due > now {
+                break;
+            }
             let count = self.state.pending.get(&seq).copied().unwrap_or(0);
             let max = self.config.max_deliver;
-            if let Some(msg) = store.get(seq)? {
-                if max <= 0 || i64::from(count) < max {
+            if max <= 0 || i64::from(count) < max {
+                if let Some(msg) = store.get(seq)? {
                     return Ok(Some(msg));
                 }
             }
             // Out of delivery attempts, or no longer stored: stop tracking it.
-            self.state.ack(seq);
-            self.deliveries.remove(&seq);
-            self.unsaved = true;
+            if !self.settle(seq) {
+                self.due.pop_first();
+            }
         }
-        self.redeliver_at = self.deliveries.values().filter_map(|d| d.due).min();
         Ok(None)
-    }
-
-    /// Looks for redeliveries again at `due`, or earlier
-    fn wake_at(&mut self, due: Option<Instant>) {
-        self.redeliver_at = match (self.redeliver_at, due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
     }
 
     #[allow(clippy::too_many_arguments)]
     fn deliver_to(
         &mut self,
         stream: &str,
-        store: &StreamStore,
         target: &Bytes,
         msg: &StoredMessage,
         source: &Source,
@@ -742,8 +930,8 @@ impl Consumer {
             Source::Initial | Source::New => 1,
         };
         let pending_after = match source {
-            Source::Redelivery => self.num_pending(store),
-            Source::Initial | Source::New => self.num_pending(store).saturating_sub(1),
+            Source::Redelivery => self.num_pending(),
+            Source::Initial | Source::New => self.num_pending().saturating_sub(1),
         };
         // Built by hand: this runs for every delivered message.
         let mut ack = String::with_capacity(stream.len() + self.name.len() + 80);
@@ -795,21 +983,19 @@ impl Consumer {
             }
             Source::New => {
                 self.next_seq = msg.seq + 1;
-                if !self.filters.is_empty() {
-                    self.filtered_pending = self.filtered_pending.saturating_sub(1);
-                }
+                self.undelivered = self.undelivered.saturating_sub(1);
             }
         }
         self.dseq = dseq;
         self.last_delivery = Some(now_nanos());
         if self.config.acks() {
             self.state.deliver(msg.seq);
-            let due = now.checked_add(self.config.ack_wait_of(count));
-            self.deliveries
-                .entry(msg.seq)
-                .and_modify(|d| d.due = due)
-                .or_insert(Delivery { dseq, due });
-            self.wake_at(due);
+            let delivery = Delivery { dseq, due: None };
+            let delivery = self.deliveries.entry(msg.seq).or_insert(delivery);
+            if delivery.dseq == 0 {
+                delivery.dseq = dseq;
+            }
+            self.redeliver_in(msg.seq, self.config.ack_wait_of(count), now);
         } else {
             self.state.delivered = self.state.delivered.max(msg.seq);
             self.state.ack_floor = self.state.delivered;
@@ -822,49 +1008,53 @@ impl Consumer {
     }
 
     /// Handles a message sent to the ack subject of a delivery
-    pub fn ack(&mut self, seq: u64, payload: &[u8]) -> Vec<u64> {
+    pub fn ack(
+        &mut self,
+        seq: u64,
+        kind: &AckKind,
+        store: &mut StreamStore,
+    ) -> Result<(), ApiError> {
         let now = Instant::now();
         self.last_active = now;
-        let (kind, options) = match payload.iter().position(|b| *b == b' ') {
-            Some(i) => (&payload[..i], &payload[i..]),
-            None => (payload, &b""[..]),
-        };
         match kind {
-            b"-NAK" => {
-                if let Some(d) = self.deliveries.get_mut(&seq) {
-                    let options: NakOptions = serde_json::from_slice(options).unwrap_or_default();
-                    let due = now.checked_add(nanos(options.delay).unwrap_or_default());
-                    d.due = due;
-                    self.wake_at(due);
-                }
-                Vec::new()
+            AckKind::Nak(delay) => {
+                self.redeliver_in(seq, nanos(*delay).unwrap_or_default(), now);
             }
-            b"+WPI" => {
-                if let Some(d) = self.deliveries.get_mut(&seq) {
-                    let count = self.state.pending.get(&seq).copied().unwrap_or(1);
-                    d.due = now.checked_add(self.config.ack_wait_of(count));
-                }
-                Vec::new()
+            AckKind::InProgress => {
+                let count = self.state.pending.get(&seq).copied().unwrap_or(1);
+                self.redeliver_in(seq, self.config.ack_wait_of(count), now);
             }
-            // +ACK, an empty ack, +NXT and +TERM all finish the message.
-            _ => {
-                let seqs: Vec<u64> = if self.config.ack_policy == "all" {
-                    self.state.pending.range(..=seq).map(|(s, _)| *s).collect()
-                } else {
-                    vec![seq]
-                };
-                let acked: Vec<u64> = seqs.into_iter().filter(|s| self.state.ack(*s)).collect();
-                for s in &acked {
-                    self.deliveries.remove(s);
-                    self.release(*s);
-                }
-                if !acked.is_empty() {
-                    self.unsaved = true;
-                    self.last_ack = Some(now_nanos());
-                }
-                acked
+            AckKind::Ack | AckKind::Next(_) | AckKind::Term => return self.finish(seq, store),
+            AckKind::Unknown => {}
+        }
+        Ok(())
+    }
+
+    /// The subscriber is done with the message
+    fn finish(&mut self, seq: u64, store: &mut StreamStore) -> Result<(), ApiError> {
+        if !self.config.acks() {
+            return Ok(());
+        }
+        let seqs: Vec<u64> = if self.config.ack_policy == "all" {
+            self.state.pending.range(..=seq).map(|(s, _)| *s).collect()
+        } else {
+            vec![seq]
+        };
+        for s in seqs {
+            if self.settle(s) {
+                self.release(s);
+                self.last_ack = Some(now_nanos());
             }
         }
+        // An ack that comes after the last delivery attempt was given up, or
+        // of a message delivered before a crash: the stream still has it.
+        let late = self.released.as_ref().is_some_and(|r| !r.contains(&seq))
+            && seq < self.next_seq
+            && self.initial.binary_search(&seq).is_err();
+        if late && store.get(seq)?.is_some_and(|m| self.wants(&m.subject)) {
+            self.release(seq);
+        }
+        Ok(())
     }
 
     /// Timers: expiring pull requests, heartbeats, redeliveries
@@ -890,13 +1080,11 @@ impl Consumer {
                 }
             }
         }
-        if let (Some(subject), Some(hb)) = (
-            &self.config.deliver_subject,
-            nanos(self.config.idle_heartbeat),
-        ) {
+        if let Some(subject) = &self.config.deliver_subject {
             if router.has_interest(subject.as_bytes()) {
                 self.last_active = now;
-                if now.duration_since(self.last_heartbeat) >= hb {
+                let heartbeat = nanos(self.config.idle_heartbeat);
+                if heartbeat.is_some_and(|hb| now.duration_since(self.last_heartbeat) >= hb) {
                     self.last_heartbeat = now;
                     let mut extra = vec![
                         ("Nats-Last-Consumer", self.dseq.to_string()),
@@ -942,24 +1130,21 @@ impl Consumer {
         }
     }
 
-    /// An ephemeral consumer nobody has used for its inactive threshold
+    /// Whether nobody has used the consumer for its inactive threshold, which
+    /// an ephemeral one always has
     pub fn is_abandoned(&self) -> bool {
-        !self.config.is_durable()
-            && self.waiting.is_empty()
+        self.waiting.is_empty()
             && nanos(self.config.inactive_threshold)
                 .is_some_and(|t| self.last_active.elapsed() >= t)
     }
 
-    pub fn wants_save(&self) -> bool {
-        self.config.is_durable() && self.unsaved && self.last_save.elapsed() >= SAVE_INTERVAL
-    }
-
-    pub fn info(&self, stream: &str, store: &StreamStore) -> Value {
+    pub fn info(&self, stream: &str) -> Value {
         let ack_floor_dseq = self
             .state
             .pending
             .keys()
             .filter_map(|seq| self.deliveries.get(seq).map(|d| d.dseq))
+            .filter(|dseq| *dseq > 0)
             .min()
             .map_or(self.dseq, |d| d - 1);
         let mut info = json!({
@@ -972,7 +1157,7 @@ impl Consumer {
             "num_ack_pending": self.state.pending.len(),
             "num_redelivered": self.state.pending.values().filter(|c| **c > 1).count(),
             "num_waiting": self.waiting.len(),
-            "num_pending": self.num_pending(store),
+            "num_pending": self.num_pending(),
             "ts": rfc3339(now_nanos()),
         });
         for (key, time) in [
@@ -992,6 +1177,15 @@ impl Consumer {
         }
         info
     }
+}
+
+/// The file in the directory `dir` that the consumer `name` is saved to
+pub(super) fn saved_path(dir: &Utf8Path, name: &str) -> Utf8PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
+fn same_config(a: &ConsumerConfig, b: &ConsumerConfig) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
 
 fn push_decimal(out: &mut String, mut n: u64) {
