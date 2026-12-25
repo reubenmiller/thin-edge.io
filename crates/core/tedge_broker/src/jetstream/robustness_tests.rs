@@ -1242,3 +1242,31 @@ async fn a_shutdown_is_no_failure() {
     thread.join().unwrap();
     assert!(!js.failed().is_cancelled());
 }
+
+/// All streams wait for each file that one of them writes
+#[test]
+fn a_start_does_not_write_the_sources_of_streams_again() {
+    let mut t = TestEngine::new();
+    stream(&mut t, json!({"name": "S", "subjects": ["s"]}));
+    stream(&mut t, json!({"name": "T", "sources": [{"name": "S"}]}));
+    t.publish("s", None, "1");
+    t.run_for(Duration::from_millis(50));
+    assert_eq!(t.messages("T"), 1);
+    t.engine.streams.get_mut("T").unwrap().flush().unwrap();
+    assert!(!t.file("S/sources.json").exists());
+    assert!(t.file("T/sources.json").exists());
+
+    t.crash();
+    // Would be written again if it was thought to have changed
+    std::fs::remove_file(t.file("T/sources.json")).unwrap();
+    t.run_for(Duration::from_millis(50));
+    assert!(!t.file("S/sources.json").exists());
+    assert!(!t.file("T/sources.json").exists());
+
+    // Still written when it changes
+    t.publish("s", None, "2");
+    t.run_for(Duration::from_millis(50));
+    t.engine.streams.get_mut("T").unwrap().flush().unwrap();
+    assert!(t.file("T/sources.json").exists());
+    assert_eq!(t.messages("T"), 2);
+}

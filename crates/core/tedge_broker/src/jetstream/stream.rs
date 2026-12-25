@@ -118,7 +118,7 @@ pub(super) struct Source {
     pub error: Option<ApiError>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct SavedSource {
     seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +223,7 @@ impl Stream {
     }
 
     fn set_sources(&mut self, saved: &mut HashMap<String, SavedSource>) -> Result<(), ApiError> {
+        let had_sources = !self.sources.is_empty();
         for old in self.sources.drain(..) {
             saved.entry(old.key).or_insert(SavedSource {
                 seq: old.seq,
@@ -250,7 +251,7 @@ impl Stream {
         // Positions set aside for the old sources are dropped: the saved
         // ones are older, so the worst is taking some messages again.
         self.sources_unsynced = None;
-        self.sources_dirty = true;
+        self.sources_dirty = had_sources || !self.sources.is_empty();
         Ok(())
     }
 
@@ -460,19 +461,7 @@ impl Stream {
             return Ok(());
         }
         self.sources_dirty = false;
-        let saved: BTreeMap<String, SavedSource> = self
-            .sources
-            .iter()
-            .map(|s| {
-                (
-                    s.key.clone(),
-                    SavedSource {
-                        seq: s.seq,
-                        ident: s.ident.clone(),
-                    },
-                )
-            })
-            .collect();
+        let saved = self.source_positions();
         let mark = self.store.sync_mark();
         if wait && !self.store.is_synced(mark) {
             self.store.sync()?;
@@ -483,6 +472,17 @@ impl Stream {
             self.sources_unsynced = Some((mark, saved));
         }
         Ok(())
+    }
+
+    fn source_positions(&self) -> BTreeMap<String, SavedSource> {
+        let position = |s: &Source| SavedSource {
+            seq: s.seq,
+            ident: s.ident.clone(),
+        };
+        self.sources
+            .iter()
+            .map(|s| (s.key.clone(), position(s)))
+            .collect()
     }
 
     pub fn open(dir: Utf8PathBuf) -> Result<Self, ApiError> {
@@ -500,8 +500,9 @@ impl Stream {
         let window = nanos(saved.config.duplicate_window).unwrap_or(Duration::ZERO);
         let dedupe_from = now_ts.saturating_sub(window.as_nanos().try_into().unwrap_or(i64::MAX));
         let mut last_msg_id = None;
-        let mut saved_sources: HashMap<String, SavedSource> =
+        let on_disk: BTreeMap<String, SavedSource> =
             read_json(&dir.join("sources.json")).unwrap_or_default();
+        let mut saved_sources: HashMap<_, _> = on_disk.clone().into_iter().collect();
         let mut seq = 0;
         while let Some(msg) = store.next_from(seq + 1)? {
             seq = msg.seq;
@@ -586,6 +587,9 @@ impl Stream {
             errors: StreamErrors::default(),
         };
         let mut stream = stream.with_sources(saved_sources)?;
+        // Not written again for nothing: that takes two syncs of the disk per
+        // stream, for which all of them would wait at each start
+        stream.sources_dirty = stream.source_positions() != on_disk;
         if all_restored && !stream.consumers.is_empty() {
             // What was kept for an ephemeral consumer, gone after a crash. If
             // there are only such, the next consumer gets the messages.

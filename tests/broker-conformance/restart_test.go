@@ -35,9 +35,19 @@ func testRestart(t *testing.T, crash bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := c.Fetch(4, jetstream.FetchMaxWait(2*time.Second))
+	b, err := c.Fetch(4, jetstream.FetchMaxWait(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acked := 0
 	for m := range b.Messages() {
-		m.DoubleAck(ctx)
+		if err := m.DoubleAck(ctx); err != nil {
+			t.Fatalf("message %d is not acknowledged: %v", acked+1, err)
+		}
+		acked++
+	}
+	if acked != 4 {
+		t.Fatalf("got %d messages within 2 s, want 4: %v", acked, b.Error())
 	}
 	nc.Close()
 
