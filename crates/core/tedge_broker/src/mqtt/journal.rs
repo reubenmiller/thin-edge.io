@@ -527,6 +527,23 @@ impl Journal {
     /// moves them to the disk and syncs it, off the async runtime. Run on a
     /// timer, and with an age of zero to stop. Returns whether it succeeded.
     pub async fn sync(self: Arc<Self>, age: Duration) -> bool {
+        let synced = self.clone().sync_older(age).await;
+        if !synced && age.is_zero() {
+            // The files are left as they are, for the next start
+            let inner = self.inner.lock().unwrap();
+            let left = inner.recent.as_ref().map_or(0, |r| r.state().msgs);
+            if left > 0 {
+                error!(
+                    "{left} of the {} are in RAM only, as they cannot be written to the disk: \
+                     start the broker again once it has space, before the device is restarted",
+                    self.name
+                );
+            }
+        }
+        synced
+    }
+
+    async fn sync_older(self: Arc<Self>, age: Duration) -> bool {
         // Off the runtime, as it may write megabytes to a slow disk
         let journal = self.clone();
         let settled = tokio::task::spawn_blocking(move || {

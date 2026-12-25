@@ -9,8 +9,9 @@ Conflicts=tedge-agent.service tedge-mapper-c8y.service tedge-mapper-aws.service 
 User=tedge
 # tedge-run-broker holds the messages of the embedded broker (broker.enable) that are not on
 # the disk yet, in RAM, so that they survive a crash. Stopping the service writes them to the disk.
+# If that fails, as on a full disk, they are still there for the next start.
 RuntimeDirectory=tedge-agent tedge-run-broker
-RuntimeDirectoryPreserve=restart
+RuntimeDirectoryPreserve=yes
 ExecStartPre=+-/usr/bin/tedge init
 ExecStart=/usr/bin/tedge run all
 Restart=on-failure

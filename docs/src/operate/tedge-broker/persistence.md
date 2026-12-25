@@ -62,7 +62,7 @@ With `always`, publishes that arrive together share one sync, so the cost per me
 but each acknowledgement waits for the disk.
 
 A crash of the broker (or of `tedge run all`) loses no acknowledged message, because what is not on the disk yet stays in RAM, in `/run`, for the next start.
-Stopping the broker, or shutting down the device, writes everything to the disk.
+Stopping the broker, or shutting down the device, writes everything to the disk, unless the [disk is full](#full-disk).
 A power cut, a kernel crash or a reset of the device can lose what was not yet synced to disk.
 
 QoS 0 messages are neither stored nor kept for a client that is offline.
@@ -97,6 +97,9 @@ An MQTT client whose message is not acknowledged is disconnected, and sends it a
 
 With the default, messages are still delivered as usual, but those queued in the meantime would be lost in a power cut.
 This is what mosquitto does as well. The broker writes them to the disk by itself once there is space.
+
+Free some space before you restart the device: messages that are only in RAM are lost then.
+They survive stopping and starting the broker, which logs an error when it could not write them to the disk.
 
 If a file is damaged, only the messages in the damaged part are lost, and the broker logs an error that names the file.
 If a file cannot be read at all, for example because a block of the flash is bad, its messages are lost (up to 1 MiB of them).

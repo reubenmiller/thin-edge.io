@@ -183,8 +183,9 @@ async fn state_dir(opt: &BrokerOpt) -> Option<Utf8PathBuf> {
 }
 
 /// Names the runtime directory of tedge-broker.service, and of the broker inside
-/// `tedge run all` (tedge.service). They differ, as systemd deletes the runtime
-/// directory of a service that stops, even if another service still uses it.
+/// `tedge run all` (tedge.service). They differ, as systemd gives the runtime
+/// directory to the user of the unit that starts, and by default deletes it when
+/// that stops, even if another service still uses it.
 const STANDALONE_RUNTIME_DIR: &str = "tedge-broker";
 const EMBEDDED_RUNTIME_DIR: &str = "tedge-run-broker";
 
