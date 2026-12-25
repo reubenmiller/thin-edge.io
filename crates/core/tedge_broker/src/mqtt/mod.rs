@@ -2662,8 +2662,18 @@ impl Session {
 
     /// Whether [Self::pump] has something to send
     fn can_pump(&self) -> bool {
-        self.has_slot()
-            && !(self.queued.is_empty() && self.resending.is_empty() && !self.retained_due())
+        match self.queued.is_empty() && self.resending.is_empty() {
+            true => self.retained_due() && (self.has_slot() || self.retained_at_qos_0()),
+            false => self.has_slot(),
+        }
+    }
+
+    /// Whether the next retained messages take no slot. A client may wait for
+    /// them before it acknowledges others.
+    fn retained_at_qos_0(&self) -> bool {
+        let next = self.retained.first_key_value();
+        next.and_then(|(_, (_, cursor))| self.filters.get(&cursor.filter))
+            .is_some_and(|filter| filter.options & 3 == 0)
     }
 
     /// Whether retained messages are to be sent before the next one in `rx`
@@ -2972,15 +2982,12 @@ impl Session {
 
     /// Sends queued and retained messages while there is room in flight
     fn pump(&mut self, retained: &Mutex<RetainedStore>, wbuf: &mut BytesMut) {
-        while self.has_slot() && wbuf.len() < WRITE_BUFFER {
+        while self.can_pump() && wbuf.len() < WRITE_BUFFER {
             if let Some(pid) = self.resending.pop_front() {
                 self.send_again(pid, wbuf);
                 continue;
             }
             let Some(message) = self.queued.pop_front() else {
-                if !self.retained_due() {
-                    break;
-                }
                 if let Some(message) = self.next_retained(retained) {
                     self.send(message, wbuf);
                 }

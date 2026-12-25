@@ -2000,6 +2000,43 @@ async fn no_retained_message_overtakes_a_newer_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_retained_message_with_qos_0_does_not_wait_for_acknowledgements() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    retain(&mut publisher, "state", "on").await;
+    let login = Login {
+        id: "dev",
+        v5: Some((0, 1)),
+        ..Login::default()
+    };
+    let (mut dev, _) = Client::login(&mqtt, login).await;
+    let subscribe5 =
+        |topic: &str, qos: u8| packet(0x82, &[&[0, 1, 0], &string(topic)[..], &[qos]].concat());
+    dev.send(&subscribe5("cmd", 1)).await;
+    dev.ping().await;
+    publisher.publish("cmd", "do").await;
+    assert_eq!(dev.packets().await.len(), 1);
+    // Reads the state before it acknowledges the command
+    dev.send(&subscribe5("state", 0)).await;
+    let got: Vec<u8> = dev
+        .packets()
+        .await
+        .iter()
+        .map(|(first, _)| *first)
+        .collect();
+    assert_eq!(got, [0x90, 0x31]);
+    // With QoS 1 there is no room for it
+    dev.send(&subscribe5("state", 1)).await;
+    let got: Vec<u8> = dev
+        .packets()
+        .await
+        .iter()
+        .map(|(first, _)| *first)
+        .collect();
+    assert_eq!(got, [0x90]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_was_queued_before_a_subscribe_comes_before_the_retained_messages() {
     let mqtt = broker("", "", None);
     let mut publisher = Client::connect(&mqtt, "publisher").await;
