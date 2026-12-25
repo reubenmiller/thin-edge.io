@@ -44,9 +44,11 @@ This:
    than with mosquitto (see [restrictions of mosquitto](migrate-from-mosquitto.md#access))
 2. saves the retained messages of mosquitto (entity registrations, twin data, capabilities, ...)
    to a file, `<data.path>/broker-retained-<time>.jsonl` by default (`--backup <file>` to choose another).
-   If mosquitto runs but its messages cannot be read, the command fails and changes nothing
+   If mosquitto runs but its messages cannot be read, or [not all of them](#many-retained), the command fails and changes nothing
 3. stops mosquitto and starts `tedge-broker`
-4. publishes the saved retained messages on `tedge-broker`, and checks that it has them
+4. publishes the saved retained messages on `tedge-broker`, and checks that it has them.
+   If `tedge-broker` was used before, it clears the retained messages that it still has from then and mosquitto has no more,
+   such as those of cleared alarms or removed child devices. It cannot do so if mosquitto was not running
 5. enables `tedge-broker` and disables mosquitto
 6. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
 
@@ -57,6 +59,9 @@ Pressing Ctrl-C or losing the terminal does not interrupt the steps from 3 on.
 
 The file is kept, readable by root only. Delete it when you no longer need it.
 Persistent sessions, the messages mosquitto queued for offline clients, are not moved.
+When you go back to a broker that was used before, it still has the persistent sessions of that time, and delivers what was queued in them.
+
+If `tedge-broker` already runs, for example because you started it with `systemctl start`, the command makes it the broker that starts at boot.
 
 Check the result:
 
@@ -68,6 +73,22 @@ tedge mqtt sub 'te/#' --retained-only --duration 2s
 While the `tedge-broker` service is running or enabled, `tedge connect`, `tedge disconnect`,
 `tedge reconnect` and `tedge refresh-bridges` restart `tedge-broker` instead of mosquitto.
 The `tedge-broker` unit declares `Conflicts=mosquitto.service`, so starting one stops the other.
+
+### Devices with many retained messages {#many-retained}
+
+mosquitto sends a new subscriber only as many retained messages as fit into its queue, `max_queued_messages` (1,000 by default), and drops the others.
+`tedge broker use` therefore reads them several times if needed, and compares their number with the one that mosquitto publishes on
+`$SYS/broker/retained messages/count` (it cannot do that with `sys_interval 0`).
+If some are still missing at the end of `--timeout` (30 seconds by default), it says how many, and does not switch.
+Remove the limit in mosquitto's configuration then, and try again:
+
+```sh
+echo "max_queued_messages 0" | sudo tee /etc/mosquitto/conf.d/max-queued-messages.conf
+sudo systemctl restart mosquitto
+```
+
+mosquitto has to be restarted for that: reloading its configuration does not change the limit.
+It keeps its retained messages over a restart only with `persistence true`, as the packages of Debian and Ubuntu set it.
 
 ## Inside tedge run all {#tedge-run-all}
 
