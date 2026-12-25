@@ -477,8 +477,9 @@ pub async fn is_service_in_use(
 /// at the same time.
 ///
 /// An init system that cannot tell which services are enabled may not know which ones exist
-/// either: with s6, tedgectl reports any unknown service as active. So if it reports both as
-/// active, `replaced` is the one in use, as in the versions without `service`.
+/// either: with s6, tedgectl reports any unknown service as active. So if it does that, and
+/// reports both as active, `replaced` is the one in use, as in the versions without `service`.
+/// Otherwise, both are active when `replaced` is an alias of `service`.
 async fn replaces(
     service_manager: &dyn SystemServiceManager,
     service: &str,
@@ -492,9 +493,20 @@ async fn replaces(
         service_manager.is_service_enabled(service).await,
         Err(SystemServiceError::UnsupportedAction { .. })
     );
-    let replaced = SystemService::new(replaced);
-    knows_enabled || !matches!(service_manager.is_service_running(replaced).await, Ok(true))
+    if knows_enabled {
+        return true;
+    }
+    for name in [replaced, NO_SUCH_SERVICE] {
+        let running = service_manager.is_service_running(SystemService::new(name));
+        if !matches!(running.await, Ok(true)) {
+            return true;
+        }
+    }
+    false
 }
+
+/// A service that no device has
+const NO_SUCH_SERVICE: &str = "tedge-no-such-service";
 
 /// Fails when the cloud bridges are to run in mosquitto (`mqtt.bridge.built_in = false`)
 /// but the local broker is tedge-broker, which does not read the mosquitto bridge configuration
@@ -680,6 +692,7 @@ mod tests {
     use crate::cli::common::mqtt_broker_service;
     use crate::cli::common::profile_completions_for_config_dir;
     use crate::cli::common::test_service_manager::RecordingServiceManager;
+    use crate::cli::common::NO_SUCH_SERVICE;
 
     #[tokio::test]
     async fn run_all_is_active_when_the_tedge_service_is_active() {
@@ -788,7 +801,13 @@ mod tests {
         let ttd = TempTedgeDir::new();
         let config =
             TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "mqtt.bridge.built_in = false");
-        let all = &["mosquitto", "tedge-broker", "tedge-agent", "tedge"];
+        let all = &[
+            "mosquitto",
+            "tedge-broker",
+            "tedge-agent",
+            "tedge",
+            NO_SUCH_SERVICE,
+        ];
         let manager = RecordingServiceManager::with_active(all);
 
         assert_eq!(
@@ -802,6 +821,18 @@ mod tests {
 
         // One that knows better is believed
         let manager = RecordingServiceManager::with_active(all).with_enabled(&["tedge-broker"]);
+        assert_eq!(
+            mqtt_broker_service(&manager, &config).await,
+            Some("tedge-broker")
+        );
+    }
+
+    /// With systemd, and a system.toml written before `is_enabled` existed
+    #[tokio::test]
+    async fn tedge_broker_is_the_broker_also_when_mosquitto_is_an_alias_of_it() {
+        let ttd = TempTedgeDir::new();
+        let config = TEdgeConfig::load_toml_str_with_root_dir(ttd.path(), "");
+        let manager = RecordingServiceManager::with_active(&["mosquitto", "tedge-broker"]);
         assert_eq!(
             mqtt_broker_service(&manager, &config).await,
             Some("tedge-broker")
