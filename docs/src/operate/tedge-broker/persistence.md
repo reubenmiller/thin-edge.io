@@ -62,6 +62,29 @@ A power cut, a kernel crash or a reset of the device can lose what was not yet s
 The QoS 0 messages queued for a session are not stored, nor are QoS 0 deliveries in progress.
 Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
 
+### Consumers
+
+The position of a durable consumer, and the acknowledgements it got, are saved each time the streams are synced to the disk,
+but at most every 10 seconds, and only if something changed. This also applies with `sync_interval always`.
+An acknowledgement that the client asks the broker to confirm (a "double ack") is saved before it is confirmed.
+
+After a crash or a power cut, a consumer delivers the messages again that were acknowledged since its position was last saved.
+Messages that wait for an acknowledgement keep the rest of their ack wait over a restart.
+
+Ephemeral consumers are only saved when the broker is stopped, to spare the flash: they continue after a restart,
+unless they were created with `mem_storage`. After a crash or a power cut they are gone, and the client has to create them again.
+
+### When the disk is full or fails
+
+A message that can not be stored is refused: a NATS client gets the error 503 (code 10077), and an MQTT 5 client a reason code.
+The broker logs the error when it starts, repeats it every 5 minutes while it lasts, and logs when it works again.
+
+A stream that can not be opened when the broker starts is left as it is on the disk, and the reason is logged.
+No other stream can be created with its name until the problem is solved, or its directory is moved away and the broker restarted.
+
+If the storage engine itself fails, the broker stops with an error, so that the service manager starts it again.
+With `tedge run all`, this restarts the agent and the mappers too.
+
 ## Flash wear {#flash-wear}
 
 Flash storage wears out with each write, so the broker writes to the disk only what has to be there:
