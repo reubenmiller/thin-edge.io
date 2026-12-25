@@ -70,20 +70,40 @@ Which QoS 2 messages a client has already received is saved when the broker stop
 after a crash or a power cut, a QoS 2 message that was being delivered, or was delivered just before, can arrive twice.
 Without a `jetstream` block in a configuration file, nothing is stored: sessions and retained messages are kept in memory only.
 
+## Consumers of streams
+
+The position of a durable consumer, and the acknowledgements it got, are saved each time the streams are synced to the disk,
+but at most every 10 seconds, and only if something changed. This also applies with `sync_interval always`.
+An acknowledgement that the client asks the broker to confirm (a "double ack") is saved before it is confirmed.
+
+After a crash or a power cut, a consumer delivers the messages again that were acknowledged since its position was last saved.
+Messages that wait for an acknowledgement keep the rest of their ack wait over a restart.
+
+Ephemeral consumers are only saved when the broker is stopped, to spare the flash: they continue after a restart,
+unless they were created with `mem_storage`. After a crash or a power cut they are gone, and the client has to create them again.
+
 ## Full disk and disk errors {#full-disk}
 
-When the disk is full, or fails, the broker keeps running, and logs an error once when it starts and once when it is over.
+When the disk is full, or fails, the broker keeps running. It logs an error when it starts, repeats it every 5 minutes for streams, and says when it is over.
 What is on the disk stays intact. Until writing works again:
 
 | | Default (`sync_interval` is a duration) | `sync_interval` is `always` |
 |---|---|---|
 | MQTT QoS 1 and 2 publishes | acknowledged, and kept in `/run/tedge-broker` or in memory | not acknowledged |
-| NATS publishes to a stream | answered with an error | answered with an error |
+| MQTT publishes to a topic of a stream | acknowledged; an MQTT 5 client gets a reason code | not acknowledged |
+| NATS publishes to a stream | answered with the error 503 (code 10077) | the same |
+
+An MQTT client whose message is not acknowledged is disconnected, and sends it again when it reconnects.
 
 With the default, messages are still delivered as usual, but those queued in the meantime would be lost in a power cut.
 This is what mosquitto does as well. The broker writes them to the disk by itself once there is space.
 
 If a file is damaged, only the messages in the damaged part are lost, and the broker logs an error that names the file.
+A stream that can not be opened when the broker starts is left as it is on the disk, and the reason is logged.
+No other stream can be created with its name until the problem is solved, or its directory is moved away and the broker restarted.
+
+If the storage engine itself fails, the broker stops with an error, so that the service manager starts it again.
+With `tedge run all`, this restarts the agent and the mappers too.
 
 ## After a downgrade {#downgrade}
 

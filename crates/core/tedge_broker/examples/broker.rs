@@ -19,8 +19,9 @@ async fn main() -> anyhow::Result<()> {
     let config = tedge_broker::Config::from_file(path.as_str().into()).await?;
     let broker = tedge_broker::start(config).await?;
     println!("Started; press Ctrl-C to stop");
-    tokio::signal::ctrl_c()
-        .await
-        .context("waiting for Ctrl-C")?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.context("waiting for Ctrl-C")?,
+        err = broker.failed() => return Err(err),
+    }
     broker.stop().await
 }

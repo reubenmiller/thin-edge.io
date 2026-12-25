@@ -16,7 +16,7 @@ func init() {
 		Name:        "js-parity",
 		Prefix:      "TestJSParity_",
 		Kinds:       NATSKinds,
-		Description: "JetStream corner cases held to nats-server: consumer filters on mirrors and sources, direct get by time and its limits, rollups taken from an origin, redelivery backoff and delay, and what the nats CLI shows",
+		Description: "JetStream corner cases held to nats-server: consumer filters on mirrors and sources, direct get by time and its limits, rollups taken from an origin, redelivery backoff and delay, pending counts, acks, idle consumers, and what the nats CLI shows",
 	})
 }
 
@@ -461,5 +461,288 @@ func TestJSParity_RedeliveryBackoffAndDelay(t *testing.T) {
 	info, err := c.Info(ctx)
 	if err != nil || info.Delivered.Last == nil || info.AckFloor.Last == nil {
 		t.Errorf("times of the last delivery and ack: %+v %v", info, err)
+	}
+}
+
+// A push consumer without heartbeats stays as long as someone listens, and a
+// consumer nobody uses goes, a durable one too if it was given a threshold.
+func TestJSParity_InactiveConsumers(t *testing.T) {
+	requireTier(t, "js-parity")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PIC")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc.Flush()
+	request := fmt.Sprintf(`{"stream_name":%q,"config":{"name":"push","deliver_subject":%q,"ack_policy":"none","inactive_threshold":500000000}}`, name, inbox)
+	reply, err := nc.Request("$JS.API.CONSUMER.CREATE."+name+".push", []byte(request), 2*time.Second)
+	if err != nil || strings.Contains(string(reply.Data), `"error"`) {
+		t.Fatalf("push consumer: %v %v", reply, err)
+	}
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "idle", AckPolicy: jetstream.AckExplicitPolicy, InactiveThreshold: 500 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "stays", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the idle durable consumer to go", func() bool {
+		_, err := s.Consumer(ctx, "idle")
+		return errors.Is(err, jetstream.ErrConsumerNotFound)
+	})
+	time.Sleep(time.Second)
+	if _, err := js.Publish(ctx, name, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := sub.NextMsg(2 * time.Second); err != nil || string(m.Data) != "x" {
+		t.Errorf("the push consumer went while it was listened to: %v %v", m, err)
+	}
+	if _, err := s.Consumer(ctx, "stays"); err != nil {
+		t.Errorf("a durable consumer without a threshold: %v", err)
+	}
+}
+
+// An app creates its consumer each time it starts.
+func TestJSParity_CreateConsumerAgain(t *testing.T) {
+	requireTier(t, "js-parity")
+	js, ctx := newJS(t, connectNATS(t))
+	name := uniq("PCA")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	cfg := jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: 3}
+	for i := 0; i < 2; i++ {
+		if _, err := s.CreateConsumer(ctx, cfg); err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	cfg.MaxDeliver = 4
+	if _, err := s.CreateConsumer(ctx, cfg); !errors.Is(err, jetstream.ErrConsumerExists) {
+		t.Errorf("create with other settings: %v, want %v", err, jetstream.ErrConsumerExists)
+	}
+	// An update leaves it paused.
+	if _, err := s.PauseConsumer(ctx, "c", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.UpdateConsumer(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.CachedInfo().Paused {
+		t.Error("the update resumed the consumer")
+	}
+}
+
+// Messages that the limits removed are no longer pending.
+func TestJSParity_PendingAfterLimits(t *testing.T) {
+	requireTier(t, "js-parity")
+	js, ctx := newJS(t, connectNATS(t))
+	for _, tc := range []struct {
+		what      string
+		cfg       jetstream.StreamConfig
+		all, some uint64
+	}{
+		{"max msgs", jetstream.StreamConfig{MaxMsgs: 10}, 10, 10},
+		{"max msgs per subject", jetstream.StreamConfig{MaxMsgsPerSubject: 1}, 2, 1},
+	} {
+		name := uniq("PPL")
+		tc.cfg.Name, tc.cfg.Subjects = name, []string{name + ".*"}
+		s := createStream(t, js, ctx, tc.cfg)
+		all, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "all", AckPolicy: jetstream.AckExplicitPolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		some, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "some", FilterSubject: name + ".a", AckPolicy: jetstream.AckExplicitPolicy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := js.Publish(ctx, name+".b", nil); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 50; i++ {
+			if _, err := js.Publish(ctx, name+".a", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, c := range []struct {
+			consumer jetstream.Consumer
+			want     uint64
+		}{{all, tc.all}, {some, tc.some}} {
+			info, err := c.consumer.Info(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.NumPending != c.want {
+				t.Errorf("%s: consumer %s has %d pending, want %d", tc.what, info.Name, info.NumPending, c.want)
+			}
+			batch, err := c.consumer.FetchNoWait(100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := uint64(99)
+			for m := range batch.Messages() {
+				meta, _ := m.Metadata()
+				last = meta.NumPending
+			}
+			if last != 0 {
+				t.Errorf("%s: %d pending after the last message of %s", tc.what, last, info.Name)
+			}
+		}
+	}
+}
+
+// What the payload of an ack means, and an ack after the last delivery.
+func TestJSParity_AckPayloads(t *testing.T) {
+	requireTier(t, "js-parity")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PAP")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}, Retention: jetstream.WorkQueuePolicy})
+	c, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"1", "2"} {
+		if _, err := js.Publish(ctx, name, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := c.Next(jetstream.FetchMaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackPending := func() int {
+		info, err := c.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.NumAckPending
+	}
+	for _, payload := range []string{"+ACKX", "bogus", `-NAK{"delay":20000000000}`, "-NAK 20s"} {
+		if err := nc.Publish(m.Reply(), []byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		nc.Flush()
+		if n := ackPending(); n != 1 {
+			t.Errorf("after %q: %d messages wait for an ack, want 1", payload, n)
+		}
+	}
+	// The next message comes to where the reply would go.
+	next, err := nc.Request(m.Reply(), []byte("+NXT"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(next.Data) != "2" {
+		t.Errorf("+NXT was answered with %q, want the second message", next.Data)
+	}
+	waitFor(t, "the first message to go", func() bool { return streamState(t, s).Msgs == 1 })
+	if err := next.Respond(nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the second message to go", func() bool { return streamState(t, s).Msgs == 0 })
+
+	if err := s.DeleteConsumer(ctx, "c"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "once", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 300 * time.Millisecond, MaxDeliver: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, name, []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	m, err = c.Next(jetstream.FetchMaxWait(2 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if _, err := c.Next(jetstream.FetchMaxWait(time.Second)); err == nil {
+		t.Error("delivered more often than max_deliver")
+	}
+	if err := m.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a message acknowledged late to go", func() bool { return streamState(t, s).Msgs == 0 })
+}
+
+// What nats.go's older API sends for Fetch(n): it ends with the messages.
+func TestJSParity_NoWaitWithExpiry(t *testing.T) {
+	requireTier(t, "js-parity")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PNW")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}})
+	if _, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "c", AckPolicy: jetstream.AckExplicitPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish(ctx, name, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	inbox := nats.NewInbox()
+	sub, err := nc.SubscribeSync(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := `{"batch":10,"no_wait":true,"expires":8000000000}`
+	if err := nc.PublishRequest("$JS.API.CONSUMER.MSG.NEXT."+name+".c", inbox, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := sub.NextMsg(2 * time.Second); err != nil || string(m.Data) != "x" {
+		t.Fatalf("the message: %v %v", m, err)
+	}
+	m, err := sub.NextMsg(3 * time.Second)
+	if err != nil {
+		t.Fatalf("the request did not end with the messages: %v", err)
+	}
+	// 408 up to 2.12, 404 later
+	if status := m.Header.Get("Status"); status != "408" && status != "404" {
+		t.Errorf("status %q", status)
+	}
+}
+
+// A stream that records requests must not answer them.
+func TestJSParity_NoAckStream(t *testing.T) {
+	requireTier(t, "js-parity")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("PNA")
+	s := createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name}, NoAck: true})
+	if m, err := nc.Request(name, []byte("x"), 500*time.Millisecond); err == nil {
+		t.Errorf("a reply from a stream without acks: %q", m.Data)
+	}
+	waitMsgs(t, s, 1, "without an ack")
+	_, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: uniq("PNB"), Subjects: []string{">"}})
+	expectErrCode(t, "a stream of everything with acks", err, 10052)
+}
+
+// Subjects that overlap although neither covers the other, and a sequence
+// expected on other subjects than the one published to.
+func TestJSParity_OverlapAndExpectedSequence(t *testing.T) {
+	requireTier(t, "js-parity")
+	nc := connectNATS(t)
+	js, ctx := newJS(t, nc)
+	name := uniq("POE")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: name, Subjects: []string{name + ".*.c"}})
+	_, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: name + "2", Subjects: []string{name + ".b.*"}})
+	expectErrCode(t, "overlapping subjects", err, 10065)
+
+	other := uniq("PES")
+	createStream(t, js, ctx, jetstream.StreamConfig{Name: other, Subjects: []string{other + ".>"}})
+	for _, subject := range []string{".a.1", ".b"} {
+		if _, err := js.Publish(ctx, other+subject, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(seq string) error {
+		m := nats.NewMsg(other + ".b")
+		m.Header.Set("Nats-Expected-Last-Subject-Sequence", seq)
+		m.Header.Set("Nats-Expected-Last-Subject-Sequence-Subject", other+".a.*")
+		_, err := js.PublishMsg(ctx, m)
+		return err
+	}
+	expectErrCode(t, "the last sequence of another subject", publish("2"), 10071)
+	if err := publish("1"); err != nil {
+		t.Errorf("the expected sequence: %v", err)
 	}
 }

@@ -251,6 +251,17 @@ fn space_returns(store: &mut StreamStore) {
     store.writer = Some(OpenOptions::new().append(true).open(path).unwrap());
 }
 
+/// For the tests of what uses a store
+impl StreamStore {
+    pub(crate) fn fail_writes(&mut self) {
+        fail_writes(self, 0);
+    }
+
+    pub(crate) fn space_returns(&mut self) {
+        space_returns(self);
+    }
+}
+
 #[test]
 fn a_failed_write_leaves_no_trace_in_the_file() {
     let t = TestStore::new();
@@ -1003,4 +1014,157 @@ fn sync_marks_are_reached_only_when_every_earlier_sync_is_done() {
     // Nothing written since: nothing to wait for.
     assert!(store.take_sync_work().unwrap().is_none());
     assert!(store.is_synced(store.sync_mark()));
+}
+
+#[test]
+fn a_segment_knows_how_many_of_its_messages_are_left() {
+    let t = TestStore::new();
+    let mut rng = fastrand::Rng::with_seed(11);
+    let mut store = t.open(small_segments());
+    for round in 0..600 {
+        let last = store.state().last_seq;
+        match rng.u8(0..10) {
+            0..=5 => {
+                append(&mut store, "s", "some payload");
+            }
+            6..=8 => {
+                store.delete(rng.u64(0..=last)).unwrap();
+            }
+            _ if rng.u8(0..8) == 0 => {
+                store.purge_before(rng.u64(0..=last)).unwrap();
+            }
+            _ => {}
+        }
+        if round % 100 == 99 {
+            drop(store);
+            store = t.open(small_segments());
+        }
+        for segment in &store.segments {
+            let left = (segment.first_seq..segment.next_seq).filter(|s| store.contains(*s));
+            assert_eq!(segment.msgs, left.count() as u64, "round {round}");
+        }
+    }
+}
+
+#[test]
+fn a_message_damaged_while_running_is_lost_alone() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    for i in 1..=3 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    store.sync().unwrap();
+    let path = t.path.join(&t.segment_files()[0]);
+    let mut data = std::fs::read(&path).unwrap();
+    let at = data.windows(9).position(|w| w == b"message 2").unwrap();
+    data[at] ^= 0xff;
+    std::fs::write(&path, data).unwrap();
+
+    assert_eq!(payloads(&mut store), ["message 1", "message 3"]);
+    assert_eq!(store.state().msgs, 2);
+    assert_eq!(store.get(2).unwrap(), None);
+    drop(store);
+    assert_eq!(
+        payloads(&mut t.open(StoreConfig::default())),
+        ["message 1", "message 3"]
+    );
+}
+
+#[test]
+fn reads_backwards_over_deleted_and_unused_sequences() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=20 {
+        append(&mut store, "s", &i.to_string());
+    }
+    // As far as a mirror may have to skip
+    store.skip_to(1 << 50).unwrap();
+    append(&mut store, "s", "far");
+    for seq in 5..=20 {
+        store.delete(seq).unwrap();
+    }
+    let far = 1 << 50;
+    assert_eq!(store.prev_from(u64::MAX).unwrap().unwrap().seq, far);
+    assert_eq!(store.prev_from(far - 1).unwrap().unwrap().seq, 4);
+    assert_eq!(store.prev_from(1).unwrap().unwrap().seq, 1);
+    assert_eq!(store.prev_from(0).unwrap(), None);
+}
+
+#[test]
+fn tells_which_watched_messages_the_limits_removed() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig {
+        max_msgs: Some(2),
+        ..StoreConfig::default()
+    });
+    store.watch_removals(2, 3);
+    for i in 1..=6 {
+        append(&mut store, &format!("s.{i}"), "x");
+    }
+    let removed = store.take_removed();
+    assert!(!removed.more);
+    assert_eq!(
+        removed.messages,
+        [
+            (2, None),
+            (3, Some(Bytes::from("s.3"))),
+            (4, Some(Bytes::from("s.4")))
+        ]
+    );
+    assert!(store.take_removed().messages.is_empty());
+}
+
+#[test]
+fn a_late_sync_leaves_the_files_of_the_next_store_alone() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=30 {
+        append(&mut store, "s", &i.to_string());
+    }
+    store.sync().unwrap();
+    // A segment in the middle has no messages any more; its file goes with
+    // the next sync, which is still to run when the stream is deleted
+    let segment = store.segments[1].first_seq..store.segments[1].next_seq;
+    let path = store.segments[1].path.clone();
+    for seq in segment {
+        store.delete(seq).unwrap();
+    }
+    let work = store.take_sync_work().unwrap().unwrap();
+    drop(store);
+    std::fs::write(&path, "of another store").unwrap();
+    work.run().unwrap();
+    assert!(path.exists());
+}
+
+#[test]
+fn what_the_limits_removed_does_not_come_back_once_others_are_deleted() {
+    for removed in [2, 2 * MAX_LIMITED] {
+        for raise in [false, true] {
+            let t = TestStore::new();
+            let mut config = StoreConfig {
+                max_msgs: Some(5),
+                sync: SyncPolicy::Never,
+                ..StoreConfig::default()
+            };
+            let mut store = t.open(config.clone());
+            for i in 1..=removed + 5 {
+                append(&mut store, "s", &i.to_string());
+            }
+            if raise {
+                config.max_msgs = Some(100_000);
+                store.reconfigure(config.clone()).unwrap();
+            }
+            let last = store.state().last_seq;
+            for seq in [last, last - 2] {
+                assert!(store.delete(seq).unwrap());
+            }
+            store.flush().unwrap();
+            let left = payloads(&mut store);
+            assert_eq!(left.len(), 3);
+            std::mem::forget(store); // A crash
+            let mut store = t.open(config);
+            assert_eq!(payloads(&mut store), left, "{removed} {raise}");
+            assert_eq!(store.state().first_seq, removed as u64 + 1);
+        }
+    }
 }

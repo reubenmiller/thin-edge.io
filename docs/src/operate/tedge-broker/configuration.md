@@ -83,7 +83,7 @@ the broker logs a warning and does not open the external listener, rather than o
 Clients of the main MQTT listener (`mqtt.bind.*`, on the loopback interface by default) can use the API of JetStream,
 for example to delete a stream by publishing to `$JS/API/STREAM/DELETE/<name>`.
 Clients of every other MQTT listener can not: the external listener, `broker.mqtt.listener.*` and MQTT over websockets.
-There, messages to `$JS/API/#`, `$JS/<domain>/API/#` and `$SYS/#` are refused.
+There, messages to `$JS/API/#`, `$JS/<domain>/API/#`, `$JS/ACK/#`, `$JS/FC/#` and `$SYS/#` are refused.
 
 Only a user whose permissions name subjects starting with `$JS.` or `$SYS.` in `publish` can publish to those subjects there,
 which needs a [configuration file](#config-file). A general permission such as `>` is not enough.

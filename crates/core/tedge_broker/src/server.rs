@@ -429,6 +429,9 @@ pub(crate) enum Blocked {
     /// moment to catch up, all of them together within one [STALL]. A read
     /// batch has at most one, however many subscribers lag.
     Stall(Vec<Arc<ClientHandle>>),
+    /// JetStream has much to store: the publisher stops reading until it has
+    /// caught up. A read batch has at most one.
+    Storing(Arc<crate::jetstream::Queued>),
 }
 
 pub(crate) struct Held {
@@ -454,6 +457,7 @@ impl Blocked {
         match self {
             Blocked::Held(held) => held.wait(deadline).await,
             Blocked::Stall(clients) => stall(&clients).await,
+            Blocked::Storing(queued) => queued.catch_up().await,
         }
     }
 
@@ -534,7 +538,7 @@ async fn stall(clients: &[Arc<ClientHandle>]) {
 fn add_stall(blocked: &mut Vec<Blocked>, client: &Arc<ClientHandle>) {
     let stalled = blocked.iter_mut().find_map(|b| match b {
         Blocked::Stall(clients) => Some(clients),
-        Blocked::Held(_) => None,
+        Blocked::Held(_) | Blocked::Storing(_) => None,
     });
     match stalled {
         Some(clients) if clients.iter().any(|c| c.id == client.id) => {}
@@ -614,6 +618,16 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
+    #[cfg(test)]
+    pub(crate) fn for_test(msg: Message) -> Self {
+        Outbound {
+            msg: Arc::new(msg),
+            sid: Bytes::new(),
+            qos: 0,
+            seq: 0,
+        }
+    }
+
     fn size(&self) -> usize {
         queued_size(&self.msg)
     }
@@ -969,7 +983,7 @@ impl Broker {
         from_wants_no_responders: bool,
         qos: u8,
         store_ack: Option<Bytes>,
-        blocked: Option<&mut Vec<Blocked>>,
+        mut blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
     ) -> bool {
         self.map_domain(account, &mut msg);
@@ -987,6 +1001,11 @@ impl Broker {
                     }
                     acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
                     claimed = true;
+                    if let (Some(blocked), Some(queued)) = (blocked.as_mut(), js.backlog()) {
+                        if !blocked.iter().any(|b| matches!(b, Blocked::Storing(_))) {
+                            blocked.push(Blocked::Storing(queued));
+                        }
+                    }
                 }
             } else if msg.subject.starts_with(b"$JS.API.")
                 && !account
@@ -1095,6 +1114,15 @@ impl Broker {
         from: u64,
         queues: &[Bytes],
     ) {
+        // As for clients: only the broker itself acknowledges MQTT publishes.
+        // Replies on $JS.ACK. are fine, the hub's JetStream has them
+        if is_internal(&route)
+            || is_internal(&msg.subject)
+            || msg.reply.as_ref().is_some_and(|reply| is_internal(reply))
+        {
+            debug!("Dropping a message of the hub on {route:?}: reserved for the broker");
+            return;
+        }
         let routed_on_subject = route == msg.subject;
         let msg = match self.leaf.get() {
             Some(leaf) => leaf.map_domain(msg),

@@ -37,7 +37,8 @@ It does not have the following.
   - no consumer `rate_limit_bps` or priority groups, no replay at the original pace, and no `flow_control` ack policy: a consumer asking for one is refused;
   - no backup and restore of streams, no resetting of consumers, and no advisories or metrics (`$JS.EVENT.>`, so `sample_freq` has no effect);
   - `compression` is accepted, but messages are stored uncompressed;
-  - mirrors and sources only from streams of the same server.
+  - mirrors and sources only from streams of the same server, and not from streams with work-queue or interest retention;
+  - ephemeral consumers survive a restart of the broker, but not a crash or a power cut.
 - **Accounts and operator mode**: no activation tokens, no account or user limits, and account updates
   need a restart (no `nats push`). Users whose JWT restricts the source address, the time of day or the connection type can not log in,
   as the broker can not enforce it.

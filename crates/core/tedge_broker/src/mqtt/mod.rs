@@ -29,6 +29,7 @@ mod topic;
 
 use crate::connections;
 use crate::connections::Acceptor;
+use crate::jetstream;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::Router;
 use crate::protocol::is_internal;
@@ -242,6 +243,8 @@ struct Session {
     next_ack: u64,
     /// `$MQTT.ack.<id>.`: JetStream sends store acks for this connection here
     ack_prefix: Bytes,
+    /// A stream refused the last publish, which was logged
+    refused: bool,
     /// Subscriptions changed: save them before answering
     save_now: bool,
     /// A publish added records to the journal since the last commit started
@@ -852,6 +855,7 @@ impl Mqtt {
             acks: VecDeque::new(),
             next_ack: 0,
             ack_prefix: Bytes::new(),
+            refused: false,
             save_now: false,
             commit_now: false,
             committed_below: 0,
@@ -1749,9 +1753,9 @@ impl Mqtt {
                     session.committed_below = committing_below;
                 }
                 Some(ack) = store_acks.recv() => {
-                    session.stored(&ack);
+                    session.stored(&ack, self.sync_always)?;
                     while let Ok(ack) = store_acks.try_recv() {
-                        session.stored(&ack);
+                        session.stored(&ack, self.sync_always)?;
                     }
                 }
                 Some(out) = session.rx.recv(), if room && saving.is_none() && session.has_room() => {
@@ -2630,24 +2634,37 @@ impl Session {
     }
 
     /// JetStream stored one of the client's publishes, or refused it
-    fn stored(&mut self, ack: &Outbound) {
+    fn stored(&mut self, ack: &Outbound, sync_always: bool) -> Result<(), MqttError> {
         let subject = &ack.msg.subject;
         let Some(n) = subject
             .strip_prefix(&self.ack_prefix[..])
             .and_then(|n| std::str::from_utf8(n).ok())
             .and_then(|n| n.parse::<u64>().ok())
         else {
-            return;
+            return Ok(());
         };
+        let payload = &ack.msg.payload;
+        let not_stored = payload == jetstream::NOT_STORED;
+        if not_stored && sync_always {
+            return Err(MqttError::NotStored);
+        }
         let mut code = reason::SUCCESS;
-        if ack.msg.payload.windows(8).any(|w| w == b"\"error\"") {
+        if not_stored || is_refusal(payload) {
             // MQTT 3.1.1 has no way to report it; the publish is acknowledged anyway.
-            warn!(
-                "A stream refused a publish from MQTT client {:?}: {}",
-                self.client_id,
-                String::from_utf8_lossy(&ack.msg.payload)
-            );
-            code = store_error_reason(&ack.msg.payload);
+            // Said once, not for each message a full stream or disk refuses
+            if !std::mem::replace(&mut self.refused, true) {
+                warn!(
+                    "A stream refused a publish from MQTT client {:?}: {}",
+                    self.client_id,
+                    String::from_utf8_lossy(payload)
+                );
+            }
+            code = match not_stored {
+                true => reason::QUOTA_EXCEEDED,
+                false => store_error_reason(payload),
+            };
+        } else {
+            self.refused = false;
         }
         if let Some(pending) = self.acks.iter_mut().find(|a| a.n == n) {
             pending.ready = true;
@@ -2655,6 +2672,7 @@ impl Session {
                 pending.reason = code;
             }
         }
+        Ok(())
     }
 
     /// Sends the acks that are due, in the order the publishes arrived
@@ -2968,6 +2986,11 @@ impl Session {
             }
         }
     }
+}
+
+/// Whether a stream answered a publish with an error, which comes first
+fn is_refusal(payload: &[u8]) -> bool {
+    payload.starts_with(b"{\"error\":")
 }
 
 /// The PUBACK reason code for a publish a stream refused

@@ -78,19 +78,19 @@ until it lands, treat it as not supported.
 | File storage, `sync_interval` (`always` or a period) | supported | stores survive restarts and crashes; tier `js-restart` |
 | Memory storage | not supported | refused with error 10028, as nats-server without memory reserved for JetStream |
 | Publish acks, dedupe with `Nats-Msg-Id` and `duplicate_window` | supported | |
-| `Nats-Expected-Stream`, `-Last-Sequence`, `-Last-Subject-Sequence` | supported | |
+| `Nats-Expected-Stream`, `-Last-Sequence`, `-Last-Subject-Sequence` (also with `-Last-Subject-Sequence-Subject`) | supported | |
 | `Nats-Expected-Last-Msg-Id` | supported | |
 | Purge | supported | whole stream or by subject, with `keep` or `seq` |
 | `deny_delete`, `deny_purge`, `sealed` | supported | |
 | Message get, direct get, message delete | supported | direct get batches, `multi_last` and `start_time` end with `204 EOB`; `last_by_subj` may hold wildcards |
 | Rollup headers (`Nats-Rollup`) | supported | `sub` and `all`, with `allow_rollup_hdrs` |
-| Mirrors and sources | supported | streams of the same server, with filters and subject transforms; `external` (other domains or accounts) is not supported; tier `js-advanced` |
+| Mirrors and sources | supported | streams of the same server, with filters and subject transforms; `external` (other domains or accounts) is not supported; origins with work-queue or interest retention are refused with error 10052 (nats-server consumes from them), and if such an origin is created later, the mirror or source reports the error and takes nothing; tier `js-advanced` |
 | Stream subject transforms, republish, per-message TTL, counters, scheduling | not supported | refused with error 10052; features of newer nats-server versions than the one reported |
 | Atomic and fast batch publish | not supported | `allow_atomic` and `allow_batched` are taken off the configuration, as clients set them for any server version; a message of an atomic batch is refused with error 10174 |
 | Backup and restore (`STREAM.SNAPSHOT`, `STREAM.RESTORE`), `CONSUMER.RESET` | not supported | error 10003 |
 | Advisories and metrics (`$JS.EVENT.>`), message tracing | not supported | |
 | First sequence of a stream (`first_seq`), `deleted_details` | supported | at most 100,000 deleted sequences are listed; tier `js-parity` |
-| Consumers: durable and ephemeral, pull and push | supported | tier `js` |
+| Consumers: durable and ephemeral, pull and push | supported | an ephemeral consumer survives a clean restart, but not a crash, as it is saved on shutdown only (nats-server saves it all the time); the state of a durable one is saved with each sync of the streams, at most every 10s; a `deliver_subject` under `$MQTT.` is refused with error 10112; tiers `js`, `js-parity` |
 | Deliver policies: all, last, new, by start sequence, by start time, last per subject | supported | |
 | Ack policies: explicit, all, none; `ack_wait` redelivery, `max_deliver`, `max_ack_pending` | supported | |
 | Replay policy `instant` | supported | `original` (replay at the original pace) is refused with error 10012 |

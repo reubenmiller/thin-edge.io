@@ -531,8 +531,12 @@ impl Authenticator {
         };
         let publish = &mut user.permissions.publish;
         for (namespace, subjects) in [
-            // Also that of other domains, such as a leafnode hub's
-            ("$JS.", &["$JS.API.>", "$JS.*.API.>"][..]),
+            // Also that of other domains, such as a leafnode hub's. An ack can
+            // ask for the next message, and removes those of a work queue
+            (
+                "$JS.",
+                &["$JS.API.>", "$JS.*.API.>", "$JS.ACK.>", "$JS.FC.>"][..],
+            ),
             ("$SYS.", &["$SYS.>"]),
         ] {
             let mut allowed = publish.allow.iter().flatten();
@@ -1074,17 +1078,26 @@ mod tests {
                 .for_extra_listener()
         };
         let may = |user: &User| {
-            ["te.a", "$JS.API.INFO", "$JS.API.STREAM.DELETE.X", "$SYS.a"]
-                .map(|s| user.may_publish(s.as_bytes()))
+            [
+                "te.a",
+                "$JS.API.INFO",
+                "$JS.API.STREAM.DELETE.X",
+                "$JS.ACK.S.C.1.1.1.1.0",
+                "$SYS.a",
+            ]
+            .map(|s| user.may_publish(s.as_bytes()))
         };
         let anyone = auth(None).authenticate(&Credentials::default()).await;
-        assert_eq!(may(&anyone.unwrap().unwrap()), [true, false, false, false]);
+        assert_eq!(
+            may(&anyone.unwrap().unwrap()),
+            [true, false, false, false, false]
+        );
 
         let auth = auth(config.auth.as_ref());
         for (name, want) in [
-            ("plain", [true, false, false, false]),
-            ("any", [true, false, false, false]),
-            ("admin", [true, true, false, false]),
+            ("plain", [true, false, false, false, false]),
+            ("any", [true, false, false, false, false]),
+            ("admin", [true, true, false, false, false]),
         ] {
             let creds = Credentials {
                 user: Some(name),

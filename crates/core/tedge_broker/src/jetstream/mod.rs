@@ -8,18 +8,16 @@
 //! handles every queued message, syncs once, and only then sends the
 //! publish acks.
 //!
-//! Supported: streams with limits, work-queue retention, dedupe and expected
-//! sequence headers; durable and ephemeral pull and push consumers with all
-//! deliver policies, explicit/all/none acks, redelivery after `ack_wait`;
-//! message get and direct get, which is enough for key/value buckets.
-//! Not supported: mirrors, sources, rollups, interest retention, flow control,
-//! object store, clustering.
+//! What it supports of nats-server's JetStream, and where it differs, is in
+//! `COMPATIBILITY.md`.
 
 pub(crate) mod api;
 mod consumer;
+mod error_log;
 #[cfg(feature = "fuzzing")]
 pub(crate) mod fuzzing;
 mod stream;
+mod subjects;
 
 use crate::config::JetStreamConfig;
 use crate::protocol::Message;
@@ -33,19 +31,21 @@ use api::CreateConsumerRequest;
 use api::MsgGetRequest;
 use api::PagedRequest;
 use api::PauseRequest;
-use api::PullRequest;
 use api::PurgeRequest;
 use api::StreamConfig;
 use api::StreamInfoRequest;
 use base64::prelude::BASE64_STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
+use camino::Utf8Path;
 use camino::Utf8PathBuf;
+use error_log::ErrorLog;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -53,7 +53,10 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 use std::time::Instant;
+use stream::log_change;
+use stream::Confirm;
 use stream::Stream;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -68,10 +71,29 @@ const FC_PREFIX: &[u8] = b"$JS.FC.";
 /// The bound is kept with a counter rather than `sync_channel`, which
 /// allocates every slot up front (8 MiB for this bound).
 const QUEUE: usize = 65_536;
+/// Bytes queued for the engine beyond which the connections read no more
+/// until it has caught up
+const QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes queued for the engine beyond which further messages are dropped, as
+/// not every publisher can be held up; a single message always fits
+const MAX_QUEUE_BYTES: usize = 4 * QUEUE_BYTES;
 /// Most requests handled before syncing and sending acks
 const MAX_BATCH: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
 const PAGE: usize = 256;
+/// The state of a durable consumer is saved each time the streams are synced,
+/// but not more often than this. A crash delivers the messages acknowledged
+/// since again; saving more often would write to the flash all the time while
+/// a consumer is busy.
+const MIN_SAVE_INTERVAL: Duration = Duration::from_secs(10);
+/// A stream that is being deleted has its directory renamed to this and a
+/// number, which no stream can be named
+const DELETED_PREFIX: &str = ".deleted-";
+/// The replies to these are for the MQTT front end, which acknowledges a
+/// publish once it is stored
+const INTERNAL_REPLY: &[u8] = b"$MQTT.ack.";
+/// What the MQTT front end gets for a message that could not be written to the disk
+pub(crate) const NOT_STORED: &[u8] = b"not stored";
 /// Deleted sequences `STREAM.INFO` lists at most, to bound the size of its answer
 const MAX_DELETED_DETAILS: usize = 100_000;
 
@@ -93,11 +115,78 @@ enum Request {
 
 type StreamSubjects = Arc<RwLock<Sublist<String>>>;
 
+/// How long a publisher waits for the engine to catch up before it goes on,
+/// at the risk of messages being dropped
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What is queued for the engine
+#[derive(Default)]
+pub(crate) struct Queued {
+    messages: AtomicUsize,
+    bytes: AtomicUsize,
+    /// Messages are being dropped, which was logged
+    dropping: AtomicBool,
+}
+
+/// What a queued message counts for: its content, and what holds it
+fn queued_size(msg: &Message) -> usize {
+    let len = |b: &Option<Bytes>| b.as_ref().map_or(0, Bytes::len);
+    std::mem::size_of::<Request>()
+        + msg.subject.len()
+        + len(&msg.reply)
+        + len(&msg.headers)
+        + msg.payload.len()
+}
+
+impl Queued {
+    /// Counts a message in; returns whether there is room for it
+    fn add(&self, size: usize) -> bool {
+        let messages = self.messages.fetch_add(1, Ordering::Relaxed);
+        let bytes = self.bytes.fetch_add(size, Ordering::Relaxed);
+        if messages >= QUEUE || (bytes > 0 && bytes + size > MAX_QUEUE_BYTES) {
+            self.remove(size);
+            return false;
+        }
+        true
+    }
+
+    fn remove(&self, size: usize) {
+        self.messages.fetch_sub(1, Ordering::Relaxed);
+        self.bytes.fetch_sub(size, Ordering::Relaxed);
+    }
+
+    fn is_filling_up(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) > QUEUE_BYTES
+            || self.messages.load(Ordering::Relaxed) > QUEUE / 2
+    }
+
+    /// Waits until the engine has caught up with most of what is queued
+    pub async fn catch_up(&self) {
+        let deadline = tokio::time::Instant::now() + CATCH_UP_TIMEOUT;
+        while self.is_filling_up() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 /// What connections use to talk to the engine
 pub(crate) struct JetStream {
     tx: mpsc::Sender<Request>,
-    queued: Arc<AtomicUsize>,
+    queued: Arc<Queued>,
     subjects: StreamSubjects,
+    failed: CancellationToken,
+}
+
+/// Tells that the engine's thread ends other than by a shutdown
+struct FailureGuard(CancellationToken);
+
+impl Drop for FailureGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            error!("The JetStream engine failed, and no message can be stored any more");
+            self.0.cancel();
+        }
+    }
 }
 
 impl JetStream {
@@ -109,19 +198,36 @@ impl JetStream {
         let subjects: StreamSubjects = Arc::default();
         let mut engine = Engine::open(config, router, subjects.clone())?;
         let (tx, rx) = mpsc::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(Queued::default());
         let counter = queued.clone();
+        let failed = CancellationToken::new();
+        let guard = FailureGuard(failed.clone());
         let thread = std::thread::Builder::new()
             .name("jetstream".into())
-            .spawn(move || engine.run(rx, &counter))?;
+            .spawn(move || {
+                let _guard = guard;
+                engine.run(rx, &counter)
+            })?;
         Ok((
             JetStream {
                 tx,
                 queued,
                 subjects,
+                failed,
             },
             thread,
         ))
+    }
+
+    /// Cancelled when the engine has failed: the broker can do nothing about
+    /// it but end with an error, for the service manager to start it again
+    pub fn failed(&self) -> &CancellationToken {
+        &self.failed
+    }
+
+    /// The queue, if it is filling up: a publisher that can wait should do so
+    pub fn backlog(&self) -> Option<Arc<Queued>> {
+        self.queued.is_filling_up().then(|| self.queued.clone())
     }
 
     /// Whether the engine needs to see a message published on `subject`
@@ -134,16 +240,21 @@ impl JetStream {
 
     /// Queues a message for the engine; returns `false` if it was dropped
     pub fn submit(&self, msg: Message) -> bool {
-        if self.queued.fetch_add(1, Ordering::Relaxed) >= QUEUE {
-            self.queued.fetch_sub(1, Ordering::Relaxed);
-            warn!(
-                "JetStream is not keeping up; dropping a message on {:?}",
-                msg.subject
-            );
+        let size = queued_size(&msg);
+        if !self.queued.add(size) {
+            if !self.queued.dropping.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "JetStream is not keeping up; dropping messages, the first on {:?}",
+                    msg.subject
+                );
+            }
             return false;
         }
         if self.tx.send(Request::Msg(msg)).is_err() {
-            warn!("JetStream engine has stopped; dropping a message");
+            self.queued.remove(size);
+            if !self.queued.dropping.swap(true, Ordering::Relaxed) {
+                warn!("JetStream engine has stopped; dropping messages");
+            }
             return false;
         }
         true
@@ -164,15 +275,34 @@ struct Engine {
     /// Entries in `subjects`, kept to remove them again
     subject_entries: HashMap<String, Vec<(Bytes, Arc<String>)>>,
     streams: BTreeMap<String, Stream>,
+    /// Streams on disk that could not be opened, and why
+    unopened: HashMap<String, String>,
     /// Replies held back until the publishes they acknowledge are written
     /// (and, with `sync_interval: always`, synced)
-    deferred: Vec<(Bytes, Bytes)>,
+    deferred: Vec<PublishReply>,
+    /// Replies to acks, held back until the acks are on disk
+    confirms: Vec<AckReply>,
     /// Runs interval syncs, so the engine never waits for the disk
     syncer: Option<mpsc::Sender<SyncWork>>,
     last_sync: Instant,
+    last_save: Instant,
     last_tick: Instant,
     api_total: u64,
     api_errors: u64,
+}
+
+struct PublishReply {
+    to: Bytes,
+    /// The stream, for a publish that was stored
+    stream: Option<Arc<str>>,
+    body: Bytes,
+}
+
+struct AckReply {
+    to: Bytes,
+    stream: String,
+    consumer: String,
+    confirm: Confirm,
 }
 
 impl Engine {
@@ -182,7 +312,7 @@ impl Engine {
         subjects: StreamSubjects,
     ) -> anyhow::Result<Self> {
         let dir = config.store_dir.join("jetstream");
-        std::fs::create_dir_all(&dir)?;
+        crate::files::create_private_dir(&dir)?;
         let mut engine = Engine {
             dir: dir.clone(),
             sync_interval: config.sync_interval,
@@ -190,9 +320,12 @@ impl Engine {
             subjects,
             subject_entries: HashMap::new(),
             streams: BTreeMap::new(),
+            unopened: HashMap::new(),
             deferred: Vec::new(),
+            confirms: Vec::new(),
             syncer: None,
             last_sync: Instant::now(),
+            last_save: Instant::now(),
             last_tick: Instant::now(),
             api_total: 0,
             api_errors: 0,
@@ -202,9 +335,17 @@ impl Engine {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            match Stream::open(entry.path().to_owned()) {
+            let (name, path) = (entry.file_name(), entry.path());
+            if name.starts_with(DELETED_PREFIX) || never_created(path) {
+                remove_deleted(path);
+                continue;
+            }
+            match Stream::open(path.to_owned()) {
                 Ok(stream) => engine.add_stream(stream),
-                Err(e) => error!("Cannot open stream {}: {}", entry.path(), e.description),
+                Err(e) => {
+                    error!("Cannot open stream {path}: {}", e.description);
+                    engine.unopened.insert(name.to_owned(), e.description);
+                }
             }
         }
         if engine.sync_interval.is_some() {
@@ -212,10 +353,10 @@ impl Engine {
             std::thread::Builder::new()
                 .name("jetstream-sync".into())
                 .spawn(move || {
+                    let mut errors = ErrorLog::default();
                     for work in rx {
-                        if let Err(e) = work.run() {
-                            error!("Failed to sync JetStream data: {e}");
-                        }
+                        let synced = work.run().map_err(ApiError::from);
+                        log_change(&mut errors, &synced, || "Syncing the streams".into());
                     }
                 })?;
             engine.syncer = Some(tx);
@@ -250,12 +391,12 @@ impl Engine {
         }
     }
 
-    fn run(&mut self, rx: mpsc::Receiver<Request>, queued: &AtomicUsize) {
+    fn run(&mut self, rx: mpsc::Receiver<Request>, queued: &Queued) {
         let mut running = true;
         while running {
             match rx.recv_timeout(TICK) {
                 Ok(Request::Msg(msg)) => {
-                    queued.fetch_sub(1, Ordering::Relaxed);
+                    queued.remove(queued_size(&msg));
                     self.handle(msg)
                 }
                 Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -266,7 +407,7 @@ impl Engine {
             for _ in 0..MAX_BATCH {
                 match rx.try_recv() {
                     Ok(Request::Msg(msg)) => {
-                        queued.fetch_sub(1, Ordering::Relaxed);
+                        queued.remove(queued_size(&msg));
                         self.handle(msg)
                     }
                     Ok(Request::Shutdown) => running = false,
@@ -277,6 +418,9 @@ impl Engine {
             if self.last_tick.elapsed() >= TICK {
                 self.last_tick = Instant::now();
                 self.tick();
+                if !queued.is_filling_up() && queued.dropping.swap(false, Ordering::Relaxed) {
+                    info!("JetStream has caught up and takes messages again");
+                }
             }
         }
         for stream in self.streams.values_mut() {
@@ -292,19 +436,61 @@ impl Engine {
     fn commit(&mut self) {
         self.sync_sources();
         // Buffered appends are written once per batch; the acks go out after.
+        // What cannot be written stays buffered, and the next commit tries
+        // again, so a retry of the publisher finds it to be a duplicate: that
+        // too is an error until it is written.
+        let mut failed = HashMap::new();
         for stream in self.streams.values_mut() {
-            if let Err(e) = stream.store.flush() {
-                error!("Failed to write stream {}: {e}", stream.name);
+            let written = stream.store.flush().map_err(ApiError::store_failed);
+            log_change(&mut stream.errors.write, &written, || {
+                format!("Writing stream {}", stream.name)
+            });
+            if let Err(e) = written {
+                failed.insert(stream.name.clone(), e);
             }
         }
-        if self.deferred.is_empty() {
-            return;
+        if self.sync_interval.is_none() && !self.deferred.is_empty() {
+            self.sync_streams(&mut failed);
         }
-        if self.sync_interval.is_none() {
-            self.sync_streams();
+        for reply in std::mem::take(&mut self.deferred) {
+            let error = reply.stream.as_deref().and_then(|s| failed.get(s));
+            let body = match error {
+                Some(e) => {
+                    let name = reply.stream.as_deref().unwrap_or_default();
+                    publish_error(e, &Value::from(name).to_string(), &reply.to)
+                }
+                None => reply.body,
+            };
+            self.send_bytes(&reply.to, body);
         }
-        for (reply, body) in std::mem::take(&mut self.deferred) {
-            self.send_bytes(&reply, body);
+        self.send_confirms();
+    }
+
+    /// Answers the acks of this batch whose clients asked for it, those that
+    /// have to be on disk once they are. Without an answer, the client tries
+    /// again.
+    fn send_confirms(&mut self) {
+        let replies = std::mem::take(&mut self.confirms);
+        let mut saved: HashMap<(&str, &str), bool> = HashMap::new();
+        for reply in &replies {
+            if reply.confirm == Confirm::Now {
+                self.send_bytes(&reply.to, Bytes::new());
+                continue;
+            }
+            let (name, consumer) = (reply.stream.as_str(), reply.consumer.as_str());
+            let ok = *saved.entry((name, consumer)).or_insert_with(|| {
+                let Some(stream) = self.streams.get_mut(name) else {
+                    return false;
+                };
+                let result = stream.confirm(consumer);
+                log_change(&mut stream.errors.confirm, &result, || {
+                    format!("Saving the acks to {name}/{consumer}")
+                });
+                result.is_ok()
+            });
+            if ok {
+                self.send_bytes(&reply.to, Bytes::new());
+            }
         }
     }
 
@@ -314,6 +500,12 @@ impl Engine {
         for (name, stream) in &self.streams {
             for (i, source) in stream.sources.iter().enumerate() {
                 match self.streams.get(&source.config.name) {
+                    Some(origin) if origin.releases_messages() => {
+                        // Said already, unless the origin was missing before
+                        if source.error.as_ref().is_none_or(|e| e.code == 404) {
+                            work.push((name.clone(), i));
+                        }
+                    }
                     Some(origin) if stream.behind(i, origin) => work.push((name.clone(), i)),
                     Some(_) => {}
                     None if source.error.is_none() => work.push((name.clone(), i)),
@@ -328,6 +520,11 @@ impl Engine {
             };
             let origin_name = stream.sources[index].config.name.clone();
             match self.streams.get_mut(&origin_name) {
+                Some(origin) if origin.releases_messages() => {
+                    let e = not_an_origin(origin);
+                    warn!("Stream {name} takes no messages: {}", e.description);
+                    stream.sources[index].error = Some(e);
+                }
                 Some(origin) => {
                     if let Err(e) = stream.take_from(index, origin, self.router.as_ref()) {
                         error!(
@@ -373,12 +570,37 @@ impl Engine {
         false
     }
 
-    /// Syncs every stream and waits for the disk
-    fn sync_streams(&mut self) {
+    /// Refuses a stream as the origin of a mirror or a source if its messages
+    /// go away once they are consumed: taking them would not remove them, and
+    /// they could be gone before they are taken
+    fn check_origins(&self, config: &StreamConfig) -> Result<(), ApiError> {
+        let origins = config.mirror.iter().chain(&config.sources);
+        for origin in origins.filter_map(|o| self.streams.get(&o.name)) {
+            if origin.releases_messages() {
+                return Err(not_an_origin(origin));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether another stream mirrors or sources this one
+    fn is_origin(&self, name: &str) -> bool {
+        self.streams
+            .values()
+            .any(|s| s.sources.iter().any(|source| source.config.name == name))
+    }
+
+    /// Syncs every stream and waits for the disk; adds those that could not
+    /// be synced to `failed`
+    fn sync_streams(&mut self, failed: &mut HashMap<String, ApiError>) {
         for stream in self.streams.values_mut() {
-            if stream.store.is_dirty() {
-                if let Err(e) = stream.store.sync() {
-                    error!("Failed to sync stream {}: {e}", stream.name);
+            if stream.store.is_dirty() && !failed.contains_key(&stream.name) {
+                let synced = stream.store.sync().map_err(ApiError::store_failed);
+                log_change(&mut stream.errors.sync, &synced, || {
+                    format!("Syncing stream {}", stream.name)
+                });
+                if let Err(e) = synced {
+                    failed.insert(stream.name.clone(), e);
                 }
             }
         }
@@ -391,34 +613,43 @@ impl Engine {
             return;
         };
         for stream in self.streams.values_mut() {
-            match stream.store.take_sync_work() {
-                Ok(Some(work)) => {
-                    if let Err(mpsc::SendError(work)) = syncer.send(work) {
+            let taken = stream.store.take_sync_work().and_then(|work| {
+                match work.map(|work| syncer.send(work)) {
+                    Some(Err(mpsc::SendError(work))) => {
                         error!("JetStream sync thread has stopped");
-                        if let Err(e) = work.run() {
-                            error!("Failed to sync stream {}: {e}", stream.name);
-                        }
+                        work.run()
                     }
+                    _ => Ok(()),
                 }
-                Ok(None) => {}
-                Err(e) => error!("Failed to sync stream {}: {e}", stream.name),
-            }
+            });
+            log_change(
+                &mut stream.errors.sync,
+                &taken.map_err(ApiError::from),
+                || format!("Syncing stream {}", stream.name),
+            );
         }
         self.last_sync = Instant::now();
     }
 
     fn tick(&mut self) {
-        if self
+        let save_every = self.sync_interval.unwrap_or_default();
+        let save = self.last_save.elapsed() >= save_every.max(MIN_SAVE_INTERVAL);
+        if save {
+            self.last_save = Instant::now();
+            for stream in self.streams.values_mut() {
+                stream.set_consumers_aside();
+            }
+        }
+        let sync = self
             .sync_interval
-            .is_some_and(|every| self.last_sync.elapsed() >= every)
-        {
+            .is_some_and(|every| self.last_sync.elapsed() >= every);
+        // Together, as the consumers are saved once the streams are synced
+        if save || sync {
             self.sync_in_background();
         }
         let sync_on_demand = self.syncer.is_none();
         for stream in self.streams.values_mut() {
-            if let Err(e) = stream.tick(self.router.as_ref(), sync_on_demand) {
-                error!("Stream {}: {}", stream.name, e.description);
-            }
+            stream.tick(self.router.as_ref(), sync_on_demand);
         }
     }
 
@@ -444,39 +675,37 @@ impl Engine {
             return;
         };
         let result = stream.publish(&msg, self.router.as_ref());
-        let Some(reply) = msg.reply else {
-            if let Err(e) = result {
-                warn!(
-                    "Rejected a publish to stream {}: {}",
-                    stream.name, e.description
-                );
-            }
+        let internal = |reply: &Bytes| reply.starts_with(INTERNAL_REPLY);
+        let reply = msg
+            .reply
+            .filter(|reply| !stream.config.no_ack || internal(reply));
+        let Some(reply) = reply else {
+            log_change(&mut stream.errors.refused, &result, || {
+                format!("Storing messages in stream {}", stream.name)
+            });
             return;
         };
         // Formatted by hand: this runs for every stored message.
-        let body = match result {
+        let (stored, body) = match result {
             Ok(ack) => {
                 let duplicate = if ack.duplicate {
                     ",\"duplicate\":true"
                 } else {
                     ""
                 };
-                format!(
+                let body = format!(
                     "{{\"stream\":{},\"seq\":{}{duplicate}}}",
                     stream.json_name, ack.seq
-                )
-                .into()
+                );
+                (Some(stream.shared_name.clone()), body.into())
             }
-            // nats-server answers a refused publish with the error, the
-            // stream and sequence 0.
-            Err(e) => format!(
-                "{{\"error\":{},\"stream\":{},\"seq\":0}}",
-                e.error_json(),
-                stream.json_name
-            )
-            .into(),
+            Err(e) => (None, publish_error(&e, &stream.json_name, &reply)),
         };
-        self.deferred.push((reply, body));
+        self.deferred.push(PublishReply {
+            to: reply,
+            stream: stored,
+            body,
+        });
     }
 
     /// `$JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<consumer seq>.<time>.<pending>`
@@ -496,27 +725,31 @@ impl Engine {
         ) else {
             return;
         };
-        let Some(s) = self.streams.get_mut(*stream) else {
-            return;
+        let result = match self.streams.get_mut(*stream) {
+            Some(s) => s.ack(
+                consumer,
+                seq,
+                &msg.payload,
+                msg.reply.as_ref(),
+                self.router.as_ref(),
+            ),
+            None => Err(ApiError::stream_not_found()),
         };
-        let confirm = msg.reply.is_some();
-        if let Err(e) = s.ack(consumer, seq, &msg.payload, confirm, self.router.as_ref()) {
-            warn!(
+        match (result, msg.reply) {
+            (Ok(Some(confirm)), Some(to)) => self.confirms.push(AckReply {
+                to,
+                stream: stream.to_string(),
+                consumer: consumer.to_string(),
+                confirm,
+            }),
+            (Ok(_), _) => {}
+            // Nobody takes acks to it, as with nats-server
+            (Err(e), Some(reply)) if e.code == 404 => self.status_reply(&reply, "503"),
+            (Err(e), None) if e.code == 404 => {}
+            (Err(e), _) => warn!(
                 "Failed to handle an ack for {stream}/{consumer}: {}",
                 e.description
-            );
-            return;
-        }
-        if let Some(reply) = msg.reply {
-            self.router.route(
-                &reply,
-                Message {
-                    subject: reply.clone(),
-                    reply: None,
-                    headers: None,
-                    payload: Bytes::new(),
-                },
-            );
+            ),
         }
     }
 
@@ -532,7 +765,7 @@ impl Engine {
             return;
         };
         if let Some(c) = s.consumers.get_mut(*consumer) {
-            c.flow_control_reply(subject);
+            c.flow_control_reply(subject, stream, router.as_ref());
         }
         if let Err(e) = s.pump_consumer(consumer, router.as_ref()) {
             error!("Consumer {stream}/{consumer}: {}", e.description);
@@ -699,7 +932,19 @@ impl Engine {
             };
         }
         self.check_overlap(name, &config.subjects)?;
-        let stream = Stream::create(self.dir.join(name), config)?;
+        self.check_origins(&config)?;
+        let dir = self.dir.join(name);
+        if let Some(why) = self.unopened.get(name) {
+            return Err(ApiError::new(
+                500,
+                10049,
+                format!(
+                    "stream {name} exists in {dir}, but could not be opened: {why}. Restart the broker \
+once this is solved, or move the directory away and restart it to do without the messages"
+                ),
+            ));
+        }
+        let stream = Stream::create(dir, config)?;
         self.add_stream(stream);
         // A new mirror or source catches up before its info is sent.
         self.sync_sources();
@@ -723,6 +968,12 @@ impl Engine {
             return Err(ApiError::detected_cycle());
         }
         self.check_overlap(name, &config.subjects)?;
+        self.check_origins(&config)?;
+        if config.is_interest() && self.is_origin(name) {
+            return Err(ApiError::invalid_stream(
+                "a stream that others mirror or source can not have interest retention",
+            ));
+        }
         let subjects = config.subjects.clone();
         self.stream(name)?.update(config)?;
         self.index_subjects(name, &subjects);
@@ -737,9 +988,7 @@ impl Engine {
             }
             for a in subjects {
                 for b in &stream.config.subjects {
-                    if api::subject_matches(a.as_bytes(), b.as_bytes())
-                        || api::subject_matches(b.as_bytes(), a.as_bytes())
-                    {
+                    if api::subjects_overlap(a.as_bytes(), b.as_bytes()) {
                         return Err(ApiError::new(
                             400,
                             10065,
@@ -783,12 +1032,31 @@ impl Engine {
     }
 
     fn delete_stream(&mut self, name: &str) -> Result<Value, ApiError> {
-        let stream = self
+        let mut stream = self
             .streams
             .remove(name)
             .ok_or_else(ApiError::stream_not_found)?;
         self.index_subjects(name, &[]);
-        stream.delete()?;
+        stream.on_delete(self.router.as_ref());
+        let dir = stream.dir().to_owned();
+        // Closes the files, which some platforms need for what follows
+        drop(stream);
+        // Deleted at once, or not at all if the broker is killed meanwhile
+        let number = fastrand::u64(..);
+        let deleted = self.dir.join(format!("{DELETED_PREFIX}{number:016x}"));
+        if let Err(e) = std::fs::rename(&dir, &deleted) {
+            match Stream::open(dir) {
+                Ok(stream) => self.add_stream(stream),
+                Err(e) => {
+                    self.unopened.insert(name.to_owned(), e.description);
+                }
+            }
+            return Err(ApiError::internal(format!("cannot delete the stream: {e}")));
+        }
+        if let Err(e) = crate::files::sync_dir(&self.dir) {
+            warn!("A power cut may bring stream {name} back: {e}");
+        }
+        remove_deleted(&deleted);
         Ok(json!({"success": true}))
     }
 
@@ -1179,9 +1447,19 @@ impl Engine {
         let request: CreateConsumerRequest = parse(payload)?;
         let mut config = request.config;
         if let Some(name) = name {
-            if config.durable_name.is_none() && config.name.is_none() {
-                config.name = Some(name.to_string());
+            if config
+                .durable_name
+                .as_deref()
+                .is_some_and(|d| !d.is_empty() && d != name)
+            {
+                return Err(ApiError::new(
+                    400,
+                    10017,
+                    "consumer name in subject does not match durable name in request",
+                ));
             }
+            // The one in the subject counts, as for nats-server
+            config.name = Some(name.to_string());
         }
         config.normalize();
         config.validate()?;
@@ -1194,21 +1472,17 @@ impl Engine {
         }
         let s = self.stream(stream)?;
         let exists = s.consumers.contains_key(&consumer_name);
-        match request.action.as_str() {
-            "create" if exists => return Err(ApiError::new(400, 10148, "consumer already exists")),
-            "update" if !exists => {
-                return Err(ApiError::new(404, 10149, "consumer does not exist"))
-            }
-            _ => {}
+        if request.action == "update" && !exists {
+            return Err(ApiError::new(404, 10149, "consumer does not exist"));
         }
         let router = self.router.clone();
         let s = self.stream(stream)?;
-        s.add_consumer(config)?;
+        s.add_consumer(config, request.action == "create")?;
         s.pump_consumer(&consumer_name, router.as_ref())?;
         let Some(c) = s.consumers.get(&consumer_name) else {
             return Err(ApiError::consumer_not_found());
         };
-        Ok(c.info(&s.name, &s.store))
+        Ok(c.info(&s.name))
     }
 
     fn consumer_info(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
@@ -1217,7 +1491,7 @@ impl Engine {
             .consumers
             .get(name)
             .ok_or_else(ApiError::consumer_not_found)?;
-        Ok(c.info(&s.name, &s.store))
+        Ok(c.info(&s.name))
     }
 
     fn delete_consumer(&mut self, stream: &str, name: &str) -> Result<Value, ApiError> {
@@ -1246,13 +1520,12 @@ impl Engine {
         };
         let router = self.router.clone();
         let s = self.stream(stream)?;
-        let dir = s.consumer_dir();
         let c = s
             .consumers
             .get_mut(name)
             .ok_or_else(ApiError::consumer_not_found)?;
         let reply = c.pause(until);
-        c.save(&dir)?;
+        s.save_consumer(name)?;
         s.pump_consumer(name, router.as_ref())?;
         Ok(reply)
     }
@@ -1265,34 +1538,20 @@ impl Engine {
 
     fn consumer_list(&mut self, stream: &str) -> Result<Value, ApiError> {
         let s = self.stream(stream)?;
-        let infos: Vec<Value> = s
-            .consumers
-            .values()
-            .map(|c| c.info(&s.name, &s.store))
-            .collect();
+        let infos: Vec<Value> = s.consumers.values().map(|c| c.info(&s.name)).collect();
         Ok(json!({"total": infos.len(), "offset": 0, "limit": infos.len(), "consumers": infos}))
     }
 
     fn pull(&mut self, stream: &str, name: &str, payload: &[u8], reply: Bytes) {
-        let request: PullRequest = if payload.iter().all(u8::is_ascii_whitespace) {
-            PullRequest {
-                batch: 1,
-                ..PullRequest::default()
-            }
-        } else {
-            match parse(payload) {
-                Ok(r) => r,
-                Err(e) => return self.status_reply(&reply, &format!("400 {}", e.description)),
-            }
-        };
         let router = self.router.clone();
         let Some(s) = self.streams.get_mut(stream) else {
-            return self.status_reply(&reply, "404 Stream Not Found");
+            // No responders, as with nats-server
+            return self.status_reply(&reply, "503");
         };
         let Some(c) = s.consumers.get_mut(name) else {
-            return self.status_reply(&reply, "404 Consumer Not Found");
+            return self.status_reply(&reply, "503");
         };
-        c.add_pull(reply, request, router.as_ref());
+        c.add_pull(reply, payload, router.as_ref());
         if let Err(e) = s.pump_consumer(name, router.as_ref()) {
             error!("Consumer {stream}/{name}: {}", e.description);
         }
@@ -1336,6 +1595,39 @@ fn direct_size(msg: &crate::store::StoredMessage) -> i64 {
     (msg.subject.len() + headers + msg.payload.len()) as i64
 }
 
+/// Whether the creation of a stream was cut short, before there was anything
+/// in it: its configuration is written first
+fn never_created(dir: &Utf8Path) -> bool {
+    !dir.join("config.json").exists() && !dir.join("msgs").exists()
+}
+
+/// Removes what is left of a deleted stream; the next start tries again
+fn remove_deleted(dir: &Utf8Path) {
+    if let Err(e) = std::fs::remove_dir_all(dir) {
+        warn!("Failed to remove the deleted stream {dir}: {e}");
+    }
+}
+
+fn not_an_origin(stream: &Stream) -> ApiError {
+    ApiError::invalid_stream(format!(
+        "stream {} can not be mirrored or sourced, as its {} retention removes consumed messages",
+        stream.name, stream.config.retention
+    ))
+}
+
+/// nats-server answers a refused publish with the error, the stream and
+/// sequence 0
+fn publish_error(e: &ApiError, json_name: &str, reply: &[u8]) -> Bytes {
+    if e.disk && reply.starts_with(INTERNAL_REPLY) {
+        return Bytes::from_static(NOT_STORED);
+    }
+    format!(
+        "{{\"error\":{},\"stream\":{json_name},\"seq\":0}}",
+        e.error_json()
+    )
+    .into()
+}
+
 fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(payload).map_err(ApiError::bad_request)
 }
@@ -1356,5 +1648,7 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
+#[cfg(test)]
+mod robustness_tests;
 #[cfg(test)]
 mod tests;

@@ -151,8 +151,14 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
             "Released the pages of the binary that starting used: {before} KiB mapped, {after} KiB now"
         );
     }
-    TerminationSignals::listen()?.wait(log_reload).await;
-    broker.stop().await
+    tokio::select! {
+        _ = TerminationSignals::listen()?.wait(log_reload) => broker.stop().await,
+        err = broker.failed() => {
+            // Saves what it still can
+            let _ = broker.stop().await;
+            Err(err)
+        }
+    }
 }
 
 /// Names the runtime directory of tedge-broker.service, and of the broker inside

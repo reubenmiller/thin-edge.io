@@ -19,6 +19,8 @@ pub(crate) const DEFAULT_ACK_WAIT: i64 = 30_000_000_000;
 pub(crate) const DEFAULT_MAX_ACK_PENDING: i64 = 1000;
 pub(crate) const DEFAULT_EPHEMERAL_INACTIVE: i64 = 5_000_000_000;
 pub(crate) const DEFAULT_MAX_WAITING: i64 = 512;
+/// The shortest maximum age, duplicate window and heartbeat, in nanoseconds
+const MIN_INTERVAL: i64 = 100_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StreamConfig {
@@ -63,6 +65,9 @@ pub(crate) struct StreamConfig {
     pub allow_rollup_hdrs: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub discard_new_per_subject: bool,
+    /// Publishers get no reply
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_ack: bool,
     /// Sequence of the first message; 0 for 1
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub first_seq: u64,
@@ -303,7 +308,7 @@ impl StreamConfig {
         if self.subjects.is_empty() && self.mirror.is_none() && self.sources.is_empty() {
             self.subjects.push(self.name.clone());
         }
-        if self.duplicate_window <= 0 {
+        if self.duplicate_window == 0 {
             self.duplicate_window = if self.max_age > 0 {
                 self.max_age.min(DEFAULT_DUPLICATE_WINDOW)
             } else {
@@ -333,13 +338,8 @@ impl StreamConfig {
                 ));
             }
         }
-        if self
-            .subjects
-            .iter()
-            .any(|s| !crate::protocol::is_valid_subscribe_subject(s.as_bytes()))
-        {
-            return Err(ApiError::new(500, 10052, "invalid subject"));
-        }
+        self.validate_subjects()?;
+        self.validate_times()?;
         if !matches!(self.retention.as_str(), "limits" | "interest" | "workqueue") {
             return Err(ApiError::bad_request(format!(
                 "invalid retention policy {:?}",
@@ -421,6 +421,11 @@ impl StreamConfig {
             ));
         }
         let Some(original) = original else {
+            if self.sealed {
+                return Err(ApiError::invalid_stream(
+                    "stream configuration for create can not be sealed",
+                ));
+            }
             return Ok(());
         };
         if original.mirror != self.mirror {
@@ -461,6 +466,60 @@ impl StreamConfig {
             ));
         }
         Ok(())
+    }
+
+    fn validate_subjects(&self) -> Result<(), ApiError> {
+        for (i, subject) in self.subjects.iter().enumerate() {
+            let s = subject.as_bytes();
+            if !crate::protocol::is_valid_subscribe_subject(s) {
+                return Err(ApiError::invalid_stream("invalid subject"));
+            }
+            if !self.no_ack && subject == ">" {
+                return Err(ApiError::invalid_stream(
+                    "capturing all subjects requires no-ack to be true",
+                ));
+            }
+            // The reply to a request, and to a publish that is stored, would
+            // come twice, and the client would take the first for the only one.
+            let reserved = [("$JS.>", "$JS.EVENT.>"), ("$SYS.>", "$SYS.ACCOUNT.>")];
+            let answered = reserved.iter().any(|(api, except)| {
+                subjects_overlap(s, api.as_bytes()) && !subject_is_subset(s, except.as_bytes())
+            });
+            if !self.no_ack && answered {
+                return Err(ApiError::invalid_stream(
+                    "subjects that overlap with jetstream or system api require no-ack to be true",
+                ));
+            }
+            for other in &self.subjects[..i] {
+                if other == subject {
+                    return Err(ApiError::invalid_stream("duplicate subjects detected"));
+                }
+                if subjects_overlap(s, other.as_bytes()) {
+                    return Err(ApiError::invalid_stream(format!(
+                        "subject {other:?} overlaps with {subject:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_times(&self) -> Result<(), ApiError> {
+        let (age, window) = (self.max_age, self.duplicate_window);
+        let problem = if age < 0 {
+            "max age can not be negative"
+        } else if age != 0 && age < MIN_INTERVAL {
+            "max age needs to be >= 100ms"
+        } else if window < 0 {
+            "duplicates window can not be negative"
+        } else if age != 0 && window > age {
+            "duplicates window can not be larger then max age"
+        } else if window != 0 && window < MIN_INTERVAL {
+            "duplicates window needs to be >= 100ms"
+        } else {
+            return Ok(());
+        };
+        Err(ApiError::invalid_stream(problem))
     }
 
     /// A sealed stream never changes again, so nothing may expire, be
@@ -620,7 +679,7 @@ impl ConsumerConfig {
             if let Some(first) = self.backoff.first() {
                 self.ack_wait = *first;
             }
-            if self.ack_wait <= 0 {
+            if self.ack_wait == 0 {
                 self.ack_wait = DEFAULT_ACK_WAIT;
             }
             if self.max_ack_pending == 0 {
@@ -671,6 +730,31 @@ impl ConsumerConfig {
                 "ack_policy",
             ));
         }
+        if let (Some(name), Some(durable)) = (&self.name, &self.durable_name) {
+            if name != durable {
+                return Err(ApiError::new(
+                    400,
+                    10132,
+                    "Consumer Durable and Name have to be equal if both are provided",
+                ));
+            }
+        }
+        if self.backoff.iter().any(|b| *b < 0) {
+            return Err(ApiError::new(
+                400,
+                10184,
+                "consumer backoff needs to be positive",
+            ));
+        }
+        if self.ack_wait < 0 {
+            return Err(ApiError::new(
+                400,
+                10183,
+                "consumer ack wait needs to be positive",
+            ));
+        }
+        self.validate_start()?;
+        self.validate_deliver_subject()?;
         if self.max_deliver > 0 && self.backoff.len() as i64 > self.max_deliver {
             return Err(ApiError::new(
                 400,
@@ -705,6 +789,77 @@ impl ConsumerConfig {
             return Err(ApiError::bad_request("negative pull request limit"));
         }
         self.validate_filters()
+    }
+
+    /// Whether the start position goes with the deliver policy
+    fn validate_start(&self) -> Result<(), ApiError> {
+        let (seq, time) = (self.opt_start_seq > 0, self.opt_start_time.is_some());
+        let (policy, wants_seq, wants_time) = match self.deliver_policy.as_str() {
+            "all" | "" => ("all", false, false),
+            "last" => ("last", false, false),
+            "last_per_subject" => ("last per subject", false, false),
+            "new" => ("new", false, false),
+            "by_start_sequence" => ("by start sequence", true, false),
+            "by_start_time" => ("by start time", false, true),
+            other => return Err(ApiError::bad_request(format!("deliver policy {other:?}"))),
+        };
+        let what = match () {
+            _ if wants_seq && !seq => "start sequence is not set",
+            _ if wants_time && !time => "start time is not set",
+            _ if seq && !wants_seq => "start sequence is also set",
+            _ if time && !wants_time => "start time is also set",
+            _ if self.deliver_policy == "last_per_subject"
+                && self.filter_subject.is_none()
+                && self.filter_subjects.is_empty() =>
+            {
+                "filter subject is not set"
+            }
+            _ => return Ok(()),
+        };
+        Err(ApiError::new(
+            400,
+            10094,
+            format!("consumer delivery policy is deliver {policy}, but optional {what}"),
+        ))
+    }
+
+    fn validate_deliver_subject(&self) -> Result<(), ApiError> {
+        let Some(subject) = &self.deliver_subject else {
+            return Ok(());
+        };
+        if subject.split('.').any(|t| t == "*" || t == ">") {
+            return Err(ApiError::new(
+                400,
+                10079,
+                "consumer deliver subject has wildcards",
+            ));
+        }
+        // The subjects under $MQTT. are the broker's own: a message sent to
+        // one could acknowledge what an MQTT client published.
+        if !crate::protocol::is_valid_publish_subject(subject.as_bytes())
+            || subject.starts_with("$MQTT.")
+        {
+            return Err(ApiError::new(
+                400,
+                10112,
+                "invalid push consumer deliver subject",
+            ));
+        }
+        if self.max_ack_pending > 0 && !self.acks() {
+            return Err(ApiError::new(
+                400,
+                10082,
+                "consumer requires ack policy for max ack pending",
+            ));
+        }
+        if self.idle_heartbeat > 0 && self.idle_heartbeat < MIN_INTERVAL {
+            return Err(ApiError::new(
+                400,
+                10083,
+                "consumer idle heartbeat needs to be >= 100ms",
+            ));
+        }
+        Ok(())
     }
 
     /// Checks the filters as nats-server does. Like nats-server, it does
@@ -796,6 +951,113 @@ pub(crate) struct PullRequest {
     pub idle_heartbeat: i64,
 }
 
+impl PullRequest {
+    /// Reads the body of a pull request, or what follows `+NXT` in an ack:
+    /// JSON, only the number of messages, or nothing for one message
+    pub fn parse(payload: &[u8]) -> Result<Self, String> {
+        let body = payload.trim_ascii();
+        if body.first() != Some(&b'{') {
+            let batch = std::str::from_utf8(body).ok().and_then(|n| n.parse().ok());
+            return Ok(PullRequest {
+                batch: batch.unwrap_or(1),
+                ..PullRequest::default()
+            });
+        }
+        let request: PullRequest = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        if request.idle_heartbeat > 0 && request.idle_heartbeat.saturating_mul(2) > request.expires
+        {
+            return Err("heartbeat value too large".into());
+        }
+        Ok(request)
+    }
+}
+
+/// What the payload of an ack asks for
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AckKind<'a> {
+    Ack,
+    /// Acknowledges, and requests more messages as [`PullRequest::parse`] reads it
+    Next(&'a [u8]),
+    /// Deliver again after this many nanoseconds
+    Nak(i64),
+    InProgress,
+    Term,
+    Unknown,
+}
+
+impl AckKind<'_> {
+    pub fn parse(payload: &[u8]) -> AckKind<'_> {
+        if let b"" | b"+ACK" | b"+OK" = payload {
+            AckKind::Ack
+        } else if let Some(request) = payload.strip_prefix(b"+NXT") {
+            AckKind::Next(request)
+        } else if let Some(delay) = payload.strip_prefix(b"-NAK") {
+            AckKind::Nak(nak_delay(delay.trim_ascii()))
+        } else if payload == b"+WPI" {
+            AckKind::InProgress
+        } else if payload.starts_with(b"+TERM") {
+            AckKind::Term
+        } else {
+            AckKind::Unknown
+        }
+    }
+}
+
+/// The delay after `-NAK`: `{"delay": <nanoseconds>}` or a Go duration;
+/// anything else counts as no delay
+fn nak_delay(text: &[u8]) -> i64 {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct NakOptions {
+        delay: i64,
+    }
+    if text.first() == Some(&b'{') {
+        return serde_json::from_slice(text).map_or(0, |o: NakOptions| o.delay);
+    }
+    std::str::from_utf8(text)
+        .ok()
+        .and_then(parse_go_duration)
+        .unwrap_or(0)
+}
+
+/// Nanoseconds of a duration as Go's `time.ParseDuration` reads it, such as
+/// `3s`, `1.5h` or `1m30s`
+pub(crate) fn parse_go_duration(text: &str) -> Option<i64> {
+    let (negative, mut rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if rest == "0" {
+        return Some(0);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (number, unit) = rest.split_at(digits);
+        let end = unit
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(unit.len());
+        let (unit, more) = unit.split_at(end);
+        let scale = match unit {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 60e9,
+            "h" => 3600e9,
+            _ => return None,
+        };
+        total += number.parse::<f64>().ok()? * scale;
+        rest = more;
+    }
+    // Beyond what an i64 holds it saturates
+    let nanos = total.round() as i64;
+    Some(if negative { -nanos } else { nanos })
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct StreamInfoRequest {
@@ -804,14 +1066,6 @@ pub(crate) struct StreamInfoRequest {
     pub offset: usize,
     /// List the sequences of deleted messages
     pub deleted_details: bool,
-}
-
-/// The JSON after `-NAK`: how long to wait before the next delivery
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct NakOptions {
-    /// Nanoseconds
-    pub delay: i64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -924,6 +1178,8 @@ pub(crate) struct ApiError {
     pub code: u16,
     pub err_code: u32,
     pub description: String,
+    /// The disk refused it, rather than a limit or a rule
+    pub disk: bool,
 }
 
 impl ApiError {
@@ -932,6 +1188,7 @@ impl ApiError {
             code,
             err_code,
             description: description.into(),
+            disk: false,
         }
     }
 
@@ -941,6 +1198,18 @@ impl ApiError {
 
     fn unsupported_consumer(what: &str, key: &str) -> Self {
         ApiError::new(400, 10012, format!("{what} ({key}) is not supported"))
+    }
+
+    pub fn invalid_stream(description: impl Into<String>) -> Self {
+        ApiError::new(500, 10052, description)
+    }
+
+    /// A message that could not be written to the disk
+    pub fn store_failed(e: impl std::fmt::Display) -> Self {
+        ApiError {
+            disk: true,
+            ..ApiError::new(503, 10077, e.to_string())
+        }
     }
 
     pub fn stream_not_found() -> Self {
@@ -1158,6 +1427,62 @@ mod tests {
         assert!(SubjectMapping::new("o.*", "t.$2").is_err());
         assert!(SubjectMapping::new("o.a", "t.>").is_err());
         assert!(SubjectMapping::new("o.*", "t.*").is_err());
+    }
+
+    #[test]
+    fn parses_go_durations() {
+        for (text, nanos) in [
+            ("3s", Some(3_000_000_000)),
+            ("1m30s", Some(90_000_000_000)),
+            ("1.5h", Some(5_400_000_000_000)),
+            ("250ms", Some(250_000_000)),
+            ("1.5µs", Some(1_500)),
+            ("-2ns", Some(-2)),
+            ("0", Some(0)),
+            ("", None),
+            ("5", None),
+            ("s", None),
+            ("1x", None),
+            ("1.2.3s", None),
+            ("999999999h", Some(i64::MAX)),
+        ] {
+            assert_eq!(parse_go_duration(text), nanos, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn reads_acks_as_nats_server_does() {
+        use AckKind::*;
+        for (payload, kind) in [
+            ("", Ack),
+            ("+ACK", Ack),
+            ("+OK", Ack),
+            ("+NXT", Next(b"")),
+            ("+NXT 5", Next(b" 5")),
+            ("-NAK", Nak(0)),
+            ("-NAK {\"delay\": 5}", Nak(5)),
+            ("-NAK 2s", Nak(2_000_000_000)),
+            ("-NAK soon", Nak(0)),
+            ("+WPI", InProgress),
+            ("+TERM", Term),
+            ("+TERM no use", Term),
+            ("+ack", Unknown),
+            ("+ACK ", Unknown),
+            ("hello", Unknown),
+        ] {
+            assert_eq!(AckKind::parse(payload.as_bytes()), kind, "{payload:?}");
+        }
+    }
+
+    #[test]
+    fn reads_pull_requests_in_every_form() {
+        let batch = |body: &str| PullRequest::parse(body.as_bytes()).map(|r| r.batch);
+        assert_eq!(batch(""), Ok(1));
+        assert_eq!(batch(" 7 "), Ok(7));
+        assert_eq!(batch("what?"), Ok(1));
+        assert_eq!(batch(r#"{"batch": 3, "no_wait": true}"#), Ok(3));
+        assert!(batch(r#"{"batch": "#).is_err());
+        assert!(batch(r#"{"batch": 1, "expires": 10, "idle_heartbeat": 6}"#).is_err());
     }
 
     #[test]

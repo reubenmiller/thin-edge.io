@@ -700,7 +700,7 @@ mod tests {
         // The hub's messages reach the client; its own go to the hub
         hub_w
             .write_all(
-                b"LMSG down.cmd reply.1 2\r\nhi\r\nLMSG no.x 1\r\nx\r\nLMSG work | q 1\r\nw\r\n",
+                b"LMSG down.cmd $MQTT.ack.1.1 2\r\nno\r\nLMSG down.cmd reply.1 2\r\nhi\r\nLMSG no.x 1\r\nx\r\nLMSG work | q 1\r\nw\r\n",
             )
             .await
             .unwrap();

@@ -1325,3 +1325,37 @@ async fn by_default_a_full_disk_does_not_stop_publishers() {
     let (answers, _) = publish_on_a_full_disk(false).await;
     assert_eq!(answers, [PUBACK, 0x50, PUBACK, PUBACK].map(Some));
 }
+
+#[tokio::test]
+async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_always() {
+    let mqtt = Mqtt::new(
+        Broker::new(BrokerConfig::default()),
+        None,
+        Duration::from_secs(1),
+        None,
+        Authenticator::open(),
+    );
+    let answer = |payload: &'static [u8]| {
+        Outbound::for_test(Message {
+            subject: Bytes::from_static(b"$MQTT.ack.1.1"),
+            reply: None,
+            headers: None,
+            payload: Bytes::from_static(payload),
+        })
+    };
+    let mut session = mqtt.new_session("dev".into(), false);
+    session.ack_prefix = Bytes::from_static(b"$MQTT.ack.1.");
+    let full = br#"{"error":{"code":503,"err_code":10077},"seq":0}"#;
+
+    for (sync_always, payload, stays, refused) in [
+        (true, jetstream::NOT_STORED, false, false),
+        (false, jetstream::NOT_STORED, true, true),
+        // A stream that is full refuses the message for good: trying again would not help
+        (true, &full[..], true, true),
+        (true, b"{\"seq\":1}", true, false),
+    ] {
+        let result = session.stored(&answer(payload), sync_always);
+        assert_eq!(result.is_ok(), stays, "{result:?}");
+        assert_eq!(session.refused, refused);
+    }
+}

@@ -175,6 +175,10 @@ impl ConsumerCmd {
                     },
                 });
                 match filters.as_slice() {
+                    // It needs a filter to start with the last message of each subject
+                    [] if matches!(deliver, Deliver::LastPerSubject) => {
+                        config["filter_subject"] = json!(">")
+                    }
                     [] => {}
                     [one] => config["filter_subject"] = json!(one),
                     many => config["filter_subjects"] = json!(many),
