@@ -424,6 +424,17 @@ impl ClientHandle {
     }
 }
 
+/// Whether JetStream stores a message
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Storing {
+    /// No stream takes it, or nobody asked for an ack
+    No,
+    /// The ack is on its way
+    Acked,
+    /// JetStream has no room for it: it is behind, or has stopped
+    Refused,
+}
+
 /// What a publisher's connection waits on after a read, before it reads
 /// again
 pub(crate) enum Blocked {
@@ -924,7 +935,7 @@ impl Broker {
         qos: u8,
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
-    ) -> bool {
+    ) -> Storing {
         self.publish_in(
             self.home(),
             msg,
@@ -991,12 +1002,12 @@ impl Broker {
         store_ack: Option<Bytes>,
         mut blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
-    ) -> bool {
+    ) -> Storing {
         self.map_domain(account, &mut msg);
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
-        let mut acked = false;
+        let mut storing = Storing::No;
         if let Some(js) = self.jetstream.get() {
             if self.accounts.has_jetstream(account) {
                 if js.claims(&msg.subject) {
@@ -1005,7 +1016,11 @@ impl Broker {
                     if wants_ack {
                         stored.reply = store_ack;
                     }
-                    acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
+                    if !js.submit(stored) {
+                        storing = Storing::Refused;
+                    } else if wants_ack && stored_ack_expected(&msg.subject) {
+                        storing = Storing::Acked;
+                    }
                     claimed = true;
                     if let (Some(blocked), Some(queued)) = (blocked.as_mut(), js.backlog()) {
                         if !blocked.iter().any(|b| matches!(b, Blocked::Storing(_))) {
@@ -1044,7 +1059,7 @@ impl Broker {
                 self.send_no_responders(account, reply, from);
             }
         }
-        acked
+        storing
     }
 
     /// Delivers a message published in `account` to the accounts that

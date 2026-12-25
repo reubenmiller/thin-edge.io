@@ -50,6 +50,7 @@ use crate::server::ClientHandle;
 use crate::server::DeliveryLog;
 use crate::server::Outbound;
 use crate::server::ReadSize;
+use crate::server::Storing;
 use crate::server::Subscription;
 use bytes::BufMut;
 use bytes::Bytes;
@@ -1370,6 +1371,14 @@ impl Mqtt {
                 &mut out,
             )
             .await;
+        if matches!(result, Err(MqttError::NotStored)) {
+            // The client sends these again: they are no duplicates then
+            for ack in session.acks.iter().filter(|ack| !ack.ready) {
+                if ack.reply == Reply::PubRec {
+                    session.incoming_qos2.remove(&ack.pid);
+                }
+            }
+        }
         // Held for subscribers when a later packet ended the connection
         if !session.blocked.is_empty() {
             tokio::spawn(wait_for_room(std::mem::take(&mut session.blocked)));
@@ -2018,19 +2027,24 @@ impl Mqtt {
             self.log_message(&publish, session);
         }
         // Acknowledged once a stream has stored it, if one does.
-        let waits = allowed
-            && first
-            && self.route(
+        let storing = match allowed && first {
+            true => self.route(
                 &publish,
                 subject,
                 reply,
                 from,
                 Some(ack_subject),
                 Some(&mut session.blocked),
-            );
-        if self.sync_always && self.log_refusals() != refusals {
-            return Err(MqttError::NotStored);
+            ),
+            false => Storing::No,
+        };
+        if storing == Storing::Refused {
+            code = reason::QUOTA_EXCEEDED;
         }
+        // MQTT 3.1.1 cannot be told that JetStream has no room, but sends the
+        // message again when it is back
+        let not_stored = (storing == Storing::Refused && !v5)
+            || (self.sync_always && self.log_refusals() != refusals);
         // The first one of a duplicate may not have been acknowledged because
         // it could not be stored
         let journaled = self.log_writes() != writes || !first;
@@ -2044,10 +2058,13 @@ impl Mqtt {
                 Reply::PubRec
             },
             reason: code,
-            ready: !waits,
+            ready: storing != Storing::Acked && !not_stored,
             journaled,
         });
-        Ok(())
+        match not_stored {
+            true => Err(MqttError::NotStored),
+            false => Ok(()),
+        }
     }
 
     /// Records a message received from a client, if received messages are recorded
@@ -2080,7 +2097,7 @@ impl Mqtt {
         from: u64,
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
-    ) -> bool {
+    ) -> Storing {
         let none = Properties::default();
         let props = publish.props.as_deref().unwrap_or(&none);
         let now_ms = meta::now_ms();

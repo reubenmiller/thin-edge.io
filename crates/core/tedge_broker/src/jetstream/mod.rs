@@ -668,10 +668,19 @@ impl Engine {
 
     fn publish(&mut self, msg: Message) {
         let matched = self.subjects.read().unwrap().matches(&msg.subject);
-        let Some(name) = matched.first() else {
-            return;
-        };
-        let Some(stream) = self.streams.get_mut(name.as_str()) else {
+        let stream = matched
+            .first()
+            .and_then(|name| self.streams.get_mut(name.as_str()));
+        let Some(stream) = stream else {
+            // The stream was deleted, or changed, while the message was
+            // queued. The MQTT front end waits for an answer to each.
+            if let Some(to) = msg.reply.filter(|to| to.starts_with(INTERNAL_REPLY)) {
+                self.deferred.push(PublishReply {
+                    to,
+                    stream: None,
+                    body: Bytes::new(),
+                });
+            }
             return;
         };
         let result = stream.publish(&msg, self.router.as_ref());

@@ -1406,3 +1406,132 @@ async fn a_held_message_is_queued_once_there_is_room() {
     let took = at.elapsed();
     assert!(took < Duration::from_secs(2), "took {took:?}");
 }
+
+// ---- Streams that store the publishes of MQTT clients
+
+/// Routes the messages of JetStream, whose engine waits while `held` is locked
+struct Gate {
+    broker: Arc<Broker>,
+    held: Mutex<()>,
+}
+
+impl Router for Gate {
+    fn route(&self, to: &[u8], msg: Message) -> usize {
+        let _held = self.held.lock().unwrap();
+        self.broker.route(to, msg)
+    }
+
+    fn has_interest(&self, subject: &[u8]) -> bool {
+        Router::has_interest(&*self.broker, subject)
+    }
+}
+
+/// A broker with a stream for `s.>`
+async fn with_stream(dir: &Utf8Path) -> (Arc<Mqtt>, Arc<Gate>) {
+    let mqtt = broker(&format!("jetstream {{ store_dir: {dir} }}"), "", None);
+    let config = mqtt.broker.config.jetstream.clone().unwrap();
+    let gate = Arc::new(Gate {
+        broker: mqtt.broker.clone(),
+        held: Mutex::new(()),
+    });
+    let (js, _) = jetstream::JetStream::start(config, gate.clone()).unwrap();
+    mqtt.broker.set_jetstream(js);
+    let config = r#"{"name":"S","subjects":["s.>"],"storage":"file"}"#;
+    request(&mqtt, "STREAM.CREATE.S", config).await;
+    (mqtt, gate)
+}
+
+fn api(mqtt: &Mqtt, subject: &str, reply: &str, payload: &str) {
+    let msg = Message {
+        subject: format!("$JS.API.{subject}").into(),
+        reply: Some(reply.to_string().into()),
+        headers: None,
+        payload: payload.to_string().into(),
+    };
+    mqtt.broker.publish(msg, 999_999, false, 0);
+}
+
+async fn request(mqtt: &Arc<Mqtt>, subject: &str, payload: &str) -> serde_json::Value {
+    let mut client = Client::connect(mqtt, "request").await;
+    client.subscribe("answer", 0).await;
+    api(mqtt, subject, "answer", payload);
+    let (_, body) = client.read().await.expect("closed");
+    let answer: serde_json::Value = serde_json::from_slice(&body[8..]).unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
+    answer
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_publish_to_a_stream_that_is_being_deleted_is_answered() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let mut client = Client::connect(&mqtt, "dev").await;
+    client.publish("s/a", "stored").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        // The engine waits with the answer to the first request
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        api(&mqtt, "STREAM.DELETE.S", "nobody", "");
+        client.send(&publish("s/a", "late", 1, 2)).await;
+        client.send(&publish("elsewhere", "x", 1, 3)).await;
+        client.ping().await;
+    }
+    for pid in [2, 3] {
+        let answer = client.read_within(Duration::from_secs(5)).await;
+        assert_eq!(answer, Ok(Some((PUBACK, vec![0, pid]))));
+    }
+}
+
+/// Fills the queue of the engine, which is held up
+fn fill_queue(mqtt: &Mqtt) {
+    api(mqtt, "STREAM.NAMES", "nobody", "");
+    let js = mqtt.broker.jetstream().unwrap();
+    let ignored = Message {
+        subject: Bytes::from_static(b"$JS.FC.x"),
+        reply: None,
+        headers: None,
+        payload: Bytes::from(vec![0; 1024 * 1024]),
+    };
+    while js.submit(ignored.clone()) {}
+    let small = Message {
+        payload: Bytes::new(),
+        ..ignored
+    };
+    while js.submit(small.clone()) {}
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_publish_that_jetstream_has_no_room_for_is_not_acknowledged_as_stored() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let login = Login {
+        id: "v5",
+        v5: Some((0, 100)),
+        ..Login::default()
+    };
+    let (mut v5, _) = Client::login(&mqtt, login).await;
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        fill_queue(&mqtt);
+        let publish = packet(0x32, &[&string("s/a")[..], &[0, 1, 0], b"x"].concat());
+        v5.send(&publish).await;
+        v5.ping().await;
+        // MQTT 3.1.1 has no way to refuse it, but the client sends it again
+        // when it is back
+        v3.send(&publish_with("s/a", "x", 2, 7, false, false)).await;
+        assert_eq!(v3.read_within(Duration::from_secs(5)).await, Ok(None));
+    }
+    // Quota exceeded
+    assert_eq!(v5.read().await, Some((PUBACK, vec![0, 1, 0x97])));
+
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    v3.send(&publish_with("s/a", "x", 2, 7, false, true)).await;
+    assert_eq!(v3.read().await, Some((PUBREC, vec![0, 7])));
+    let info = request(&mqtt, "STREAM.INFO.S", "").await;
+    assert_eq!(info["state"]["messages"], 1);
+}

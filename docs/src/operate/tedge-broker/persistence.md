@@ -39,6 +39,10 @@ With storage configured (always the case with `tedge.toml`), an MQTT QoS 1 or 2 
 Acknowledgements are sent in the order of the publishes. A subscription of a persistent session
 is stored before the SUBACK is sent. A queued message is deleted once the subscriber acknowledges it.
 
+If JetStream is so far behind that it has no room for a message, the message is not acknowledged as stored:
+an MQTT 5 client gets a PUBACK (or PUBREC) with the reason code 0x97 (quota exceeded),
+and an MQTT 3.1.1 client, which cannot be told, is disconnected and sends the message again when it reconnects.
+
 A NATS client that publishes to a stream gets the same guarantee from the stream's publish acknowledgement
 (for example with `tedge nats pub --ack`).
 
