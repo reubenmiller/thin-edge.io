@@ -19,6 +19,12 @@ impl SeqSet {
         (*last >= seq).then_some(*last)
     }
 
+    /// The first sequence of the range that `seq` is in
+    pub fn run_start(&self, seq: u64) -> Option<u64> {
+        let (first, last) = self.ranges.range(..=seq).next_back()?;
+        (*last >= seq).then_some(*first)
+    }
+
     pub fn contains(&self, seq: u64) -> bool {
         self.run_end(seq).is_some()
     }
@@ -103,6 +109,10 @@ impl SeqSet {
         self.ranges
             .range(from..)
             .flat_map(move |(start, end)| (*start).max(first)..=*end)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
     }
 
     pub fn clear(&mut self) {

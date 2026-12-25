@@ -15,7 +15,9 @@
 //! - purges, recorded in `head.json` before segments are removed.
 //!
 //! Removal by limits (`max_msgs`, `max_bytes`, `max_age`) is not written
-//! down: the limits are applied again when the store is opened.
+//! down, as the limits are applied again when the store is opened. That no
+//! longer removes the same messages once others are deleted or a limit is
+//! raised, so it is written down before that.
 //!
 //! A write that fails, such as on a full disk, leaves nothing behind in the
 //! file: what it was to write stays in memory, and the next write tries again.
@@ -68,6 +70,9 @@ const READ_BLOCK: usize = 64 * 1024;
 /// leaves at most a quarter, so all of a segment's together write a third of it
 const SPARSE: u64 = 4;
 const COMPACT_MIN: u64 = 8 * 1024;
+/// Up to so many messages that the limits removed are written down one by one,
+/// and more of them as a new start of the stream, which writes a file of its own
+const MAX_LIMITED: usize = 256;
 /// More sequences than any segment holds: a damaged count could claim more
 const MAX_SEGMENT_SEQS: u64 = 1 << 20;
 
@@ -178,7 +183,8 @@ struct Segment {
     /// Timestamp of the last message, base for the next timestamp delta
     last_ts: i64,
     len: u64,
-    /// Bytes of its messages that are still stored
+    /// How many of its messages are still stored, and their bytes
+    msgs: u64,
     live: u64,
     /// Rewritten once no more than this is live, after an earlier rewrite
     compact_at: u64,
@@ -225,6 +231,9 @@ pub struct StreamStore {
     /// Those of them that the segment itself says are gone, with no need of a
     /// delete record
     skipped: SeqSet,
+    /// Messages in the oldest segments that the limits removed, which is not
+    /// written down
+    limited: SeqSet,
     msgs: u64,
     bytes: u64,
     /// First sequences of the non-active segments whose index is loaded
@@ -246,7 +255,29 @@ pub struct StreamStore {
     sync_taken: u64,
     /// Which `SyncWork`s are done, updated by whichever thread runs them
     synced: Arc<Mutex<SyncProgress>>,
+    /// The segment whose damage was logged last
+    damaged: Option<u64>,
+    watch: Watch,
 }
+
+/// The messages that the owner wants to know about when the limits remove them
+struct Watch {
+    from: u64,
+    subjects_from: u64,
+    removed: Removed,
+}
+
+/// The messages that the limits removed, of those the owner watches
+#[derive(Default)]
+pub struct Removed {
+    /// Their sequences, and their subjects if asked for
+    pub messages: Vec<(u64, Option<Bytes>)>,
+    /// There were more, which are not listed
+    pub more: bool,
+}
+
+/// More removed messages than this are not listed one by one
+const MAX_REMOVED: usize = 1024;
 
 /// `SyncWork`s are numbered as they are taken, and may complete out of order
 #[derive(Default)]
@@ -259,6 +290,8 @@ struct SyncProgress {
     /// disk refused is not on disk because a later `fsync` succeeds, but
     /// nothing better can be done than to tell, and to go on
     failed: Vec<SyncWork>,
+    /// The store is closed: another one may have files of the same names
+    closed: bool,
 }
 
 impl SyncProgress {
@@ -310,9 +343,15 @@ impl SyncWork {
         for (path, file) in &self.files {
             file.sync_data().ctx("sync", path)?;
         }
+        // Held meanwhile, so that the store is not closed in between
+        let progress = self.synced.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.closed {
+            return Ok(());
+        }
         for path in &self.remove {
             remove_file(path)?;
         }
+        drop(progress);
         if let Some(dir) = &self.dir {
             sync_dir(dir)?;
         }
@@ -325,6 +364,7 @@ impl Drop for StreamStore {
         if let Err(e) = self.flush() {
             warn!("Failed to write buffered messages on close: {e}");
         }
+        self.progress().closed = true;
     }
 }
 
@@ -357,6 +397,7 @@ impl StreamStore {
             head: purged_to,
             deleted: SeqSet::default(),
             skipped: SeqSet::default(),
+            limited: SeqSet::default(),
             msgs: 0,
             bytes: 0,
             cached: VecDeque::new(),
@@ -370,6 +411,12 @@ impl StreamStore {
             last_sync: Instant::now(),
             sync_taken: 0,
             synced: Arc::new(Mutex::new(SyncProgress::default())),
+            damaged: None,
+            watch: Watch {
+                from: u64::MAX,
+                subjects_from: u64::MAX,
+                removed: Removed::default(),
+            },
         };
 
         // From the newest to the oldest, as a delete record comes after the
@@ -396,7 +443,7 @@ impl StreamStore {
                 deletes.insert(seq);
             }
             let next_seq = first_seq + scan.entries.len() as u64;
-            let mut live = 0;
+            let (mut msgs, mut live) = (0, 0);
             for (seq, entry) in (first_seq..next_seq).zip(&scan.entries) {
                 if entry.len == 0 {
                     store.skipped.insert(seq);
@@ -404,10 +451,11 @@ impl StreamStore {
                 } else if deletes.contains(seq) {
                     store.deleted.insert(seq);
                 } else if seq >= purged_to {
-                    store.msgs += 1;
+                    msgs += 1;
                     live += u64::from(entry.len);
                 }
             }
+            store.msgs += msgs;
             store.bytes += live;
             store.last_seq = store.last_seq.max(next_seq - 1);
             let index = match is_last {
@@ -422,6 +470,7 @@ impl StreamStore {
                 next_seq,
                 last_ts: scan.last_ts,
                 len: scan.len,
+                msgs,
                 live,
                 compact_at: u64::MAX,
                 path,
@@ -464,6 +513,7 @@ impl StreamStore {
 
     /// Changes limits and sync policy, removing messages the new limits exclude
     pub fn reconfigure(&mut self, config: StoreConfig) -> Result<(), StoreError> {
+        self.record_limited()?;
         self.config = config;
         self.apply_limits(now_nanos())
     }
@@ -624,6 +674,7 @@ impl StreamStore {
             index.entries.push(entry);
         }
         segment.len += len as u64;
+        segment.msgs += 1;
         segment.live += len as u64;
         segment.next_seq = seq + 1;
         segment.last_ts = timestamp;
@@ -645,6 +696,10 @@ impl StreamStore {
     }
 
     /// Returns the message with this sequence, unless it was removed
+    ///
+    /// One that is damaged is lost: it counts as removed from then on, as it
+    /// does when the store is opened again, so that it does not keep those
+    /// after it from being read.
     pub fn get(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
         if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(seq) {
             return Ok(None);
@@ -652,6 +707,24 @@ impl StreamStore {
         let Some(i) = self.segment_of(seq) else {
             return Ok(None);
         };
+        let first_seq = self.segments[i].first_seq;
+        match self.read(i, seq) {
+            Err(e @ StoreError::Corrupt { .. }) => {
+                if self.damaged != Some(first_seq) {
+                    error!("Lost message {seq}, and maybe others of the file: {e}");
+                    self.damaged = Some(first_seq);
+                }
+                self.forget(seq)?;
+                if seq >= self.first_seq {
+                    self.skipped.insert(seq);
+                }
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn read(&mut self, i: usize, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
         let entry = self.entry(i, seq)?;
         let data = self.record_bytes(i, entry)?;
         match record::decode(&data) {
@@ -833,28 +906,33 @@ impl StreamStore {
         subject: &[u8],
     ) -> Result<Option<StoredMessage>, StoreError> {
         let mut seq = self.last_seq;
+        while let Some(msg) = self.prev_from(seq)? {
+            if msg.subject == subject {
+                return Ok(Some(msg));
+            }
+            seq = msg.seq - 1;
+        }
+        Ok(None)
+    }
+
+    /// Returns the last stored message with a sequence of at most `seq`
+    pub fn prev_from(&mut self, seq: u64) -> Result<Option<StoredMessage>, StoreError> {
+        let mut seq = seq.min(self.last_seq);
         while seq >= self.first_seq && seq > 0 {
             if self.segment_of(seq).is_none() {
                 // Skip to the last message of an earlier segment, if any.
                 let i = self.segments.partition_point(|s| s.first_seq <= seq);
-                match self.segments[..i]
-                    .iter()
-                    .rev()
-                    .find(|s| s.next_seq > s.first_seq)
-                {
-                    Some(segment) => {
-                        seq = segment.next_seq - 1;
-                        continue;
-                    }
+                let earlier = self.segments[..i].iter().rev();
+                match earlier.into_iter().find(|s| s.next_seq > s.first_seq) {
+                    Some(segment) => seq = segment.next_seq - 1,
                     None => break,
                 }
+                continue;
             }
             if let Some(msg) = self.get(seq)? {
-                if msg.subject == subject {
-                    return Ok(Some(msg));
-                }
+                return Ok(Some(msg));
             }
-            seq -= 1;
+            seq = self.deleted.run_start(seq).unwrap_or(seq).saturating_sub(1);
         }
         Ok(None)
     }
@@ -869,6 +947,7 @@ impl StreamStore {
             return Ok(false);
         }
         self.roll_if_needed(self.last_seq + 1)?;
+        self.record_limited()?;
         self.write_delete(seq);
         self.forget(seq)?;
         self.after_write()?;
@@ -877,6 +956,23 @@ impl StreamStore {
             self.tidy_segment(i);
         }
         Ok(true)
+    }
+
+    /// Writes down which messages the limits removed, as they would come back
+    /// if the limits had room for them when the store is opened
+    fn record_limited(&mut self) -> Result<(), StoreError> {
+        if self.limited.is_empty() {
+            return Ok(());
+        }
+        let limited: Vec<u64> = self.limited.iter_from(0).take(MAX_LIMITED + 1).collect();
+        if limited.len() > MAX_LIMITED || self.segments.is_empty() {
+            return self.write_head(self.first_seq);
+        }
+        for seq in limited {
+            self.write_delete(seq);
+        }
+        self.limited.clear();
+        Ok(())
     }
 
     /// Buffers a delete record in the active segment
@@ -964,6 +1060,7 @@ impl StreamStore {
         let path = self.dir.join(HEAD_FILE);
         write_atomically(&path, &json).ctx("write", &path)?;
         self.head = first_seq;
+        self.limited.clear();
         Ok(())
     }
 
@@ -1042,6 +1139,7 @@ impl StreamStore {
             next_seq,
             last_ts: 0,
             len: 0,
+            msgs: 0,
             live: 0,
             compact_at: u64::MAX,
             path,
@@ -1149,12 +1247,53 @@ impl StreamStore {
             return Ok(());
         }
         let seq = self.first_seq;
+        if seq >= self.watch.from {
+            self.note_removed(seq)?;
+            if self.first_seq != seq {
+                // Damaged, and gone already
+                return Ok(());
+            }
+        }
         if let Some(i) = self.segment_of(seq) {
             self.uncount(i, seq)?;
+            if seq >= self.head {
+                self.limited.insert(seq);
+            }
         }
         self.first_seq += 1;
         self.skip_dead_front();
         Ok(())
+    }
+
+    fn note_removed(&mut self, seq: u64) -> Result<(), StoreError> {
+        if self.watch.removed.messages.len() >= MAX_REMOVED {
+            self.watch.removed.more = true;
+        }
+        if self.watch.removed.more {
+            return Ok(());
+        }
+        let subject = if seq >= self.watch.subjects_from {
+            // A copy, as the block it was read into is much larger
+            let msg = self.get(seq)?;
+            msg.map(|m| Bytes::copy_from_slice(&m.subject))
+        } else {
+            None
+        };
+        self.watch.removed.messages.push((seq, subject));
+        Ok(())
+    }
+
+    /// Notes the messages from `from` on that the limits remove, for
+    /// [`Self::take_removed`]; those from `subjects_from` on with their
+    /// subjects, which takes reading them
+    pub fn watch_removals(&mut self, from: u64, subjects_from: u64) {
+        self.watch.from = from;
+        self.watch.subjects_from = subjects_from;
+    }
+
+    /// The messages noted since the last call
+    pub fn take_removed(&mut self) -> Removed {
+        std::mem::take(&mut self.watch.removed)
     }
 
     /// Takes a message out of the counts and marks it deleted
@@ -1185,7 +1324,9 @@ impl StreamStore {
         };
         self.msgs = self.msgs.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(len);
-        self.segments[i].live = self.segments[i].live.saturating_sub(len);
+        let segment = &mut self.segments[i];
+        segment.msgs = segment.msgs.saturating_sub(1);
+        segment.live = segment.live.saturating_sub(len);
         Ok(())
     }
 
@@ -1200,9 +1341,10 @@ impl StreamStore {
             return false;
         }
         let from = segment.first_seq.max(self.first_seq);
-        let last = segment.next_seq - 1;
         let held = segment.next_seq.saturating_sub(from);
-        let dead = self.deleted.count(from, last);
+        // Not counted in `deleted`, which may have as many ranges as the
+        // segment has messages
+        let dead = held.saturating_sub(segment.msgs);
         if i > 0 && dead == held {
             if let Err(e) = self.open_writer() {
                 debug!("Keeping an empty segment for now: {e}");
@@ -1400,6 +1542,7 @@ impl StreamStore {
             // A removal undone by a power cut is harmless: the limits that
             // removed the segment are applied again on open.
             self.dir_dirty = true;
+            self.limited.remove_range(0, segment.next_seq - 1);
         }
         Ok(())
     }
