@@ -13,7 +13,7 @@ What clients can expect from `tedge-broker` compared with
 | Reference nats-server | behaviour is tested against nats-server **2.15.3**, and weekly against the latest release |
 | MQTT | **5.0** (protocol level 5), **3.1.1** (level 4) and **3.1** (level 3), on the same listeners and sessions |
 | Reference MQTT broker | mosquitto from Ubuntu 24.04 (2.0.x) for MQTT 3.1.1 and MQTT 5 behaviour (nats-server has no MQTT 5); nats-server for the MQTT/NATS mapping |
-| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); keys that are not read are logged and ignored, except those that restrict what clients may do (such as `auth_callout`, or a misspelled key in `authorization`, `permissions` or `tls`): with one of these the broker does not start. `include` and `$VARIABLES` are refused too; `max_payload`, `max_pending` and `max_connections` take units (`64K`, `16MB`) |
+| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); the case of keys does not matter; keys that are not read are logged and ignored, except those that restrict what clients may do (such as `auth_callout`, or a misspelled key in `authorization`, `permissions` or `tls`): with one of these the broker does not start. `include` and `$VARIABLES` are refused too; `max_payload`, `max_pending` and `max_connections` take units (`64K`, `16MB`) |
 | Clients | tested with the official clients: nats.go (and so the `nats` CLI), Eclipse Paho Go (MQTT 3.1.1) and Eclipse paho.golang (MQTT 5); other official NATS clients choose the same API variants from the reported server version |
 
 The server version tells client libraries which API variants they can use, so

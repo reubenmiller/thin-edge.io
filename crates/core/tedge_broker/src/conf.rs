@@ -5,6 +5,9 @@
 //! `[]` lists, quoted or bare strings, and `#` or `//` comments. Includes and
 //! variables are not supported, and refused: without them, the configuration
 //! would not mean what it says.
+//!
+//! As for nats-server, `Authorization` is the key `authorization`: keys are
+//! returned in lower case, but for the names of accounts.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -53,8 +56,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<(String, Value)>, SyntaxError> {
         line: 1,
         depth: 0,
     };
-    let entries = parser.entries(None)?;
-    Ok(entries)
+    parser.entries(None, false)
 }
 
 /// Deepest nesting of blocks and lists; real configurations use a handful,
@@ -122,8 +124,13 @@ impl Parser {
         }
     }
 
-    /// Entries up to `close` (or the end of the input at the top level)
-    fn entries(&mut self, close: Option<char>) -> Result<Vec<(String, Value)>, SyntaxError> {
+    /// Entries up to `close` (or the end of the input at the top level), whose
+    /// keys are put in lower case unless they are `names`
+    fn entries(
+        &mut self,
+        close: Option<char>,
+        names: bool,
+    ) -> Result<Vec<(String, Value)>, SyntaxError> {
         let mut entries = Vec::new();
         loop {
             self.skip(true);
@@ -137,9 +144,12 @@ impl Parser {
                 Some('}' | ']') => return Err(SyntaxError::UnbalancedBraces),
                 Some(_) => {
                     let line = self.line;
-                    let key = self.key()?;
-                    if key == "include" {
+                    let mut key = self.key()?;
+                    if key.eq_ignore_ascii_case("include") {
                         return Err(SyntaxError::Include { line });
+                    }
+                    if !names {
+                        key.make_ascii_lowercase();
                     }
                     self.skip(false);
                     if matches!(self.peek(), Some(':' | '=')) {
@@ -179,8 +189,9 @@ impl Parser {
             Some('{' | '[') if self.depth >= MAX_DEPTH => Err(self.error("nested too deeply")),
             Some('{') => {
                 self.bump();
+                let names = self.depth == 0 && matches!(key, "accounts" | "resolver_preload");
                 self.depth += 1;
-                let entries = self.entries(Some('}'))?;
+                let entries = self.entries(Some('}'), names)?;
                 self.depth -= 1;
                 Ok(Value::Map(entries, line))
             }

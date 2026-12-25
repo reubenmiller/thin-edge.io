@@ -89,6 +89,22 @@ func TestAuth_BcryptToken(t *testing.T) {
 	roundTrip(t, mustNATS(t, b, nats.Token("t0ken")), uniq("tok"))
 }
 
+// Keys of the configuration file are read whatever their case, but not names.
+func TestAuth_ConfigurationKeysInAnyCase(t *testing.T) {
+	requireTier(t, "auth")
+	b := startBroker(t, `
+Accounts {
+  Acme { USERS: [{User: Alice, Password: Secret, Permissions: {Subscribe: {Deny: "Private"}}}] }
+}
+`, "")
+	if _, err := tryNATS(b, nats.UserInfo("alice", "Secret")); !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("user name in another case: got %v", err)
+	}
+	nc := mustNATS(t, b, nats.UserInfo("Alice", "Secret"))
+	expectSubscribeViolation(t, nc, "Private")
+	roundTrip(t, nc, "private")
+}
+
 func newUserKey(t *testing.T) (nkeys.KeyPair, string) {
 	t.Helper()
 	kp, err := nkeys.CreateUser()
