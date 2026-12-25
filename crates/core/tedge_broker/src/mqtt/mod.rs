@@ -1060,7 +1060,8 @@ impl Mqtt {
     }
 
     /// Serves another listener, with its own TLS and authentication, sharing
-    /// the sessions and retained messages of the main listener
+    /// the sessions and retained messages of the main listener. Its clients may
+    /// not administrate the broker, see [Authenticator::for_extra_listener]
     pub async fn serve_external(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1068,6 +1069,7 @@ impl Mqtt {
         auth: Authenticator,
         shutdown: CancellationToken,
     ) {
+        let auth = auth.for_extra_listener();
         self.serve_listener(listener, Arc::new(Security { tls, auth }), false, shutdown)
             .await
     }

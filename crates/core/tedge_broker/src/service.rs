@@ -412,9 +412,10 @@ impl RunningBroker {
         let what = "external MQTT clients (mqtt.external.*)";
         let tls = external.tls.as_ref().map(security::Tls::load).transpose();
         let tls = tls.with_context(|| format!("Invalid TLS configuration for {what}"))?;
-        let accounts = auth::account::Accounts::new(&self.broker.config)?;
+        let accounts = self.broker.auth().accounts();
         let scope = security::Scope::MqttOwn;
-        let auth = security::Authenticator::new(None, None, false, &accounts, scope)?;
+        let auth =
+            security::Authenticator::new(external.auth.as_ref(), None, false, accounts, scope)?;
         let (mqtt, shutdown) = (mqtt.clone(), self.shutdown.clone());
         tasks.push(tokio::spawn(async move {
             let mut wait = *INTERFACE_RETRY.start();
@@ -1392,6 +1393,90 @@ mod tests {
             .await
             .expect("the listener is opened");
         broker.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clients_of_a_late_external_listener_may_not_administrate_the_broker() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let state = tempfile::tempdir().unwrap();
+        let (early, late, nats) = (free_port(), free_port(), free_port());
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {nats}\n\
+             broker.state.path = \"{}\"\n\
+             broker.stream.enable = true\n\
+             mqtt.bind.port = {}\n\
+             mqtt.external.bind.address = \"127.0.0.1\"\n\
+             mqtt.external.bind.port = {early}\n",
+            state.path().display(),
+            free_port(),
+        ));
+        let mut broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], late));
+        let listener = config::ExternalMqttConfig {
+            listen: address,
+            tls: None,
+            auth: None,
+        };
+        broker
+            .serve_external_later(listener, move || Some(address))
+            .unwrap();
+        let mut codes = Vec::new();
+        for port in [early, late] {
+            let mut client = loop {
+                match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                }
+            };
+            // CONNECT with MQTT 5, a clean start and the client id c
+            client
+                .write_all(b"\x10\x0e\x00\x04MQTT\x05\x02\x00\x3c\x00\x00\x01c")
+                .await
+                .unwrap();
+            let mut head = [0; 2];
+            client.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x20);
+            client
+                .read_exact(&mut vec![0; usize::from(head[1])])
+                .await
+                .unwrap();
+            // PUBLISH with QoS 1, the packet id 7 and the response topic r
+            let topic = b"$JS/API/STREAM/DELETE/TEDGE";
+            let mut body = vec![0, topic.len() as u8];
+            body.extend_from_slice(topic);
+            body.extend_from_slice(&[0, 7, 4, 0x08, 0, 1, b'r']);
+            let mut packet = vec![0x32, body.len() as u8];
+            packet.extend(body);
+            client.write_all(&packet).await.unwrap();
+            client.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 0x40);
+            let mut ack = vec![0; usize::from(head[1])];
+            client.read_exact(&mut ack).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut nats = crate::client::Client::connect(&crate::client::ClientOptions {
+                url: format!("nats://127.0.0.1:{nats}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let info = nats
+                .request(
+                    "$JS.API.STREAM.INFO.TEDGE",
+                    None,
+                    b"",
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let exists = !String::from_utf8_lossy(&info.payload).contains("stream not found");
+            codes.push((ack.get(2).copied().unwrap_or(0), exists));
+        }
+        broker.stop().await.unwrap();
+        // 0x87: not authorized
+        assert_eq!(codes, [(0x87, true), (0x87, true)]);
     }
 
     #[tokio::test]
