@@ -1347,6 +1347,14 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
     };
     let mut session = mqtt.new_session("dev".into(), false);
     session.ack_prefix = Bytes::from_static(b"$MQTT.ack.1.");
+    session.acks.push_back(PendingAck {
+        n: 1,
+        pid: 1,
+        reply: Reply::PubAck,
+        reason: reason::SUCCESS,
+        waits_for: None,
+        journaled: false,
+    });
     let full = br#"{"error":{"code":503,"err_code":10077},"seq":0}"#;
 
     for (sync_always, payload, stays, refused) in [
@@ -1356,9 +1364,40 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
         (true, &full[..], true, true),
         (true, b"{\"seq\":1}", true, false),
     ] {
+        session.acks[0].waits_for = Some(1);
         let result = session.stored(&answer(payload), sync_always);
         assert_eq!(result.is_ok(), stays, "{result:?}");
         assert_eq!(session.refused, refused);
+    }
+}
+
+#[tokio::test]
+async fn only_the_publish_that_a_stream_could_not_write_is_forgotten() {
+    let mqtt = broker("", "", None);
+    for (level, sync_always, left) in [
+        (MQTT_5, false, vec![7]),
+        (MQTT_5, true, vec![7]),
+        (codec::MQTT_3_1_1, true, vec![7]),
+        // It is acknowledged anyway, so it stays a duplicate
+        (codec::MQTT_3_1_1, false, vec![7, 8]),
+    ] {
+        let mut session = mqtt.new_session("dev".into(), true);
+        session.level = level;
+        session.incoming_qos2.extend([7, 8]);
+        session.unanswered.extend([(1, 7), (2, 8)]);
+        let answer = Message {
+            subject: [&session.ack_prefix[..], b"2"].concat().into(),
+            reply: None,
+            headers: None,
+            payload: Bytes::from_static(jetstream::NOT_STORED),
+        };
+        // It comes when the client has reconnected: no reason to disconnect it
+        let result = session.stored(&Outbound::for_test(answer), sync_always);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(session.unanswered, [(1, 7)]);
+        let mut pids: Vec<u16> = session.incoming_qos2.iter().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, left);
     }
 }
 
@@ -1536,6 +1575,163 @@ async fn a_publish_that_jetstream_has_no_room_for_is_not_acknowledged_as_stored(
     assert_eq!(v3.read().await, Some((PUBREC, vec![0, 7])));
     let info = request(&mqtt, "STREAM.INFO.S", "").await;
     assert_eq!(info["state"]["messages"], 1);
+}
+
+/// A QoS 2 PUBLISH of an MQTT 5 client
+fn publish5(topic: &str, payload: &str, pid: u8, dup: bool) -> Vec<u8> {
+    let first = if dup { 0x3c } else { 0x34 };
+    let body = [&string(topic)[..], &[0, pid, 0], payload.as_bytes()].concat();
+    packet(first, &body)
+}
+
+async fn stored_in_stream(mqtt: &Arc<Mqtt>) -> u64 {
+    let info = request(mqtt, "STREAM.INFO.S", "").await;
+    info["state"]["messages"].as_u64().unwrap()
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_refused_qos_2_publish_is_stored_when_the_client_is_back_before_its_answer() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let login = || Login {
+        id: "v5",
+        persistent: true,
+        v5: Some((1000, 100)),
+        ..Login::default()
+    };
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    {
+        let _held = gate.held.lock().unwrap();
+        fill_queue(&mqtt);
+        v5.send(&publish5("s/a", "x", 7, false)).await;
+        // The PUBREC waits until JetStream has caught up
+        assert!(v5.read_within(Duration::from_millis(200)).await.is_err());
+        v5.vanish().await;
+    }
+    let (mut v5, present) = Client::login(&mqtt, login()).await;
+    assert!(present);
+    v5.send(&publish5("s/a", "x", 7, true)).await;
+    assert_eq!(v5.read().await, Some((PUBREC, vec![0, 7])));
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn the_answer_of_a_stream_reaches_a_client_that_reconnected_meanwhile() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let config = r#"{"name":"S","subjects":["s.>"],"storage":"file","max_msgs":1,"discard":"new"}"#;
+    request(&mqtt, "STREAM.UPDATE.S", config).await;
+    let login = || Login {
+        id: "v5",
+        persistent: true,
+        v5: Some((1000, 100)),
+        ..Login::default()
+    };
+    // While the engine is held up, both clients come back, and send again
+    // what they have no answer for
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v5.send(&publish5("s/a", "stored", 1, false)).await;
+        v5.send(&publish5("s/a", "refused", 2, false)).await;
+        v5.ping().await;
+        v5.vanish().await;
+        v5 = Client::login(&mqtt, login()).await.0;
+        for _ in 0..2 {
+            v5.send(&publish5("s/a", "stored", 1, true)).await;
+            v5.send(&publish5("s/a", "refused", 2, true)).await;
+        }
+        v5.ping().await;
+        assert!(v5.read_within(Duration::from_millis(200)).await.is_err());
+    }
+    // Quota exceeded for the second
+    let answers = [(PUBREC, vec![0, 1]), (PUBREC, vec![0, 2, 0x97])];
+    assert_eq!(v5.packets().await, answers);
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+
+    // Also when the answer comes while the client is away
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v5.send(&publish5("s/a", "refused", 3, false)).await;
+        v5.ping().await;
+        v5.vanish().await;
+    }
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    v5.send(&publish5("s/a", "refused", 3, true)).await;
+    assert_eq!(v5.read().await, Some((PUBREC, vec![0, 3, 0x97])));
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn what_was_accepted_before_a_refused_publish_is_stored_once() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let mut live = Client::connect(&mqtt, "live").await;
+    live.subscribe("s/#", 2).await;
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        for pid in 1..=5 {
+            v3.send(&publish("s/a", &format!("m{pid}"), 2, pid)).await;
+        }
+        v3.ping().await;
+        fill_queue(&mqtt);
+        v3.send(&publish("s/a", "m6", 2, 6)).await;
+        assert_eq!(v3.read_within(Duration::from_secs(5)).await, Ok(None));
+    }
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    for pid in 1..=6 {
+        let again = publish_with("s/a", &format!("m{pid}"), 2, pid, false, true);
+        v3.send(&again).await;
+        assert_eq!(v3.read().await, Some((PUBREC, vec![0, pid as u8])));
+    }
+    assert_eq!(stored_in_stream(&mqtt).await, 6);
+    let mut got = live.payloads().await;
+    // Only the refused one was sent to subscribers before
+    got.sort();
+    assert_eq!(got, ["m1", "m2", "m3", "m4", "m5", "m6", "m6"]);
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_clean_stop_waits_for_the_answers_of_streams() {
+    for answered in [true, false] {
+        let (_guard, dir) = temp();
+        let (mqtt, gate) = with_stream(&dir).await;
+        let mut v3 = Client::resume(&mqtt, "v3").await;
+        let held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v3.send(&publish("s/a", "x", 2, 7)).await;
+        v3.ping().await;
+        let stop = mqtt.shutdown();
+        match answered {
+            true => {
+                tokio::pin!(stop);
+                let early = timeout(Duration::from_millis(200), &mut stop).await;
+                assert!(early.is_err());
+                drop(held);
+                stop.await;
+            }
+            false => {
+                stop.await;
+                drop(held);
+            }
+        }
+        // Without an answer, the client has to send the message again
+        let expected = if answered { vec![7] } else { Vec::new() };
+        let saved = mqtt.snapshot(true).sessions.remove(0).exchanges;
+        assert_eq!(saved.map_or(Vec::new(), |e| e.incoming), expected);
+    }
 }
 
 #[tokio::test]

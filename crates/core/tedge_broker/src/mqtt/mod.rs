@@ -247,8 +247,12 @@ struct Session {
     /// Messages at the front of `rx` that were routed before the user of this
     /// connection was known, who may not be allowed to receive them
     unchecked: usize,
-    /// QoS 2 publishes received and not yet released, to drop duplicates
+    /// QoS 2 publishes received and not yet released, to drop duplicates.
+    /// Not those that were refused: the client may send them again
     incoming_qos2: HashSet<u16>,
+    /// Those of them that a stream is still to answer, by the number that the
+    /// answer comes with. It may come after the client reconnected.
+    unanswered: VecDeque<(u64, u16)>,
     next_pid: u16,
     /// Holds the messages owed to a persistent session
     journal: Option<Arc<Journal>>,
@@ -256,8 +260,10 @@ struct Session {
     /// each publish is stored
     acks: VecDeque<PendingAck>,
     next_ack: u64,
-    /// `$MQTT.ack.<id>.`: JetStream sends store acks for this connection here
+    /// `$MQTT.ack.<id>.`: JetStream sends store acks for the session here
     ack_prefix: Bytes,
+    ack_sub: Arc<Subscription>,
+    store_acks: mpsc::Receiver<Outbound>,
     /// A stream refused the last publish, which was logged
     refused: bool,
     /// Filters refused on this connection because the broker, unlike others,
@@ -303,8 +309,8 @@ struct PendingAck {
     pid: u16,
     reply: Reply,
     reason: u8,
-    /// No stream stores the message, or one has
-    ready: bool,
+    /// The store ack it waits for, if a stream stores the message
+    waits_for: Option<u64>,
     /// Routing it added journal records, which must be committed first
     journaled: bool,
 }
@@ -846,6 +852,13 @@ impl Mqtt {
     fn new_session(&self, client_id: String, persistent: bool) -> Session {
         let journal = self.journal.clone().filter(|_| persistent);
         let (tx, rx) = mpsc::channel(self.session_queue);
+        // JetStream acks the client's publishes on stream subjects to this
+        let (ack_tx, store_acks) = mpsc::channel(STORE_ACK_QUEUE);
+        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
+        let ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
+        let ack_subject = Bytes::from([&ack_prefix[..], b"*"].concat());
+        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
+        self.broker.add_subscription(&ack_sub);
         Session {
             client_id,
             level: codec::MQTT_3_1_1,
@@ -870,11 +883,14 @@ impl Mqtt {
             received: 0,
             unchecked: 0,
             incoming_qos2: HashSet::new(),
+            unanswered: VecDeque::new(),
             next_pid: 0,
             journal,
             acks: VecDeque::new(),
             next_ack: 0,
-            ack_prefix: Bytes::new(),
+            ack_prefix,
+            ack_sub,
+            store_acks,
             refused: false,
             refused_filters: 0,
             save_now: false,
@@ -1015,13 +1031,16 @@ impl Mqtt {
         self.stopping.cancel();
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         while Instant::now() < deadline {
-            let online = self
+            let busy = self
                 .sessions
                 .lock()
                 .unwrap()
-                .values()
-                .any(|slot| matches!(slot, Slot::Online { .. }));
-            if !online {
+                .values_mut()
+                .any(|slot| match slot {
+                    Slot::Online { .. } => true,
+                    Slot::Offline(session) => session.settle(self.sync_always),
+                });
+            if !busy {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1361,14 +1380,8 @@ impl Mqtt {
         let mut out = BytesMut::new();
         codec::encode_connack(&mut out, level, present, reason::SUCCESS, &props);
 
-        // JetStream acks the client's publishes on stream subjects to this connection.
-        let (ack_tx, mut ack_rx) = mpsc::channel(STORE_ACK_QUEUE);
-        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
-        session.ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
         session.acks.clear();
-        let ack_subject = Bytes::from([&session.ack_prefix[..], b"*"].concat());
-        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
-        self.broker.add_subscription(&ack_sub);
+        session.settle(self.sync_always);
 
         let mut waiting = self.held_up.lock().unwrap().remove(&connect.client_id);
         let result = self
@@ -1377,21 +1390,12 @@ impl Mqtt {
                 &mut waiting,
                 keep_alive,
                 &kick,
-                &mut ack_rx,
                 &mut reader,
                 &mut writer,
                 rbuf,
                 &mut out,
             )
             .await;
-        if matches!(result, Err(MqttError::NotStored)) {
-            // The client sends these again: they are no duplicates then
-            for ack in session.acks.iter().filter(|ack| !ack.ready) {
-                if ack.reply == Reply::PubRec {
-                    session.incoming_qos2.remove(&ack.pid);
-                }
-            }
-        }
         // Held for subscribers when a later packet ended the connection
         if !session.blocked.is_empty() {
             let blocked = std::mem::take(&mut session.blocked);
@@ -1403,7 +1407,6 @@ impl Mqtt {
             held_up.retain(|_, waiting| !waiting.is_finished());
             held_up.insert(connect.client_id.clone(), waiting);
         }
-        self.broker.remove_subscription(&ack_sub);
         match &result {
             Err(MqttError::Codec(CodecError::TooLarge(size))) => warn!(
                 "Disconnecting MQTT client {id:?}: it sent a packet of {size} bytes, more than the {} allowed",
@@ -1596,7 +1599,6 @@ impl Mqtt {
         waiting: &mut Option<JoinHandle<()>>,
         keep_alive: u16,
         kick: &CancellationToken,
-        store_acks: &mut mpsc::Receiver<Outbound>,
         reader: &mut R,
         writer: &mut W,
         mut rbuf: BytesMut,
@@ -1804,9 +1806,9 @@ impl Mqtt {
                     }
                     session.committed_below = committing_below;
                 }
-                Some(ack) = store_acks.recv() => {
+                Some(ack) = session.store_acks.recv() => {
                     session.stored(&ack, self.sync_always)?;
-                    while let Ok(ack) = store_acks.try_recv() {
+                    while let Ok(ack) = session.store_acks.try_recv() {
                         session.stored(&ack, self.sync_always)?;
                     }
                 }
@@ -2033,7 +2035,7 @@ impl Mqtt {
             return Ok(());
         }
         // QoS 2 is routed once; a resent duplicate is only acknowledged.
-        let first = publish.qos == 1 || session.incoming_qos2.insert(publish.pid);
+        let first = publish.qos == 1 || !session.incoming_qos2.contains(&publish.pid);
         let writes = self.log_writes();
         let refusals = self.log_refusals();
         let n = session.next_ack;
@@ -2075,6 +2077,26 @@ impl Mqtt {
         // it could not be stored
         let journaled = self.log_writes() != writes || !first;
         session.commit_now |= journaled;
+        if not_stored {
+            return Err(MqttError::NotStored);
+        }
+        let mut waits_for = (storing == Storing::Acked).then_some(n);
+        if !first {
+            // A stream may still have to answer the first one
+            let mut unanswered = session.unanswered.iter().rev();
+            waits_for = unanswered
+                .find(|(_, pid)| *pid == publish.pid)
+                .map(|(n, _)| *n);
+            // One answer is enough on the same connection
+            if waits_for.is_some() && session.acks.iter().any(|a| a.waits_for == waits_for) {
+                return Ok(());
+            }
+        } else if publish.qos == 2 && allowed && storing != Storing::Refused {
+            session.incoming_qos2.insert(publish.pid);
+            session
+                .unanswered
+                .extend(waits_for.map(|n| (n, publish.pid)));
+        }
         session.acks.push_back(PendingAck {
             n,
             pid: publish.pid,
@@ -2084,13 +2106,10 @@ impl Mqtt {
                 Reply::PubRec
             },
             reason: code,
-            ready: storing != Storing::Acked && !not_stored,
+            waits_for,
             journaled,
         });
-        match not_stored {
-            true => Err(MqttError::NotStored),
-            false => Ok(()),
-        }
+        Ok(())
     }
 
     /// Records a message received from a client, if received messages are recorded
@@ -2440,6 +2459,7 @@ impl Session {
     /// Ends the session: removes its subscriptions and what it was owed
     fn discard(mut self, broker: &Broker) {
         self.remove_subscriptions(broker);
+        broker.remove_subscription(&self.ack_sub);
         self.rx.close();
         while let Ok(out) = self.rx.try_recv() {
             self.forget(out.seq);
@@ -2467,9 +2487,15 @@ impl Session {
     fn exchanges(&self) -> Option<Exchanges> {
         let mut inflight: Vec<_> = self.inflight.iter().collect();
         inflight.sort_by_key(|(_, m)| m.n);
+        // Whether these are stored will not be known after a restart
+        let unanswered: HashSet<u16> = self.unanswered.iter().map(|(_, pid)| *pid).collect();
         let exchanges = Exchanges {
             last_pid: self.next_pid,
-            incoming: self.incoming_qos2.iter().copied().collect(),
+            incoming: self
+                .incoming_qos2
+                .difference(&unanswered)
+                .copied()
+                .collect(),
             outgoing: inflight
                 .into_iter()
                 .map(|(pid, m)| SavedInflight {
@@ -2708,6 +2734,16 @@ impl Session {
         None
     }
 
+    /// Takes the answers of streams that came while the client was offline;
+    /// returns whether more are to come
+    fn settle(&mut self, sync_always: bool) -> bool {
+        while let Ok(ack) = self.store_acks.try_recv() {
+            // No publish of a connection waits for it
+            let _ = self.stored(&ack, sync_always);
+        }
+        !self.unanswered.is_empty()
+    }
+
     /// JetStream stored one of the client's publishes, or refused it
     fn stored(&mut self, ack: &Outbound, sync_always: bool) -> Result<(), MqttError> {
         let subject = &ack.msg.subject;
@@ -2720,7 +2756,18 @@ impl Session {
         };
         let payload = &ack.msg.payload;
         let not_stored = payload == jetstream::NOT_STORED;
-        if not_stored && sync_always {
+        let disconnect = not_stored && sync_always;
+        let exchange = self.unanswered.iter().position(|(m, _)| *m == n);
+        if let Some((_, pid)) = exchange.and_then(|i| self.unanswered.remove(i)) {
+            // Not a duplicate when the client sends it again, unless it is
+            // acknowledged anyway, see below
+            if disconnect || (self.level == MQTT_5 && (not_stored || is_refusal(payload))) {
+                self.incoming_qos2.remove(&pid);
+            }
+        }
+        // One of an earlier connection is no reason to end this one
+        let pending = self.acks.iter_mut().find(|a| a.waits_for == Some(n));
+        if disconnect && pending.is_some() {
             return Err(MqttError::NotStored);
         }
         let mut code = reason::SUCCESS;
@@ -2741,8 +2788,8 @@ impl Session {
         } else {
             self.refused = false;
         }
-        if let Some(pending) = self.acks.iter_mut().find(|a| a.n == n) {
-            pending.ready = true;
+        if let Some(pending) = pending {
+            pending.waits_for = None;
             if pending.reason == reason::SUCCESS {
                 pending.reason = code;
             }
@@ -2756,7 +2803,7 @@ impl Session {
         while self
             .acks
             .front()
-            .is_some_and(|a| a.ready && (!a.journaled || a.n < committed_below))
+            .is_some_and(|a| a.waits_for.is_none() && (!a.journaled || a.n < committed_below))
         {
             if let Some(ack) = self.acks.pop_front() {
                 let code = if self.level == MQTT_5 { ack.reason } else { 0 };
