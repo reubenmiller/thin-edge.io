@@ -276,6 +276,9 @@ pub(crate) struct ClientHandle {
     /// Dropping messages for a full queue; set from the first drop until a
     /// message fits again, so that each episode is logged once
     dropping: AtomicBool,
+    /// Messages that found the queue full so far. They were dropped, or may
+    /// still be
+    missed: AtomicUsize,
     /// Bytes this client's queue takes at most; counted only if limited
     max_queued_bytes: usize,
     queued_bytes: AtomicUsize,
@@ -311,6 +314,7 @@ impl ClientHandle {
             offline: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
+            missed: AtomicUsize::new(0),
             max_queued_bytes,
             queued_bytes: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
@@ -364,8 +368,14 @@ impl ClientHandle {
             && (self.tx.capacity() == 0 || !self.has_room(queued_size(msg)))
     }
 
+    /// Changes with each message that may not get to the client
+    pub(crate) fn missed(&self) -> usize {
+        self.missed.load(Ordering::Relaxed)
+    }
+
     /// Logs that messages are being dropped, once until there is room again
     fn report_dropping(&self) {
+        self.missed.fetch_add(1, Ordering::Relaxed);
         if !self.dropping.swap(true, Ordering::Relaxed) {
             warn!(
                 "Queue of client {} is full ({} messages); dropping new messages for it \
@@ -1430,6 +1440,7 @@ impl Broker {
     ) -> bool {
         let client = &sub.client;
         let hold = |out| {
+            client.missed.fetch_add(1, Ordering::Relaxed);
             Blocked::Held(Held {
                 client: client.clone(),
                 out: Some(out),

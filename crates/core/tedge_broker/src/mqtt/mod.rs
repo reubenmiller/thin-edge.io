@@ -69,6 +69,7 @@ use journal::Journal;
 use meta::Meta;
 use portable_atomic::AtomicU64;
 use retained::Cursor;
+use retained::Next;
 use retained::RetainedStore;
 use snapshot::Exchanges;
 use snapshot::SavedFilter;
@@ -1933,7 +1934,10 @@ impl Mqtt {
                     if send_retained {
                         // Read now that the subscription is there: what is
                         // retained from now on is delivered by it
-                        let cursor = self.retained.lock().unwrap().cursor(f.filter, subjects);
+                        let missed = session.handle.missed();
+                        let store = self.retained.lock().unwrap();
+                        let cursor = store.cursor(f.filter, subjects, missed);
+                        drop(store);
                         session.send_retained(cursor, after);
                     }
                 }
@@ -2701,19 +2705,26 @@ impl Session {
         let store = store.lock().unwrap();
         for (after, cursor) in self.retained.values_mut() {
             *after = now;
-            store.resume(cursor);
+            store.resume(cursor, self.handle.missed());
         }
     }
 
     /// The next retained message to send, or `None` at the end of those for
-    /// one filter. Drops those that expired.
+    /// one filter, or if others go first. Drops those that expired.
     fn next_retained(&mut self, store: &Mutex<RetainedStore>) -> Option<Outgoing> {
         let mut entry = self.retained.first_entry()?;
-        let (_, cursor) = entry.get_mut();
+        let (after, cursor) = entry.get_mut();
         let filter = self.filters.get_mut(&cursor.filter);
         let mut store = store.lock().unwrap();
-        while let Some((subject, r)) = store.next(cursor) {
-            let Some(filter) = &filter else { break };
+        while let Some(filter) = &filter {
+            let (subject, r) = match store.next(cursor, self.handle.missed()) {
+                Next::Message(subject, r) => (subject, r),
+                Next::Changed => {
+                    *after = self.received + self.rx.len() as u64;
+                    return None;
+                }
+                Next::End => break,
+            };
             let mut deny = self.deny.iter().flat_map(|deny| deny.iter());
             if deny.any(|d| subject_matches(d, subject)) {
                 continue;

@@ -741,9 +741,9 @@ fn many_filters_do_not_each_look_at_every_retained_message() {
     for i in 0..3_000 {
         let subject = Bytes::from(format!("te.device.child{i}.*.*.m.env"));
         let store = mqtt.retained.lock().unwrap();
-        let mut cursor = store.cursor("filter".into(), vec![subject]);
-        assert!(store.next(&mut cursor).is_some());
-        assert!(store.next(&mut cursor).is_none());
+        let mut cursor = store.cursor("filter".into(), vec![subject], 0);
+        assert!(matches!(store.next(&mut cursor, 0), Next::Message(..)));
+        assert!(matches!(store.next(&mut cursor, 0), Next::End));
     }
     // 60 million comparisons take far longer, 3,000 lookups a few ms
     let took = started.elapsed();
@@ -1997,6 +1997,35 @@ async fn no_retained_message_overtakes_a_newer_one() {
     assert_eq!(payloads_on(&got, "r/241"), [""]);
     assert_eq!(payloads_on(&got, "r/249"), ["old"]);
     assert_eq!(payloads_on(&got, "r/250"), ["new"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retained_message_that_changes_while_the_queue_is_full_is_not_missed() {
+    // Without waiting, the publisher is held up, and nothing is dropped
+    for wait in [true, false] {
+        let mqtt = broker("", "max_queued_messages: 5", None);
+        let mut publisher = retain_many(&mqtt, 250, "old").await;
+        let mut client = Client::connect(&mqtt, "client").await;
+        client.send(&subscribe("r/#", 1)).await;
+        let sent = client.messages().await;
+        // More than its queue takes
+        for i in 230..250 {
+            let message = publish_with(&format!("r/{i:03}"), "new", 1, 1, true, false);
+            publisher.send(&message).await;
+        }
+        if wait {
+            publisher.ping().await;
+        }
+        for m in sent {
+            client.send(&ack(PUBACK, m.pid)).await;
+        }
+        let got = take_all(&mut client).await;
+        for i in 230..250 {
+            let topic = format!("r/{i:03}");
+            assert_eq!(payloads_on(&got, &topic).last(), Some(&"new"), "{topic}");
+        }
+        assert_eq!(payloads_on(&got, "r/229"), ["old"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]

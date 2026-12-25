@@ -57,6 +57,19 @@ pub(crate) struct Cursor {
     /// Messages that are newer are left out, as the client gets them anyway,
     /// after what was published on their topic before
     version: u64,
+    /// Newer ones up to this have reached the client's queue, or were dropped
+    settled: u64,
+    /// The messages that the client may have missed when it started to read
+    missed: usize,
+}
+
+/// What comes next for a [Cursor]
+pub(crate) enum Next<'a> {
+    Message(&'a Bytes, &'a Retained),
+    /// One that changed: whether the client gets it anyway is known once it
+    /// has taken what is queued for it now
+    Changed,
+    End,
 }
 
 impl RetainedStore {
@@ -136,24 +149,28 @@ impl RetainedStore {
     }
 
     /// Starts to read the messages for an MQTT filter, given the subjects
-    /// that it maps to: those that are there now
-    pub fn cursor(&self, filter: Bytes, subjects: Vec<Bytes>) -> Cursor {
+    /// that it maps to: those that are there now. `missed` counts the
+    /// messages that did not get to the client so far.
+    pub fn cursor(&self, filter: Bytes, subjects: Vec<Bytes>, missed: usize) -> Cursor {
         Cursor {
             filter,
             subjects,
             last: None,
             version: self.version,
+            settled: self.version,
+            missed,
         }
     }
 
     /// Goes on reading for a client that was offline, and may not have got
     /// what changed meanwhile
-    pub fn resume(&self, cursor: &mut Cursor) {
+    pub fn resume(&self, cursor: &mut Cursor, missed: usize) {
         cursor.version = self.version;
+        cursor.missed = missed;
     }
 
-    /// The next message for a cursor, or `None` at the end
-    pub fn next(&self, cursor: &mut Cursor) -> Option<(&Bytes, &Retained)> {
+    /// The next message for a cursor
+    pub fn next(&self, cursor: &mut Cursor, missed: usize) -> Next<'_> {
         while let Some(filter) = cursor.subjects.first() {
             let prefix = literal_prefix(filter);
             let exact = prefix.len() == filter.len();
@@ -169,19 +186,25 @@ impl RetainedStore {
                     false => subject.starts_with(prefix),
                 })
                 .find(|(subject, r)| {
-                    r.version <= cursor.version
-                        && subject_matches(filter, subject)
-                        && !hides_dollar(filter, subject)
+                    // Left out, unless it may be one that the client missed
+                    let left_out = r.version > cursor.version
+                        && r.version <= cursor.settled
+                        && missed == cursor.missed;
+                    !left_out && subject_matches(filter, subject) && !hides_dollar(filter, subject)
                 });
-            if let Some((subject, _)) = found {
+            if let Some((subject, r)) = found {
+                if r.version > cursor.version.max(cursor.settled) {
+                    cursor.settled = self.version;
+                    return Next::Changed;
+                }
                 cursor.last = Some(subject.clone());
-                return found;
+                return Next::Message(subject, r);
             }
             // The two subjects of `a/#` have no message in common
             cursor.subjects.remove(0);
             cursor.last = None;
         }
-        None
+        Next::End
     }
 
     /// Removes the retained message of a subject, as an empty payload would
