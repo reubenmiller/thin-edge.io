@@ -1535,3 +1535,79 @@ async fn a_publish_that_jetstream_has_no_room_for_is_not_acknowledged_as_stored(
     let info = request(&mqtt, "STREAM.INFO.S", "").await;
     assert_eq!(info["state"]["messages"], 1);
 }
+
+#[tokio::test]
+async fn a_retained_message_that_cannot_be_stored_is_not_acknowledged() {
+    let (_guard, dir) = temp();
+    let start = || {
+        let persistence = Persistence {
+            dir: dir.clone(),
+            recent: None,
+            sync_always: true,
+        };
+        broker_with("", "", Some(persistence))
+    };
+    let mqtt = start();
+    let mut publisher = Client::connect(&mqtt, "p").await;
+    publisher
+        .send(&publish_with("before", "x", 1, 1, true, false))
+        .await;
+    assert_eq!(publisher.read().await.unwrap().0, PUBACK);
+    let log = mqtt.retained.lock().unwrap().log().unwrap().clone();
+    log.refuse_writes(true);
+    // So much is buffered after the first that nothing more is taken
+    let large = "x".repeat(100_000);
+    for topic in ["a", "b", "c"] {
+        let mut p = Client::connect(&mqtt, topic).await;
+        p.send(&publish_with(topic, &large, 1, 1, true, false))
+            .await;
+        assert_eq!(p.read().await, None, "{topic}");
+    }
+    log.refuse_writes(false);
+    let mut p = Client::connect(&mqtt, "b").await;
+    p.send(&publish_with("b", &large, 1, 1, true, false)).await;
+    assert_eq!(p.read().await.unwrap().0, PUBACK);
+    drop(log);
+    drop(mqtt); // Killed
+    let mqtt = start();
+    let retained = mqtt.retained.lock().unwrap();
+    assert!(retained.iter().any(|(subject, _)| subject == "b"));
+}
+
+#[tokio::test]
+async fn the_retry_of_a_refused_qos_2_publish_is_stored_before_it_is_acknowledged() {
+    let (_guard, dir) = temp();
+    let start = || {
+        let persistence = Persistence {
+            dir: dir.clone(),
+            recent: None,
+            sync_always: true,
+        };
+        broker_with("", "", Some(persistence))
+    };
+    let mqtt = start();
+    let mut subscriber = Client::resume(&mqtt, "subscriber").await;
+    subscriber.subscribe("t", 2).await;
+    subscriber.disconnect().await;
+    let mut p = Client::connect(&mqtt, "p").await;
+    p.publish("t", "before").await;
+    let journal = mqtt.journal.clone().unwrap();
+    journal.refuse_writes(true);
+    let mut large = Client::connect(&mqtt, "large").await;
+    large.send(&publish("t", &"x".repeat(100_000), 1, 9)).await;
+    assert_eq!(large.read().await, None);
+    // Refused by the journal, as its buffer is full
+    let mut two = Client::resume(&mqtt, "two").await;
+    two.send(&publish("t", "two", 2, 9)).await;
+    assert_eq!(two.read().await, None);
+    journal.refuse_writes(false);
+    let mut two = Client::resume(&mqtt, "two").await;
+    two.send(&publish_with("t", "two", 2, 9, false, true)).await;
+    assert_eq!(two.read().await.map(|(first, _)| first), Some(PUBREC));
+    drop(journal);
+    drop(mqtt); // Killed
+    let mut subscriber = Client::resume(&start(), "subscriber").await;
+    let mut got = subscriber.payloads().await;
+    got.retain(|p| p.len() < 100);
+    assert!(got.iter().any(|p| p == "two"), "{got:?}");
+}
