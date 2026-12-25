@@ -426,6 +426,10 @@ fn shared(filter: &Bytes) -> Result<(Option<Bytes>, Bytes), TopicError> {
     {
         return Err(TopicError::InvalidWildcard);
     }
+    // Leaf nodes send it to the hub as part of a line
+    if !topic::is_text(group) {
+        return Err(TopicError::InvalidCharacter);
+    }
     Ok((Some(filter.slice_ref(group)), filter.slice_ref(inner)))
 }
 
@@ -3596,6 +3600,23 @@ mod tests {
             Packet::Disconnect(reason::NOT_AUTHORIZED)
         );
         assert!(client.closed().await);
+    }
+
+    #[test]
+    fn a_share_name_cannot_hold_control_characters() {
+        for filter in [
+            &b"$share/g\t1\r\nLMSG\tsecret\t5\r\nhello\r\nLS-\tzz/x"[..],
+            b"$share/g\nh/x",
+            b"$share/g\x01/x",
+            b"$share/g\xc2\x85/x",
+        ] {
+            assert_eq!(
+                filter_subjects(&Bytes::from_static(filter)),
+                Err(TopicError::InvalidCharacter),
+                "{:?}",
+                String::from_utf8_lossy(filter)
+            );
+        }
     }
 
     fn in_memory(config: BrokerConfig, auth: Authenticator) -> Arc<Mqtt> {
