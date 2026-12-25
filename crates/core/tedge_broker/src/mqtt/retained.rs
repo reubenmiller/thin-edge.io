@@ -5,16 +5,23 @@
 //! record. The publisher's PUBACK waits until these writes are committed.
 //!
 //! The journal keeps the log compact (see [super::journal]).
+//!
+//! There can be any number of retained messages, and a client that subscribes
+//! gets all that match. They are not queued for it, but read with a [Cursor]
+//! as it takes them.
 
 use super::journal::get_optional;
 use super::journal::put_optional;
 use super::journal::Extra;
 use super::journal::Journal;
+use crate::jetstream::api::subject_matches;
+use crate::server::hides_dollar;
 use crate::store::StoreError;
 use bytes::Buf;
 use bytes::Bytes;
 use camino::Utf8Path;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -26,6 +33,8 @@ pub(crate) struct Retained {
     pub extra: Option<Box<Extra>>,
     /// Id of its record in the log, or 0
     seq: u64,
+    /// The [RetainedStore::version] that it came with
+    version: u64,
 }
 
 #[derive(Default)]
@@ -33,6 +42,21 @@ pub(crate) struct RetainedStore {
     log: Option<Arc<Journal>>,
     /// NATS subject → message
     messages: BTreeMap<Bytes, Retained>,
+    /// Counts the changes to the messages
+    version: u64,
+}
+
+/// How far a client is with the retained messages for one of its filters
+pub(crate) struct Cursor {
+    /// The MQTT topic filter
+    pub filter: Bytes,
+    /// The subjects it maps to, without those that are done
+    subjects: Vec<Bytes>,
+    /// The last message read for the first of them
+    last: Option<Bytes>,
+    /// Messages that are newer are left out, as the client gets them anyway,
+    /// after what was published on their topic before
+    version: u64,
 }
 
 impl RetainedStore {
@@ -84,6 +108,7 @@ impl RetainedStore {
             return;
         }
         let old = old.map(|old| old.seq);
+        self.version += 1;
         let seq = self.append(&subject, qos, &payload, extra.as_deref());
         // Kept for long: not as a slice of the buffer it was received in
         let retained = Retained {
@@ -91,6 +116,7 @@ impl RetainedStore {
             qos,
             extra,
             seq,
+            version: self.version,
         };
         match self.messages.get_mut(&subject) {
             Some(message) => *message = retained,
@@ -109,20 +135,53 @@ impl RetainedStore {
         self.messages.iter()
     }
 
-    /// The retained message of a subject
-    pub fn get(&self, subject: &[u8]) -> Option<(&Bytes, &Retained)> {
-        self.messages.get_key_value(subject)
+    /// Starts to read the messages for an MQTT filter, given the subjects
+    /// that it maps to: those that are there now
+    pub fn cursor(&self, filter: Bytes, subjects: Vec<Bytes>) -> Cursor {
+        Cursor {
+            filter,
+            subjects,
+            last: None,
+            version: self.version,
+        }
     }
 
-    /// The retained messages whose subject starts with `prefix`
-    pub fn starting_with<'a>(
-        &'a self,
-        prefix: &'a [u8],
-    ) -> impl Iterator<Item = (&'a Bytes, &'a Retained)> {
-        use std::ops::Bound;
-        self.messages
-            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(move |(subject, _)| subject.starts_with(prefix))
+    /// Goes on reading for a client that was offline, and may not have got
+    /// what changed meanwhile
+    pub fn resume(&self, cursor: &mut Cursor) {
+        cursor.version = self.version;
+    }
+
+    /// The next message for a cursor, or `None` at the end
+    pub fn next(&self, cursor: &mut Cursor) -> Option<(&Bytes, &Retained)> {
+        while let Some(filter) = cursor.subjects.first() {
+            let prefix = literal_prefix(filter);
+            let exact = prefix.len() == filter.len();
+            let from = match &cursor.last {
+                Some(last) => Bound::Excluded(&last[..]),
+                None => Bound::Included(prefix),
+            };
+            let found = self
+                .messages
+                .range::<[u8], _>((from, Bound::Unbounded))
+                .take_while(|(subject, _)| match exact {
+                    true => *subject == filter,
+                    false => subject.starts_with(prefix),
+                })
+                .find(|(subject, r)| {
+                    r.version <= cursor.version
+                        && subject_matches(filter, subject)
+                        && !hides_dollar(filter, subject)
+                });
+            if let Some((subject, _)) = found {
+                cursor.last = Some(subject.clone());
+                return found;
+            }
+            // The two subjects of `a/#` have no message in common
+            cursor.subjects.remove(0);
+            cursor.last = None;
+        }
+        None
     }
 
     /// Removes the retained message of a subject, as an empty payload would
@@ -185,6 +244,18 @@ impl RetainedStore {
     }
 }
 
+/// The part of a subject before its first wildcard
+fn literal_prefix(subject: &[u8]) -> &[u8] {
+    let mut end = 0;
+    for token in subject.split(|b| *b == b'.') {
+        if token == b"*" || token == b">" {
+            return &subject[..end];
+        }
+        end += token.len() + 1;
+    }
+    subject
+}
+
 /// The same bytes in an allocation of their own
 fn copied(bytes: &Bytes) -> Bytes {
     Bytes::copy_from_slice(bytes)
@@ -211,6 +282,7 @@ fn decode(seq: u64, mut record: Bytes) -> Option<Retained> {
         qos: qos & !EXTENDED,
         extra,
         seq,
+        version: 0,
     })
 }
 

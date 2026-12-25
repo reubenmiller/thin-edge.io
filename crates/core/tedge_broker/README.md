@@ -101,7 +101,8 @@ With JetStream configured, MQTT QoS 1 and 2 survive a crash of the broker:
   again for its session.
 - Retained messages are kept in a log too, `<store_dir>/mqtt-retained/`:
   setting one appends a record and deletes the one it replaces, clearing one
-  deletes its record, and the PUBACK waits for these writes.
+  deletes its record, and the PUBACK waits for these writes. A client that
+  subscribes gets them as it takes them: they are not queued for its session.
 - Subscriptions of persistent sessions are saved to `<store_dir>/mqtt.dat`
   before the SUBACK.
 

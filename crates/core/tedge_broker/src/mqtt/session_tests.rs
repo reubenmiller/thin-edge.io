@@ -739,9 +739,11 @@ fn many_filters_do_not_each_look_at_every_retained_message() {
     }
     let started = std::time::Instant::now();
     for i in 0..3_000 {
-        let filter = [Bytes::from(format!("te.device.child{i}.*.*.m.env"))];
-        let found = mqtt.retained_matching(&filter, 0, 0, None, 0);
-        assert_eq!(found.len(), 1);
+        let subject = Bytes::from(format!("te.device.child{i}.*.*.m.env"));
+        let store = mqtt.retained.lock().unwrap();
+        let mut cursor = store.cursor("filter".into(), vec![subject]);
+        assert!(store.next(&mut cursor).is_some());
+        assert!(store.next(&mut cursor).is_none());
     }
     // 60 million comparisons take far longer, 3,000 lookups a few ms
     let took = started.elapsed();
@@ -1610,4 +1612,193 @@ async fn the_retry_of_a_refused_qos_2_publish_is_stored_before_it_is_acknowledge
     let mut got = subscriber.payloads().await;
     got.retain(|p| p.len() < 100);
     assert!(got.iter().any(|p| p == "two"), "{got:?}");
+}
+
+// ---- Retained messages, which are read as the client takes them
+
+/// Retains `x` on `r/000`, `r/001`, ...
+async fn retain_many(mqtt: &Arc<Mqtt>, count: usize, payload: &str) -> Client {
+    let mut publisher = Client::connect(mqtt, "publisher").await;
+    for i in 0..count {
+        retain(&mut publisher, &format!("r/{i:03}"), payload).await;
+    }
+    publisher
+}
+
+async fn retain(publisher: &mut Client, topic: &str, payload: &str) {
+    let message = publish_with(topic, payload, 1, 1, true, false);
+    publisher.send(&message).await;
+    while publisher.read().await.expect("closed").0 != PUBACK {}
+}
+
+/// Everything that arrives while each message is acknowledged
+async fn take_all(client: &mut Client) -> Vec<Got> {
+    let mut got = Vec::new();
+    while let Ok(Some(packet)) = client.read_within(Duration::from_millis(300)).await {
+        if let Some(m) = message(&packet) {
+            if m.qos > 0 {
+                client.send(&ack(PUBACK, m.pid)).await;
+            }
+            got.push(m);
+        }
+    }
+    got
+}
+
+fn topics(got: &[Got]) -> Vec<&str> {
+    got.iter().map(|m| &m.topic[..]).collect()
+}
+
+fn payloads_on<'a>(got: &'a [Got], topic: &str) -> Vec<&'a str> {
+    let on_topic = got.iter().filter(|m| m.topic == topic);
+    on_topic.map(|m| &m.payload[..]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_gets_all_retained_messages_however_few_may_be_queued() {
+    let mqtt = broker("", "max_queued_messages: 10\nmax_queued_bytes: 1000", None);
+    let _publisher = retain_many(&mqtt, 300, &"x".repeat(1000)).await;
+    let expected: Vec<String> = (0..300).map(|i| format!("r/{i:03}")).collect();
+    for qos in [0, 1] {
+        let mut client = Client::connect(&mqtt, "client").await;
+        client.subscribe("r/#", qos).await;
+        assert_eq!(topics(&take_all(&mut client).await), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_filter_repeated_in_a_packet_gets_the_retained_messages_once() {
+    let mqtt = broker("", "", None);
+    let _publisher = retain_many(&mqtt, 100, "x").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    let filters = [&string("#")[..], &[0]].concat().repeat(100);
+    client
+        .send(&packet(0x82, &[&[0, 1], &filters[..]].concat()))
+        .await;
+    assert_eq!(client.messages().await.len(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_subscribes_again_and_again_without_reading_takes_no_memory() {
+    let mqtt = broker("", "max_queued_messages: 10\nmax_queued_bytes: 1000", None);
+    let _publisher = retain_many(&mqtt, 100, &"x".repeat(1000)).await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    for _ in 0..200 {
+        client.send(&subscribe("#", 0)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = client.messages().await.len();
+    // The last time all of them, and before that what the connection holds
+    assert!((100..=300).contains(&got), "got {got} messages");
+}
+
+#[tokio::test]
+async fn retained_messages_do_not_pile_up_with_each_reconnect() {
+    let mqtt = broker("", "max_queued_messages: 10", None);
+    let mut publisher = retain_many(&mqtt, 200, "x").await;
+    for _ in 0..50 {
+        let mut dev = Client::resume(&mqtt, "dev").await;
+        dev.send(&subscribe("r/#", 1)).await;
+        dev.ping().await;
+        dev.vanish().await;
+    }
+    publisher.publish("r/cmd", "restart").await;
+    {
+        let sessions = mqtt.sessions.lock().unwrap();
+        let Some(Slot::Offline(session)) = sessions.get("dev") else {
+            panic!("no session");
+        };
+        assert_eq!((session.queued.len(), session.rx.len()), (0, 1));
+    }
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    let got = take_all(&mut dev).await;
+    assert_eq!(payloads_on(&got, "r/cmd"), ["restart"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_session_gets_the_retained_messages_it_did_not_get_yet() {
+    let mqtt = broker("", "", None);
+    let mut publisher = retain_many(&mqtt, 250, "x").await;
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    dev.send(&subscribe("r/#", 1)).await;
+    assert_eq!(dev.messages().await.len(), MAX_INFLIGHT);
+    dev.vanish().await;
+    // Not kept for a client that is offline, and yet the current value
+    let message = publish_with("r/240", "new", 0, 0, true, false);
+    publisher.send(&message).await;
+    publisher.ping().await;
+
+    // It does not subscribe again, as its session is there
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    let got = take_all(&mut dev).await;
+    let expected: Vec<String> = (0..250).map(|i| format!("r/{i:03}")).collect();
+    assert_eq!(topics(&got), expected);
+    assert_eq!(payloads_on(&got, "r/240"), ["new"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_retained_message_overtakes_a_newer_one() {
+    let mqtt = broker("", "", None);
+    let mut publisher = retain_many(&mqtt, 250, "old").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.send(&subscribe("r/#", 1)).await;
+    let sent = client.messages().await;
+    // While the client is still to get most of the retained messages
+    publisher.publish("r/239", "live").await;
+    retain(&mut publisher, "r/240", "new1").await;
+    retain(&mut publisher, "r/240", "new2").await;
+    retain(&mut publisher, "r/241", "").await;
+    retain(&mut publisher, "r/250", "new").await;
+    for m in sent {
+        client.send(&ack(PUBACK, m.pid)).await;
+    }
+    let got = take_all(&mut client).await;
+    assert_eq!(payloads_on(&got, "r/238"), ["old"]);
+    assert_eq!(payloads_on(&got, "r/239"), ["old", "live"]);
+    // Not the old value any more: the new ones are on their way
+    assert_eq!(payloads_on(&got, "r/240"), ["new1", "new2"]);
+    assert_eq!(payloads_on(&got, "r/241"), [""]);
+    assert_eq!(payloads_on(&got, "r/249"), ["old"]);
+    assert_eq!(payloads_on(&got, "r/250"), ["new"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_queued_before_a_subscribe_comes_before_the_retained_messages() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    dev.subscribe("status", 1).await;
+    dev.disconnect().await;
+    for value in ["1", "2", "3"] {
+        retain(&mut publisher, "status", value).await;
+    }
+    let login = Login {
+        id: "dev",
+        persistent: true,
+        ..Login::default()
+    };
+    let mut dev = Client::open(&mqtt);
+    // Subscribes before it is sent anything
+    dev.send(&[login.packet(), subscribe("status", 1)].concat())
+        .await;
+    let got = take_all(&mut dev).await;
+    assert_eq!(payloads_on(&got, "status"), ["1", "2", "3", "3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_retained_messages_come_after_an_unsubscribe() {
+    let mqtt = broker("", "", None);
+    let _publisher = retain_many(&mqtt, 250, "x").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.send(&subscribe("r/#", 1)).await;
+    client.send(&subscribe("r/249", 1)).await;
+    let sent = client.messages().await;
+    assert_eq!(sent.len(), MAX_INFLIGHT);
+    let filter = [&[0, 2], &string("r/#")[..]].concat();
+    client.send(&packet(0xa2, &filter)).await;
+    client.ping().await;
+    for m in sent {
+        client.send(&ack(PUBACK, m.pid)).await;
+    }
+    assert_eq!(topics(&take_all(&mut client).await), ["r/249"]);
 }

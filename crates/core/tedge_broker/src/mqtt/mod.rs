@@ -42,7 +42,6 @@ use crate::security::Credentials;
 use crate::security::Tls;
 use crate::security::User;
 use crate::server::deny_list;
-use crate::server::hides_dollar;
 use crate::server::wait_for_room;
 use crate::server::Blocked;
 use crate::server::Broker;
@@ -69,6 +68,7 @@ use journal::Extra;
 use journal::Journal;
 use meta::Meta;
 use portable_atomic::AtomicU64;
+use retained::Cursor;
 use retained::RetainedStore;
 use snapshot::Exchanges;
 use snapshot::SavedFilter;
@@ -232,6 +232,13 @@ struct Session {
     /// How many at the front of `queued` count towards the limits of the
     /// session's queue ([ClientHandle::set_kept]), and their size
     kept: (usize, usize),
+    /// Retained messages still to be sent for its filters, by the number in
+    /// [Filter::retained], each once `received` has reached the number next
+    /// to it. Also kept while the client is offline: it may take the session
+    /// up again without subscribing again.
+    retained: BTreeMap<u64, (u64, Cursor)>,
+    /// Messages taken out of `rx` so far
+    received: u64,
     /// Messages at the front of `rx` that were routed before the user of this
     /// connection was known, who may not be allowed to receive them
     unchecked: usize,
@@ -346,6 +353,9 @@ struct Filter {
     subs: Vec<Arc<Subscription>>,
     /// What its subscriptions do not deliver ([Session::deny])
     deny: Option<Arc<Vec<Bytes>>>,
+    /// The entry in [Session::retained] with its retained messages, if any
+    /// are still to be sent
+    retained: u64,
     /// Counts the filter while it asks for Retain As Published
     _rap: Option<RapFilter>,
 }
@@ -858,6 +868,8 @@ impl Mqtt {
             sent: 0,
             queued: VecDeque::new(),
             kept: (0, 0),
+            retained: BTreeMap::new(),
+            received: 0,
             unchecked: 0,
             incoming_qos2: HashSet::new(),
             next_pid: 0,
@@ -1302,6 +1314,7 @@ impl Mqtt {
         }
         session.handle.set_online(true);
         session.set_user(&self.broker, &self.rap_filters, user);
+        session.resume_retained(&self.retained);
         session.level = level;
         session.expiry = expiry;
         session.persistent = expiry > 0;
@@ -1689,7 +1702,7 @@ impl Mqtt {
                     answers += wbuf.len() - before;
                 }
                 if out.len() < WRITE_BUFFER {
-                    session.pump(&mut wbuf);
+                    session.pump(&self.retained, &mut wbuf);
                 }
                 if !wbuf.is_empty() {
                     if out.is_empty() {
@@ -1851,7 +1864,8 @@ impl Mqtt {
             }
             Packet::Subscribe(subscribe) => {
                 let mut codes = Vec::with_capacity(subscribe.filters.len());
-                let mut retained = Vec::new();
+                // After what waits for the client already
+                let after = session.received + session.rx.len() as u64;
                 for f in subscribe.filters {
                     let (subjects, group) = match filter_subjects(&f.filter) {
                         Ok(parts) => parts,
@@ -1890,28 +1904,22 @@ impl Mqtt {
                     session.subscribe(
                         &self.broker,
                         &self.rap_filters,
-                        f.filter,
+                        f.filter.clone(),
                         &subjects,
                         group,
                         request,
                     );
                     codes.push(qos);
                     if send_retained {
-                        retained.push((subjects, qos, sub_id));
+                        // Read now that the subscription is there: what is
+                        // retained from now on is delivered by it
+                        let cursor = self.retained.lock().unwrap().cursor(f.filter, subjects);
+                        session.send_retained(cursor, after);
                     }
                 }
                 codec::encode_suback(wbuf, level, subscribe.pid, &codes);
                 self.set_persistent_filters(session);
                 session.save_now |= session.persistent && self.state_file.is_some();
-                let now = meta::now_ms();
-                for (subjects, qos, sub_id) in retained {
-                    let deny = session.deny.clone();
-                    let messages =
-                        self.retained_matching(&subjects, qos, sub_id, deny.as_deref(), now);
-                    for message in messages {
-                        session.enqueue(message, wbuf);
-                    }
-                }
             }
             Packet::Unsubscribe { pid, filters } => {
                 let codes: Vec<u8> = filters
@@ -2134,58 +2142,6 @@ impl Mqtt {
         };
         self.broker
             .publish_and_store(msg, from, false, publish.qos, store_ack, blocked)
-    }
-
-    /// The retained messages for a new subscription; drops those that expired
-    fn retained_matching(
-        &self,
-        subjects: &[Bytes],
-        qos: u8,
-        sub_id: u32,
-        deny: Option<&Vec<Bytes>>,
-        now_ms: u64,
-    ) -> Vec<Outgoing> {
-        let mut retained = self.retained.lock().unwrap();
-        let mut expired = Vec::new();
-        let mut matching = Vec::new();
-        // The two subjects of `a/#` have no message in common
-        let found = subjects.iter().flat_map(|filter| {
-            let prefix = literal_prefix(filter);
-            let exact = prefix.len() == filter.len();
-            let one = retained.get(filter).filter(|_| exact);
-            let several = (!exact).then(|| retained.starting_with(prefix));
-            one.into_iter()
-                .chain(several.into_iter().flatten())
-                .filter(move |(subject, _)| {
-                    subject_matches(filter, subject) && !hides_dollar(filter, subject)
-                })
-        });
-        for (subject, r) in found {
-            if deny.is_some_and(|deny| deny.iter().any(|d| subject_matches(d, subject))) {
-                continue;
-            }
-            let mut extra = r.extra.clone();
-            if sub_id > 0 {
-                extra.get_or_insert_with(Default::default).sub_id = sub_id;
-            }
-            let message = Outgoing {
-                topic: topic::subject_to_topic(subject),
-                payload: r.payload.clone(),
-                qos: r.qos.min(qos),
-                retain: true,
-                seq: 0,
-                extra,
-            };
-            if message.expired(now_ms) {
-                expired.push(subject.clone());
-            } else {
-                matching.push(message);
-            }
-        }
-        for subject in expired {
-            retained.remove(&subject);
-        }
-        matching
     }
 
     /// Takes the client's session, starting a new one if needed and
@@ -2439,18 +2395,6 @@ fn filter_subjects(filter: &Bytes) -> Result<(Vec<Bytes>, Option<Bytes>), TopicE
     Ok((subjects, group.map(|_| topic::queue_group(filter))))
 }
 
-/// The part of a subject before its first wildcard
-fn literal_prefix(subject: &[u8]) -> &[u8] {
-    let mut end = 0;
-    for token in subject.split(|b| *b == b'.') {
-        if token == b"*" || token == b">" {
-            return &subject[..end];
-        }
-        end += token.len() + 1;
-    }
-    subject
-}
-
 /// Writes `out` to the client, counting the bytes in `written`. Can be
 /// cancelled: what it has not written is left in `out`.
 async fn drain<W>(writer: &mut W, out: &mut BytesMut, written: &mut u64) -> std::io::Result<()>
@@ -2671,12 +2615,84 @@ impl Session {
 
     /// Whether a message can be sent without overtaking another
     fn has_room(&self) -> bool {
-        self.has_slot() && self.queued.is_empty() && self.resending.is_empty()
+        self.has_slot()
+            && self.queued.is_empty()
+            && self.resending.is_empty()
+            && !self.retained_due()
     }
 
     /// Whether [Self::pump] has something to send
     fn can_pump(&self) -> bool {
-        self.has_slot() && !(self.queued.is_empty() && self.resending.is_empty())
+        self.has_slot()
+            && !(self.queued.is_empty() && self.resending.is_empty() && !self.retained_due())
+    }
+
+    /// Whether retained messages are to be sent before the next one in `rx`
+    fn retained_due(&self) -> bool {
+        self.retained
+            .first_key_value()
+            .is_some_and(|(_, (after, _))| *after <= self.received)
+    }
+
+    /// Sends the retained messages for a filter, from the start if it was at
+    /// it already, once `after` messages were received
+    fn send_retained(&mut self, cursor: Cursor, after: u64) {
+        let n = self.retained.last_key_value().map_or(1, |(n, _)| n + 1);
+        if let Some(filter) = self.filters.get_mut(&cursor.filter) {
+            self.retained.remove(&filter.retained);
+            filter.retained = n;
+            self.retained.insert(n, (after, cursor));
+        }
+    }
+
+    /// Goes on with the retained messages that the last connection did not
+    /// get, after what was queued since
+    fn resume_retained(&mut self, store: &Mutex<RetainedStore>) {
+        let now = self.received + self.rx.len() as u64;
+        let store = store.lock().unwrap();
+        for (after, cursor) in self.retained.values_mut() {
+            *after = now;
+            store.resume(cursor);
+        }
+    }
+
+    /// The next retained message to send, or `None` at the end of those for
+    /// one filter. Drops those that expired.
+    fn next_retained(&mut self, store: &Mutex<RetainedStore>) -> Option<Outgoing> {
+        let mut entry = self.retained.first_entry()?;
+        let (_, cursor) = entry.get_mut();
+        let filter = self.filters.get_mut(&cursor.filter);
+        let mut store = store.lock().unwrap();
+        while let Some((subject, r)) = store.next(cursor) {
+            let Some(filter) = &filter else { break };
+            let mut deny = self.deny.iter().flat_map(|deny| deny.iter());
+            if deny.any(|d| subject_matches(d, subject)) {
+                continue;
+            }
+            let mut extra = r.extra.clone();
+            if filter.sub_id > 0 {
+                extra.get_or_insert_with(Default::default).sub_id = filter.sub_id;
+            }
+            let message = Outgoing {
+                topic: topic::subject_to_topic(subject),
+                payload: r.payload.clone(),
+                qos: r.qos.min(filter.options & 3),
+                retain: true,
+                seq: 0,
+                extra,
+            };
+            if message.extra.is_some() && message.expired(meta::now_ms()) {
+                let subject = subject.clone();
+                store.remove(&subject);
+                continue;
+            }
+            return Some(message);
+        }
+        if let Some(filter) = filter {
+            filter.retained = 0;
+        }
+        entry.remove();
+        None
     }
 
     /// JetStream stored one of the client's publishes, or refused it
@@ -2785,8 +2801,9 @@ impl Session {
                 )
             })
             .collect();
-        let old = self.filters.get(&filter).map_or(&[][..], |old| &old.subs);
-        broker.replace_subscriptions(old, &subs);
+        let old = self.filters.get(&filter);
+        let retained = old.map_or(0, |old| old.retained);
+        broker.replace_subscriptions(old.map_or(&[][..], |old| &old.subs), &subs);
         self.filters.insert(
             filter,
             Filter {
@@ -2794,6 +2811,7 @@ impl Session {
                 sub_id: request.sub_id,
                 subs,
                 deny: self.deny.clone(),
+                retained,
                 _rap: rap,
             },
         );
@@ -2803,6 +2821,7 @@ impl Session {
     fn unsubscribe(&mut self, broker: &Broker, filter: &Bytes) -> bool {
         match self.filters.remove(filter) {
             Some(old) => {
+                self.retained.remove(&old.retained);
                 for sub in &old.subs {
                     broker.remove_subscription(sub);
                 }
@@ -2831,6 +2850,7 @@ impl Session {
     /// not to get it
     fn receive(&mut self, out: Outbound, now_ms: u64) -> Option<Outgoing> {
         self.handle.received(&out);
+        self.received += 1;
         let checked = self.unchecked == 0;
         self.unchecked = self.unchecked.saturating_sub(1);
         if !checked && !may_subscribe(&self.user, &out.msg.subject) {
@@ -2890,15 +2910,21 @@ impl Session {
         }
     }
 
-    /// Sends queued messages while there is room in flight
-    fn pump(&mut self, wbuf: &mut BytesMut) {
+    /// Sends queued and retained messages while there is room in flight
+    fn pump(&mut self, retained: &Mutex<RetainedStore>, wbuf: &mut BytesMut) {
         while self.has_slot() && wbuf.len() < WRITE_BUFFER {
             if let Some(pid) = self.resending.pop_front() {
                 self.send_again(pid, wbuf);
                 continue;
             }
             let Some(message) = self.queued.pop_front() else {
-                break;
+                if !self.retained_due() {
+                    break;
+                }
+                if let Some(message) = self.next_retained(retained) {
+                    self.send(message, wbuf);
+                }
+                continue;
             };
             if self.kept.0 > 0 {
                 self.kept = (self.kept.0 - 1, self.kept.1 - message.size());
