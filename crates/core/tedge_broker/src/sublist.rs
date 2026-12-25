@@ -390,9 +390,11 @@ mod tests {
     #[test]
     fn a_subject_of_many_tokens_cannot_overflow_the_stack() {
         let subject = |tokens: usize| Bytes::from(vec!["a"; tokens].join("."));
-        // A quarter of the stack of a tokio worker, also in a debug build
+        // A quarter of the stack of a tokio worker, also in a debug build (half of
+        // it on Windows, where the calls of a debug build take more)
+        let kib = if cfg!(windows) { 1024 } else { 512 };
         std::thread::Builder::new()
-            .stack_size(512 * 1024)
+            .stack_size(kib * 1024)
             .spawn(move || {
                 let deepest = subject(MAX_DEPTH);
                 let mut list = Sublist::default();
