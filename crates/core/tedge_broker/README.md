@@ -237,8 +237,8 @@ is set: `mqtt.external.bind.address` (default `0.0.0.0`), with TLS from
 `cert_file` and `key_file`, and client certificates checked against `ca_path` (a
 file or a directory). Both listeners share sessions and retained messages.
 `mqtt.external.bind.interface` binds the external listener to the interface's
-address, as mosquitto's `bind_interface`; if it has none when the broker starts,
-the broker tries again until it does. The broker
+address, as mosquitto's `bind_interface`. If it has none when the broker starts,
+or the address or port cannot be used, the broker tries again until it can. The broker
 warns and does not open the external listener when the TLS settings are
 incomplete. With `broker.config_file`, that file configures the listeners.
 

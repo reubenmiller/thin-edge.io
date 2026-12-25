@@ -1575,7 +1575,7 @@ define_tedge_config! {
             },
 
             /// Messages queued for an MQTT session, online or offline, before new messages for it are
-            /// dropped (as mosquitto's max_queued_messages, whose default is 1000)
+            /// dropped (as mosquitto's max_queued_messages, whose default is 1000). 0 means no limit
             #[tedge_config(example = "10000", default(value = 10000u32))]
             max_queued_messages: u32,
 

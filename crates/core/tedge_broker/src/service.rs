@@ -257,7 +257,15 @@ async fn start_as(
     if local {
         if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
             match external_address(config) {
-                Some((_, Ok(listen))) => mqtt.external = external_mqtt(config, listen),
+                Some((_, Ok(listen))) => {
+                    let external = external_mqtt(config, listen);
+                    // The network may not be up yet: the clients on the device do
+                    // not have to wait for it
+                    match TcpListener::bind(listen).await {
+                        Ok(_) => mqtt.external = external,
+                        Err(_) => late_external = external,
+                    }
+                }
                 Some((port, Err(err))) => {
                     late_external = external_mqtt(config, SocketAddr::new(mqtt.listen.ip(), port));
                     if late_external.is_some() {
@@ -292,7 +300,12 @@ mqtt.external.bind.interface has an address: {err}"
     if let Some(mqtt) = broker_config.0.mqtt.as_mut() {
         if local {
             let settings = &config.broker.mqtt;
-            mqtt.max_queued_messages = Some(settings.max_queued_messages as usize);
+            // As mosquitto, 0 means no limit
+            let no_limit = tokio::sync::Semaphore::MAX_PERMITS;
+            mqtt.max_queued_messages = Some(match settings.max_queued_messages as usize {
+                0 => no_limit,
+                max => max.min(no_limit),
+            });
             mqtt.max_queued_bytes = usize::try_from(settings.max_queued_bytes)
                 .ok()
                 .filter(|max| *max > 0);
@@ -327,12 +340,12 @@ or set broker.enable to false to use the other broker",
     })?;
     if let Some(external) = late_external {
         let bind = &config.mqtt.external.bind;
-        if let Some(interface) = bind.interface.or_none().cloned() {
-            let (address, port) = (bind.address.or_none().copied(), external.listen.port());
-            broker.serve_external_later(external, move || {
-                interface::listen_address(&interface, address, port).ok()
-            })?;
-        }
+        let (address, listen) = (bind.address.or_none().copied(), external.listen);
+        let interface = bind.interface.or_none().cloned();
+        broker.serve_external_later(external, move || match &interface {
+            Some(interface) => interface::listen_address(interface, address, listen.port()).ok(),
+            None => Some(listen),
+        })?;
     }
     // With a configuration file, its owner manages the streams.
     if local && config.broker.stream.enable {
@@ -414,13 +427,13 @@ fn external_address(
     Some((port, listen))
 }
 
-/// How long to wait before looking for an address of a network interface again:
-/// it may take a moment at boot, or come with a device plugged in days later
+/// How long to wait before trying to listen for external clients again: an address
+/// may take a moment at boot, or come with a device plugged in days later
 const INTERFACE_RETRY: std::ops::RangeInclusive<std::time::Duration> =
     std::time::Duration::from_secs(1)..=std::time::Duration::from_secs(30);
 
 impl RunningBroker {
-    /// Listens for external clients once the network interface has an address
+    /// Listens for external clients once there is an address, and it can be used
     fn serve_external_later(
         &mut self,
         external: config::ExternalMqttConfig,
@@ -1073,6 +1086,105 @@ mod tests {
                 .and_then(|m| m.max_queued_messages),
             Some(42)
         );
+        broker.stop().await.unwrap();
+    }
+
+    /// The answer to a CONNECT, MQTT 3.1.1, with a persistent session
+    async fn connack(mqtt: u16) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", mqtt))
+            .await
+            .unwrap();
+        let connect = b"\x10\x0d\x00\x04MQTT\x04\x00\x00\x3c\x00\x01v";
+        client.write_all(connect).await.unwrap();
+        let mut answer = vec![0; 4];
+        let read = client.read(&mut answer);
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("an answer")
+            .unwrap_or(0);
+        answer.truncate(n);
+        answer
+    }
+
+    #[tokio::test]
+    async fn no_or_a_huge_limit_of_queued_messages_does_not_lock_out_the_clients() {
+        let (zero, max) = (
+            "broker.mqtt.max_queued_messages = 0\n",
+            "broker.mqtt.max_queued_messages = 4294967295\n",
+        );
+        // Without saved sessions, then with one to restore
+        for settings in [&[zero][..], &["", zero, max][..]] {
+            let state = tempfile::tempdir().unwrap();
+            for more in settings {
+                let mqtt = free_port();
+                let config = TEdgeConfig::load_toml_str(&format!(
+                    "broker.nats.bind.port = {}\n\
+                     broker.state.path = \"{}\"\n\
+                     mqtt.bind.port = {mqtt}\n{more}",
+                    free_port(),
+                    state.path().display(),
+                ));
+                let broker = start_with_tedge_config(&config, &Overrides::default())
+                    .await
+                    .unwrap();
+                assert_eq!(connack(mqtt).await.first(), Some(&0x20), "a CONNACK");
+                broker.stop().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_external_address_that_cannot_be_used_yet_keeps_the_local_broker_up() {
+        let state = tempfile::tempdir().unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        for (address, port) in [("192.0.2.1", free_port()), ("127.0.0.1", taken_port)] {
+            let mqtt = free_port();
+            let config = TEdgeConfig::load_toml_str(&format!(
+                "broker.nats.bind.port = {}\n\
+                 broker.state.path = \"{}\"\n\
+                 mqtt.bind.port = {mqtt}\n\
+                 mqtt.external.bind.address = \"{address}\"\n\
+                 mqtt.external.bind.port = {port}\n",
+                free_port(),
+                state.path().display(),
+            ));
+            let broker = start_with_tedge_config(&config, &Overrides::default())
+                .await
+                .unwrap();
+            assert_eq!(connack(mqtt).await.first(), Some(&0x20), "a CONNACK");
+            broker.stop().await.unwrap();
+        }
+
+        // It is served once that is possible
+        let config = TEdgeConfig::load_toml_str(&format!(
+            "broker.nats.bind.port = {}\n\
+             broker.state.path = \"{}\"\n\
+             mqtt.bind.port = {}\n\
+             mqtt.external.bind.address = \"127.0.0.1\"\n\
+             mqtt.external.bind.port = {taken_port}\n",
+            free_port(),
+            state.path().display(),
+            free_port(),
+        ));
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        drop(taken);
+        let served = async {
+            while tokio::net::TcpStream::connect(("127.0.0.1", taken_port))
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), served)
+            .await
+            .expect("the external listener is opened");
+        assert_eq!(connack(taken_port).await.first(), Some(&0x20), "a CONNACK");
         broker.stop().await.unwrap();
     }
 
