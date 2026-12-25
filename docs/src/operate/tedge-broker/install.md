@@ -49,7 +49,9 @@ This:
 4. publishes the saved retained messages on `tedge-broker`, and checks that it has them.
    If `tedge broker use` has switched away from `tedge-broker` before, it clears the retained messages that `tedge-broker` still has from then
    and mosquitto has no more, such as those of cleared alarms or removed child devices. It cannot do so if mosquitto was not running.
-   Messages that a client publishes on `tedge-broker` as soon as it runs are kept
+   What clients publish on `tedge-broker`, or clear, before this step is kept, such as the status of a command that has just finished.
+   To tell it from old messages, the command relies on having done all the switches itself:
+   if you start and stop the brokers by hand in between, `tedge-broker` may keep messages that are older than those of mosquitto
 5. enables `tedge-broker` and disables mosquitto
 6. restarts the running %%te%% services (agent, mappers, plugins) so that they connect to the new broker
 
