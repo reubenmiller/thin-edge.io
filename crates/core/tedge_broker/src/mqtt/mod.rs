@@ -1060,7 +1060,8 @@ impl Mqtt {
     }
 
     /// Serves another listener, with its own TLS and authentication, sharing
-    /// the sessions and retained messages of the main listener
+    /// the sessions and retained messages of the main listener. Its clients may
+    /// not administrate the broker, see [Authenticator::for_extra_listener]
     pub async fn serve_external(
         self: Arc<Self>,
         listener: TcpListener,
@@ -1068,6 +1069,7 @@ impl Mqtt {
         auth: Authenticator,
         shutdown: CancellationToken,
     ) {
+        let auth = auth.for_extra_listener();
         self.serve_listener(listener, Arc::new(Security { tls, auth }), false, shutdown)
             .await
     }
@@ -2379,8 +2381,11 @@ fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
     user.as_ref().is_none_or(|u| u.may_subscribe(subject))
 }
 
+/// `topic` is that of a message, which a NATS client may have published on a
+/// subject with a literal `*` or `>`
 fn may_receive(user: &Option<Arc<User>>, topic: &[u8]) -> bool {
-    user.is_none() || topic::topic_to_subject(topic).is_ok_and(|s| may_subscribe(user, &s))
+    user.as_ref()
+        .is_none_or(|u| u.may_receive(&topic::convert(topic)))
 }
 
 /// The subjects of a topic filter, and the queue group if it is that of a
@@ -2787,7 +2792,8 @@ impl Session {
         self.handle.received(&out);
         let checked = self.unchecked == 0;
         self.unchecked = self.unchecked.saturating_sub(1);
-        if !checked && !may_subscribe(&self.user, &out.msg.subject) {
+        let user = self.user.as_ref().filter(|_| !checked);
+        if user.is_some_and(|u| !u.may_receive(&out.msg.subject)) {
             self.forget(out.seq);
             return None;
         }

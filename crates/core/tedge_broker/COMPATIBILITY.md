@@ -13,7 +13,7 @@ What clients can expect from `tedge-broker` compared with
 | Reference nats-server | behaviour is tested against nats-server **2.15.3**, and weekly against the latest release |
 | MQTT | **5.0** (protocol level 5), **3.1.1** (level 4) and **3.1** (level 3), on the same listeners and sessions |
 | Reference MQTT broker | mosquitto from Ubuntu 24.04 (2.0.x) for MQTT 3.1.1 and MQTT 5 behaviour (nats-server has no MQTT 5); nats-server for the MQTT/NATS mapping |
-| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); keys that are not read are logged and ignored, except those that restrict what clients may do (such as `auth_callout`, or a misspelled key in `authorization`, `permissions` or `tls`): with one of these the broker does not start. `include` and `$VARIABLES` are refused too; `max_payload`, `max_pending` and `max_connections` take units (`64K`, `16MB`) |
+| Configuration | a subset of the nats-server configuration file format, or `tedge.toml` (see README.md); the case of keys does not matter; keys that are not read are logged and ignored, except those that restrict what clients may do (such as `auth_callout`, or a misspelled key in `authorization`, `permissions` or `tls`): with one of these the broker does not start. `include` and `$VARIABLES` are refused too; `max_payload`, `max_pending` and `max_connections` take units (`64K`, `16MB`) |
 | Clients | tested with the official clients: nats.go (and so the `nats` CLI), Eclipse Paho Go (MQTT 3.1.1) and Eclipse paho.golang (MQTT 5); other official NATS clients choose the same API variants from the reported server version |
 
 The server version tells client libraries which API variants they can use, so
@@ -53,7 +53,7 @@ until it lands, treat it as not supported.
 | Users from client certificates (`verify_and_map`) | supported | e-mail and DNS SANs, then the subject |
 | Users with plain text passwords, a single `token` | supported | tier `secure` |
 | `no_auth_user` | supported | |
-| Publish/subscribe permissions (allow/deny) | supported | NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
+| Publish/subscribe permissions (allow/deny) | supported | a published subject is matched literally, also one with a `*` or `>` token; NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
 | bcrypt-hashed passwords and tokens | supported | `$2a$`, `$2b$`, `$2x$`, `$2y$`, as `nats server passwd` and `htpasswd -B` write them; NATS and MQTT; tier `auth` |
 | `default_permissions` | supported | for users without their own permissions, also those of a password file |
 | Permissions with a queue group (`"foo queue"`) | not supported | refused at start |
@@ -63,7 +63,7 @@ until it lands, treat it as not supported.
 | NKEY users | supported | ed25519 signature of the INFO nonce; tier `auth` |
 | Accounts (`accounts`, `system_account`) | partial | subject isolation, stream and service exports and imports (`prefix`, `to`, `accounts`, `response_type`, `response_threshold`), `no_auth_user` in an account; tier `accounts`. Missing: activation tokens, `$N` subject mapping references, `share`, service latency tracking, account limits, `$SYS` services |
 | JetStream per account | partial | JetStream serves at most one account: `$G` without accounts, otherwise the account with `jetstream: enabled` (several such accounts are refused at start). Other accounts get error 10039, or reach it through a service import of `$JS.API.>`; streams store imported subjects. MQTT clients use that account; users of other accounts are refused on MQTT; tier `accounts` |
-| Operator mode (JWTs) | partial | operator, account and user JWTs, operator and account signing keys (also scoped), revocations, bearer tokens (also as the MQTT password), expiry (also of connections that are open, and of accounts), exports and imports and JetStream from account JWTs; `resolver: MEMORY` with `resolver_preload`, or `resolver { dir }` read at start; tier `jwt`. Missing: account updates through `$SYS` (`nats push`; restart to apply), activation tokens, account and user limits, ML-DSA keys. Users whose JWT restricts `src`, `times` or connection types, or has permissions with a queue group, can not log in |
+| Operator mode (JWTs) | partial | operator, account and user JWTs, operator and account signing keys (also scoped, and `strict_signing_key_usage`), revocations, bearer tokens (also as the MQTT password), expiry (also of connections that are open, and of accounts), exports and imports and JetStream from account JWTs; `resolver: MEMORY` with `resolver_preload`, or `resolver { dir }` read at start; tier `jwt`. Missing: account updates through `$SYS` (`nats push`; restart to apply), activation tokens, account and user limits, ML-DSA keys. Users can not log in if their JWT, or the template of their scoped signing key, restricts `src`, `times` or connection types, sets `proxy_required`, or has permissions with a queue group or a template function (`{{name()}}`), or if the account has an auth callout and they are not among its `auth_users`. Exports with an `account_token_position` are refused at start |
 | Auth callout | not supported | |
 
 ## JetStream

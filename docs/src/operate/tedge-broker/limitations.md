@@ -43,8 +43,10 @@ It does not have the following.
   - mirrors and sources only from streams of the same server, and not from streams with work-queue or interest retention;
   - ephemeral consumers survive a restart of the broker, but not a crash or a power cut.
 - **Accounts and operator mode**: no activation tokens, no account or user limits, and account updates
-  need a restart (no `nats push`). Users whose JWT restricts the source address, the time of day or the connection type can not log in,
-  as the broker can not enforce it.
+  need a restart (no `nats push`). Users can not log in when the broker can not enforce what their JWT, or the template of their scoped signing key, asks for:
+  a source address, a time of day, a connection type, a proxy, or permissions with a template such as `{{name()}}`.
+  Neither can the users of an account with an auth callout, except its `auth_users`.
+  The broker does not start with an export that has an `account_token_position`.
 - **Permissions for a queue group** (`"subject queue"`) are not supported: the broker does not start with them.
 - **Configuration file**: no `include` and no variables.
 - **Subjects have at most 256 tokens.**

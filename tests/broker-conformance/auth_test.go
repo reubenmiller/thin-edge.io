@@ -89,6 +89,53 @@ func TestAuth_BcryptToken(t *testing.T) {
 	roundTrip(t, mustNATS(t, b, nats.Token("t0ken")), uniq("tok"))
 }
 
+// Keys of the configuration file are read whatever their case, but not names.
+func TestAuth_ConfigurationKeysInAnyCase(t *testing.T) {
+	requireTier(t, "auth")
+	b := startBroker(t, `
+Accounts {
+  Acme { USERS: [{User: Alice, Password: Secret, Permissions: {Subscribe: {Deny: "Private"}}}] }
+}
+`, "")
+	if _, err := tryNATS(b, nats.UserInfo("alice", "Secret")); !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("user name in another case: got %v", err)
+	}
+	nc := mustNATS(t, b, nats.UserInfo("Alice", "Secret"))
+	expectSubscribeViolation(t, nc, "Private")
+	roundTrip(t, nc, "private")
+}
+
+// A client can publish to a subject with a literal `>`, which a rule with a
+// wildcard has to stop as any other subject.
+func TestAuth_DenyRulesMatchPublishedWildcards(t *testing.T) {
+	requireTier(t, "auth")
+	b := startBroker(t, `
+authorization {
+  users = [
+    {user: a, password: a, permissions: {publish: {deny: ["cmd.*", "dev.*.reboot"]}}}
+    {user: b, password: b}
+  ]
+}
+`, "")
+	other := mustNATS(t, b, nats.UserInfo("b", "b"))
+	sub, _ := other.SubscribeSync(">")
+	other.Flush()
+	nc := mustNATS(t, b, nats.UserInfo("a", "a"), nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))
+	for _, subject := range []string{"cmd.x", "cmd.*", "cmd.>", "dev.>.reboot", "cmd.x.y"} {
+		if err := nc.Publish(subject, []byte("x")); err != nil {
+			t.Fatalf("%s: %v", subject, err)
+		}
+	}
+	nc.Flush()
+	msg, err := sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Subject != "cmd.x.y" {
+		t.Fatalf("denied message on %s delivered", msg.Subject)
+	}
+}
+
 func newUserKey(t *testing.T) (nkeys.KeyPair, string) {
 	t.Helper()
 	kp, err := nkeys.CreateUser()

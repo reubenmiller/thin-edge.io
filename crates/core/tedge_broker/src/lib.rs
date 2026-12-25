@@ -227,8 +227,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningBroker> {
                 &accounts,
                 security::Scope::MqttOwn,
             )
-            .with_context(|| format!("Invalid password file for {what}"))?
-            .for_extra_listener();
+            .with_context(|| format!("Invalid password file for {what}"))?;
             anyhow::Ok((bound, tls, auth, what))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

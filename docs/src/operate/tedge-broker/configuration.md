@@ -203,6 +203,9 @@ The keys that are read are:
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
 | `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server. Set `deny_imports` and `server_name`: see [keeping devices apart](nats.md#leaf-isolation) |
 
+As in nats-server, the case of a key does not matter: `Authorization` is read as `authorization`.
+It does matter for names, such as those of users and accounts, and for subjects.
+
 `max_payload` and `max_pending` can have a unit, as in nats-server: `64K` is 64,000 bytes, and `64KB` is 65,536.
 
 Other keys are logged as ignored when the broker starts, unless ignoring them could leave the broker more open than you intended.

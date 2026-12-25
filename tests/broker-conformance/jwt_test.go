@@ -205,6 +205,84 @@ func TestJWT_SigningKeysAndBearerTokens(t *testing.T) {
 	roundTrip(t, nc, uniq("bearer"))
 }
 
+// The template of a scoped signing key decides about its users, not their JWTs.
+func TestJWT_ScopedSigningKeys(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	_, ac := newAccount(t)
+	ac.DefaultPermissions.Sub.Allow.Add("default", "_INBOX.>")
+	scope := func(edit func(*jwt.UserPermissionLimits)) nkeys.KeyPair {
+		kp, _ := nkeys.CreateAccount()
+		s := jwt.NewUserScope()
+		s.Key, _ = kp.PublicKey()
+		edit(&s.Template)
+		ac.SigningKeys.AddScopedSigner(s)
+		return kp
+	}
+	plain := scope(func(l *jwt.UserPermissionLimits) { l.Sub.Allow.Add("only.>", "_INBOX.>") })
+	empty := scope(func(*jwt.UserPermissionLimits) {})
+	src := scope(func(l *jwt.UserPermissionLimits) { l.Src = []string{"10.1.2.3/32"} })
+	types := scope(func(l *jwt.UserPermissionLimits) { l.AllowedConnectionTypes.Add(jwt.ConnectionTypeMqtt) })
+	proxy := scope(func(l *jwt.UserPermissionLimits) { l.ProxyRequired = true })
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+	user := func(key nkeys.KeyPair, own func(*jwt.UserClaims)) nats.Option {
+		return newUser(t, key, func(uc *jwt.UserClaims) {
+			uc.SetScoped(true)
+			uc.IssuerAccount = ac.Subject
+			if own != nil {
+				own(uc)
+			}
+		})
+	}
+
+	nc := mustNATS(t, b, user(plain, nil))
+	roundTrip(t, nc, "only."+uniq("scoped"))
+	expectSubscribeViolation(t, nc, "other")
+	// Without permissions in the template, those of the account apply
+	nc = mustNATS(t, b, user(empty, nil))
+	roundTrip(t, nc, "default")
+	expectSubscribeViolation(t, nc, "other")
+	for name, refused := range map[string]nats.Option{
+		"source address":  user(src, nil),
+		"connection type": user(types, nil),
+		"proxy":           user(proxy, nil),
+		"own permissions": user(plain, func(uc *jwt.UserClaims) { uc.Sub.Allow.Add(">") }),
+		"own bearer":      user(plain, func(uc *jwt.UserClaims) { uc.BearerToken = true }),
+	} {
+		if _, err := tryNATS(b, refused); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// With strict_signing_key_usage, the key of the account itself signs no users.
+func TestJWT_StrictSigningKeyUsage(t *testing.T) {
+	requireTier(t, "jwt")
+	o := newOperator(t)
+	oc, _ := jwt.DecodeOperatorClaims(o.jwt)
+	opSigner, _ := nkeys.CreateOperator()
+	opSignerPub, _ := opSigner.PublicKey()
+	oc.SigningKeys.Add(opSignerPub)
+	oc.StrictSigningKeyUsage = true
+	o.jwt, _ = oc.Encode(o.kp)
+	o.kp = opSigner
+	o.addAccount(t, jwt.NewAccountClaims(o.sysPub))
+	akp, ac := newAccount(t)
+	signer, _ := nkeys.CreateAccount()
+	signerPub, _ := signer.PublicKey()
+	ac.SigningKeys.Add(signerPub)
+	o.addAccount(t, ac)
+	b := startBroker(t, o.config(), "")
+	user := func(key nkeys.KeyPair) nats.Option {
+		return newUser(t, key, func(uc *jwt.UserClaims) { uc.IssuerAccount = ac.Subject })
+	}
+	roundTrip(t, mustNATS(t, b, user(signer)), uniq("strict"))
+	if _, err := tryNATS(b, user(akp)); err == nil {
+		t.Fatal("user signed by the key of the account accepted")
+	}
+}
+
 func TestJWT_AccountsImportsAndJetStream(t *testing.T) {
 	requireTier(t, "jwt")
 	o := newOperator(t)

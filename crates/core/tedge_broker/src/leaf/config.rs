@@ -403,6 +403,48 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_read_whatever_their_case() {
+        let config = LeafConfig::from_conf(
+            r#"
+            Server_Name: Edge
+            JetStream { Domain: Dev1 }
+            LeafNodes {
+              Reconnect: "5s"
+              Remotes: [{
+                URL: "nats://Hub:7422"
+                Credentials: "/Leaf.creds"
+                TLS { CA_File: "/CA.pem", Handshake_First: true }
+                Deny_Imports: "Secret.>"
+                Deny_Exports: ["Local.>"]
+              }]
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config,
+            LeafConfig {
+                domain: Some("Dev1".into()),
+                name: Some("Edge".into()),
+                reconnect: Duration::from_secs(5),
+                remotes: vec![RemoteConfig {
+                    urls: vec!["nats://Hub:7422".into()],
+                    credentials: Some("/Leaf.creds".into()),
+                    tls: Some(RemoteTls {
+                        ca_file: Some("/CA.pem".into()),
+                        handshake_first: true,
+                        ..RemoteTls::default()
+                    }),
+                    imports: None,
+                    deny_imports: vec!["Secret.>".into()],
+                    deny_exports: vec!["Local.>".into()],
+                }],
+                ignored: vec![],
+            }
+        );
+    }
+
+    #[test]
     fn a_tls_url_turns_on_tls_and_hub_mode_settings_are_reported() {
         let config = LeafConfig::from_conf(
             r#"leafnodes { listen: 0.0.0.0:7422, remotes: [ { url: "tls://hub:7422", account: ACME } ] }"#,

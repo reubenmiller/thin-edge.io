@@ -103,6 +103,10 @@ pub(crate) struct OperatorClaims {
     signing_keys: Vec<String>,
     #[serde(default)]
     system_account: String,
+    /// Only the signing keys may sign, for the operator and its accounts, and
+    /// not their own keys
+    #[serde(default)]
+    strict_signing_key_usage: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -120,7 +124,18 @@ pub(crate) struct AccountClaims {
     #[serde(default)]
     revocations: HashMap<String, i64>,
     #[serde(default)]
+    strict_signing_key_usage: bool,
+    #[serde(default)]
     default_permissions: JwtPermissions,
+    #[serde(default)]
+    authorization: ExternalAuthorization,
+}
+
+/// The account's auth callout: a service decides about all users but these
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ExternalAuthorization {
+    #[serde(default)]
+    auth_users: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -158,13 +173,15 @@ struct JwtExport {
     #[serde(default)]
     token_req: bool,
     #[serde(default)]
+    account_token_position: u64,
+    #[serde(default)]
     response_type: String,
     /// Nanoseconds
     #[serde(default)]
     response_threshold: u64,
 }
 
-/// A key, or a scoped key whose users get the permissions of its template
+/// A key, or a scoped key whose users get the limits of its template
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum SigningKey {
@@ -176,6 +193,8 @@ enum SigningKey {
     },
 }
 
+/// What a user may do, by the user's JWT, or by the template of a scoped key or
+/// the default permissions of the account
 #[derive(Debug, Clone, Default, Deserialize)]
 struct JwtPermissions {
     #[serde(rename = "pub", default)]
@@ -184,6 +203,17 @@ struct JwtPermissions {
     subscribe: JwtRules,
     #[serde(default)]
     resp: Option<JwtResponses>,
+    #[serde(default)]
+    bearer_token: bool,
+    // Not supported, so users with one of these are refused
+    #[serde(default)]
+    src: Vec<String>,
+    #[serde(default)]
+    times: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    allowed_connection_types: Vec<String>,
+    #[serde(default)]
+    proxy_required: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,16 +240,7 @@ pub(crate) struct UserClaims {
     #[serde(flatten)]
     permissions: JwtPermissions,
     #[serde(default)]
-    bearer_token: bool,
-    #[serde(default)]
     issuer_account: String,
-    // Not supported, so users with one of these are refused
-    #[serde(default)]
-    src: Vec<String>,
-    #[serde(default)]
-    times: Vec<serde::de::IgnoredAny>,
-    #[serde(default)]
-    allowed_connection_types: Vec<String>,
 }
 
 /// The period a JWT is valid in, in seconds since 1970; 0 means no limit
@@ -310,16 +331,17 @@ fn read_jwt(value: &str) -> anyhow::Result<String> {
 
 /// The trusted operators and their accounts
 pub(crate) struct Operator {
-    /// Keys that may sign account JWTs
-    keys: Vec<PublicKey>,
+    /// Keys that may sign account JWTs, and whether the operator is strict: its
+    /// accounts may sign user JWTs only with their signing keys
+    keys: Vec<(PublicKey, bool)>,
     accounts: HashMap<String, TrustedAccount>,
     pub system_account: Option<String>,
 }
 
 struct TrustedAccount {
     /// Keys that may sign user JWTs: the account's own key and its signing
-    /// keys, with the permissions of scoped keys
-    keys: Vec<(PublicKey, Option<Permissions>)>,
+    /// keys, with the templates of scoped keys
+    keys: Vec<(PublicKey, Option<JwtPermissions>)>,
     claims: AccountClaims,
     /// Checked at each login: the broker may start before the clock is set
     validity: Validity,
@@ -358,18 +380,23 @@ impl Operator {
                 claims.sub == claims.iss,
                 "The operator JWT {value} is not self-signed"
             );
-            keys.push(issuer);
+            let strict = claims.nats.strict_signing_key_usage;
+            if !strict {
+                keys.push((issuer, strict));
+            }
             for key in &claims.nats.signing_keys {
-                keys.push(
-                    PublicKey::decode(key, KeyKind::Operator)
-                        .with_context(|| format!("Invalid operator signing key {key}"))?,
-                );
+                let key = PublicKey::decode(key, KeyKind::Operator)
+                    .with_context(|| format!("Invalid operator signing key {key}"))?;
+                keys.push((key, strict));
             }
             if !claims.nats.system_account.is_empty() {
                 system_account = Some(claims.nats.system_account.clone());
             }
         }
-        anyhow::ensure!(!keys.is_empty(), "No operator JWT");
+        anyhow::ensure!(
+            !keys.is_empty(),
+            "No operator JWT with a key to sign accounts"
+        );
 
         let jwts = match &config.resolver {
             Resolver::Memory(preload) => preload.clone(),
@@ -388,21 +415,27 @@ impl Operator {
             if let Err(e) = validity.check() {
                 warn!("Users of account {name} cannot connect for now: {e}");
             }
-            anyhow::ensure!(
-                operator.keys.contains(&issuer),
-                "The JWT of account {name} is not signed by a trusted operator"
-            );
+            let (_, strict) = operator
+                .keys
+                .iter()
+                .find(|(key, _)| *key == issuer)
+                .with_context(|| {
+                    format!("The JWT of account {name} is not signed by a trusted operator")
+                })?;
             anyhow::ensure!(
                 claims.nats.kind == "account" && claims.sub == name,
                 "The JWT given for account {name} is not the JWT of that account"
             );
             let account_key = PublicKey::decode(&claims.sub, KeyKind::Account)
                 .with_context(|| format!("Invalid account key {name}"))?;
-            let mut keys = vec![(account_key, None)];
+            let mut keys = Vec::new();
+            if !strict && !claims.nats.strict_signing_key_usage {
+                keys.push((account_key, None));
+            }
             for key in &claims.nats.signing_keys {
                 let (key, template) = match key {
                     SigningKey::Key(key) => (key, None),
-                    SigningKey::Scoped { key, template } => (key, Some(template.to_permissions())),
+                    SigningKey::Scoped { key, template } => (key, Some(template.clone())),
                 };
                 keys.push((
                     PublicKey::decode(key, KeyKind::Account)
@@ -461,7 +494,19 @@ impl Operator {
             !revoked(&claims.sub) && !revoked("*"),
             "the user is revoked"
         );
-        if claims.nats.bearer_token {
+        // As nats-server
+        let own = &claims.nats.permissions;
+        anyhow::ensure!(
+            scope.is_none() || (own.is_empty() && !own.bearer_token && !own.is_restricted()),
+            "users of a scoped signing key can not have permissions of their own"
+        );
+        let granted = scope.as_ref().unwrap_or(own);
+        let auth_users = &account.claims.authorization.auth_users;
+        anyhow::ensure!(
+            auth_users.is_empty() || auth_users.contains(&claims.sub),
+            "the auth callout of the account is not supported"
+        );
+        if granted.bearer_token {
             anyhow::ensure!(
                 !account.claims.limits.disallow_bearer,
                 "the account does not allow bearer tokens"
@@ -475,28 +520,25 @@ impl Operator {
                 "invalid signature of the nonce"
             );
         }
-        let permissions = match scope {
-            Some(template) => template.clone(),
-            None if claims.nats.permissions.is_empty() => {
-                account.claims.default_permissions.to_permissions()
-            }
-            None => claims.nats.permissions.to_permissions(),
+        let permissions = if granted.is_empty() {
+            account.claims.default_permissions.to_permissions()
+        } else {
+            granted.to_permissions()
         };
         // Letting the user in without these would allow more than the JWT does
-        let nats = &claims.nats;
         anyhow::ensure!(
-            nats.src.is_empty()
-                && nats.times.is_empty()
-                && nats.allowed_connection_types.is_empty(),
-            "restrictions by address, time or connection type are not supported"
+            !granted.is_restricted(),
+            "restrictions by address, time, connection type or proxy are not supported"
         );
         let (publish, subscribe) = (&permissions.publish, &permissions.subscribe);
-        let queue_group = [publish, subscribe]
+        let unsupported = [publish, subscribe]
             .into_iter()
             .flat_map(|r| r.allow.iter().flatten().chain(&r.deny))
-            .find(|s| s.contains(char::is_whitespace));
-        if let Some(subject) = queue_group {
-            anyhow::bail!("permissions for a queue group are not supported: {subject:?}");
+            .find(|s| s.contains(char::is_whitespace) || s.contains("{{"));
+        if let Some(subject) = unsupported {
+            anyhow::bail!(
+                "permissions for a queue group or with a template are not supported: {subject:?}"
+            );
         }
         Ok(JwtLogin {
             account: account_name.clone(),
@@ -536,6 +578,11 @@ fn account_config(name: &str, claims: &Claims<AccountClaims>) -> anyhow::Result<
         anyhow::ensure!(
             !export.token_req,
             "Account {name} exports {} to accounts with activation tokens, which tedge-broker does not support",
+            export.subject
+        );
+        anyhow::ensure!(
+            export.account_token_position == 0,
+            "Account {name} exports {} with an account token position, which tedge-broker does not support",
             export.subject
         );
         exports.push(ExportConfig {
@@ -607,6 +654,15 @@ fn export_kind(kind: &str) -> anyhow::Result<ExportKind> {
 }
 
 impl JwtPermissions {
+    /// Whether there are restrictions that the broker does not enforce
+    fn is_restricted(&self) -> bool {
+        !self.src.is_empty()
+            || !self.times.is_empty()
+            || !self.allowed_connection_types.is_empty()
+            || self.proxy_required
+    }
+
+    /// Whether there are no permissions, so that the default ones apply
     fn is_empty(&self) -> bool {
         self.publish.allow.is_empty()
             && self.publish.deny.is_empty()
@@ -705,6 +761,28 @@ pub(crate) mod tests {
             operator,
             account,
             user: Key::new(KeyKind::User),
+        }
+    }
+
+    /// An account with default permissions and a scoped key with `template`
+    fn setup_scoped(template: serde_json::Value) -> (Setup, Key) {
+        let scoped = Key::new(KeyKind::Account);
+        let s = setup(json!({
+            "type": "account",
+            "default_permissions": {"sub": {"allow": ["default"]}},
+            "signing_keys": [
+                {"kind": "user_scope", "key": scoped.public, "role": "r", "template": template}
+            ]
+        }));
+        (s, scoped)
+    }
+
+    impl Setup {
+        /// A user JWT signed by `scoped`, with the claims `own`
+        fn scoped_jwt(&self, scoped: &Key, mut own: serde_json::Value) -> String {
+            own["type"] = json!("user");
+            own["issuer_account"] = json!(self.account.public);
+            scoped.jwt(&self.user.public, own, json!({}))
         }
     }
 
@@ -813,19 +891,31 @@ pub(crate) mod tests {
 
     #[test]
     fn refuses_users_with_restrictions_that_are_not_supported() {
-        let s = setup(json!({"type": "account"}));
         for restriction in [
             json!({"src": ["10.0.0.0/8"]}),
             json!({"times": [{"start": "08:00:00", "end": "17:00:00"}]}),
             json!({"allowed_connection_types": ["WEBSOCKET"]}),
+            json!({"proxy_required": true}),
             json!({"sub": {"allow": ["a"], "deny": ["foo q"]}}),
+            json!({"pub": {"allow": ["a.>"], "deny": ["a.{{name()}}"]}}),
         ] {
-            let mut claims = json!({"type": "user", "bearer_token": true});
+            let mut claims = json!({"bearer_token": true});
             claims
                 .as_object_mut()
                 .unwrap()
                 .extend(restriction.as_object().unwrap().clone());
-            let jwt = s.account.jwt(&s.user.public, claims, json!({}));
+
+            // Those of the user
+            let s = setup(json!({"type": "account"}));
+            let mut user = claims.clone();
+            user["type"] = json!("user");
+            let jwt = s.account.jwt(&s.user.public, user, json!({}));
+            let err = s.operator.authenticate(&jwt, None, None).unwrap_err();
+            assert!(err.to_string().contains("not supported"), "{err}");
+
+            // And those that the user has from a scoped key
+            let (s, scoped) = setup_scoped(claims);
+            let jwt = s.scoped_jwt(&scoped, json!({}));
             let err = s.operator.authenticate(&jwt, None, None).unwrap_err();
             assert!(err.to_string().contains("not supported"), "{err}");
         }
@@ -834,11 +924,7 @@ pub(crate) mod tests {
     #[test]
     fn signing_keys_and_bearer_tokens() {
         let signer = Key::new(KeyKind::Account);
-        let scoped = Key::new(KeyKind::Account);
-        let s = setup(json!({"type": "account", "signing_keys": [
-            signer.public,
-            {"kind": "user_scope", "key": scoped.public, "role": "r", "template": {"sub": {"allow": ["only.>"]}}}
-        ]}));
+        let s = setup(json!({"type": "account", "signing_keys": [signer.public]}));
         let issuer = s.account.public.clone();
         let jwt = signer.jwt(
             &s.user.public,
@@ -848,22 +934,129 @@ pub(crate) mod tests {
         let login = s.operator.authenticate(&jwt, None, None).unwrap();
         assert_eq!(login.account, issuer);
         assert_eq!(login.permissions, Permissions::default());
+    }
 
-        // A scoped key's template wins over the user's own permissions
-        let jwt = scoped.jwt(
-            &s.user.public,
-            json!({"type": "user", "issuer_account": issuer, "bearer_token": true, "sub": {"allow": [">"]}}),
-            json!({}),
-        );
-        let permissions = s
-            .operator
-            .authenticate(&jwt, None, None)
-            .unwrap()
-            .permissions;
+    #[test]
+    fn users_of_a_scoped_key_have_what_its_template_says() {
+        let only = json!({"sub": {"allow": ["only.>"]}});
+        let (s, scoped) = setup_scoped(only.clone());
+        let jwt = s.scoped_jwt(&scoped, json!({}));
+        assert!(s.operator.authenticate(&jwt, None, None).is_err());
+        let sig = s.user.sign(b"n");
+        let login = s.operator.authenticate(&jwt, Some("n"), Some(&sig));
         assert_eq!(
-            permissions.subscribe.allow,
+            login.unwrap().permissions.subscribe.allow,
             Some(vec!["only.>".to_string()])
         );
+
+        // As nats-server, users who claim anything for themselves are refused
+        for own in [
+            json!({"sub": {"allow": [">"]}}),
+            json!({"bearer_token": true}),
+            json!({"src": ["10.0.0.0/8"]}),
+        ] {
+            let jwt = s.scoped_jwt(&scoped, own);
+            let login = s.operator.authenticate(&jwt, Some("n"), Some(&sig));
+            let err = login.unwrap_err().to_string();
+            assert!(err.contains("scoped"), "{err}");
+        }
+
+        // The template can make them bearers, unless the account forbids it
+        let bearer = json!({"bearer_token": true});
+        let (s, scoped) = setup_scoped(bearer.clone());
+        let jwt = s.scoped_jwt(&scoped, json!({}));
+        let login = s.operator.authenticate(&jwt, None, None).unwrap();
+        // And it has no permissions, so those of the account apply
+        assert_eq!(
+            login.permissions.subscribe.allow,
+            Some(vec!["default".to_string()])
+        );
+        let scoped = Key::new(KeyKind::Account);
+        let s = setup(json!({
+            "type": "account",
+            "limits": {"disallow_bearer": true},
+            "signing_keys": [{"kind": "user_scope", "key": scoped.public, "template": bearer}]
+        }));
+        let jwt = s.scoped_jwt(&scoped, json!({}));
+        let err = s.operator.authenticate(&jwt, None, None).unwrap_err();
+        assert!(err.to_string().contains("bearer"), "{err}");
+    }
+
+    #[test]
+    fn only_signing_keys_sign_when_the_operator_or_the_account_asks_for_it() {
+        let op = Key::new(KeyKind::Operator);
+        let op_signer = Key::new(KeyKind::Operator);
+        let account = Key::new(KeyKind::Account);
+        let signer = Key::new(KeyKind::Account);
+        let user = Key::new(KeyKind::User);
+        let load = |strict: bool, issuer: &Key, strict_account: bool| {
+            Operator::load(&OperatorConfig {
+                operators: vec![op.jwt(
+                    &op.public,
+                    json!({"type": "operator", "signing_keys": [op_signer.public], "strict_signing_key_usage": strict}),
+                    json!({}),
+                )],
+                resolver: Resolver::Memory(vec![(
+                    account.public.clone(),
+                    issuer.jwt(
+                        &account.public,
+                        json!({"type": "account", "signing_keys": [signer.public], "strict_signing_key_usage": strict_account}),
+                        json!({}),
+                    ),
+                )]),
+            })
+            .map(|(operator, _)| operator)
+        };
+        let may_sign = |operator: &Operator| {
+            [&account, &signer].map(|key| {
+                let claims =
+                    json!({"type": "user", "issuer_account": account.public, "bearer_token": true});
+                let jwt = key.jwt(&user.public, claims, json!({}));
+                operator.authenticate(&jwt, None, None).is_ok()
+            })
+        };
+        assert_eq!(may_sign(&load(false, &op, false).unwrap()), [true, true]);
+        assert_eq!(may_sign(&load(false, &op, true).unwrap()), [false, true]);
+        assert_eq!(
+            may_sign(&load(true, &op_signer, false).unwrap()),
+            [false, true]
+        );
+        assert!(load(true, &op, false).is_err());
+    }
+
+    #[test]
+    fn users_that_need_an_auth_callout_are_refused() {
+        let service = Key::new(KeyKind::User);
+        let s = setup(json!({
+            "type": "account", "authorization": {"auth_users": [service.public]}
+        }));
+        let login = |user: &Key| {
+            let claims = json!({"type": "user", "bearer_token": true});
+            let jwt = s.account.jwt(&user.public, claims, json!({}));
+            s.operator.authenticate(&jwt, None, None)
+        };
+        assert!(login(&service).is_ok());
+        let err = login(&s.user).unwrap_err().to_string();
+        assert!(err.contains("callout"), "{err}");
+    }
+
+    #[test]
+    fn refuses_exports_that_are_limited_in_ways_not_supported() {
+        for limit in [
+            json!({"token_req": true}),
+            json!({"account_token_position": 2}),
+        ] {
+            let mut export = json!({"subject": "svc.*", "type": "service"});
+            export
+                .as_object_mut()
+                .unwrap()
+                .extend(limit.as_object().unwrap().clone());
+            let claims: Claims<AccountClaims> = serde_json::from_value(json!({
+                "iss": "O", "sub": "A", "nats": {"type": "account", "exports": [export]}
+            }))
+            .unwrap();
+            assert!(account_config("A", &claims).is_err(), "{limit}");
+        }
     }
 
     #[test]

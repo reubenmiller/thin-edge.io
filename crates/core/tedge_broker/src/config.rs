@@ -1258,6 +1258,146 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_read_whatever_their_case() {
+        let text = r#"
+            listen: 0.0.0.0:5000
+            max_payload: 1K
+            jetstream { store_dir: "/Data", sync_interval: always }
+            tls { cert_file: "/A.pem", key_file: b, ca_file: c, verify: true }
+            authorization {
+              timeout: 3
+              users: [{user: Alice, password: PW, permissions: {
+                publish: {allow: "A.>", deny: "A.b"}, subscribe: "C", allow_responses: {max: 3}}}]
+              default_permissions: {publish: "D"}
+            }
+            accounts {
+              Acme {
+                users: [{nkey: UABC}]
+                exports: [{service: "Svc", accounts: [Other], response_type: stream}]
+                jetstream: enabled
+              }
+              accounts { imports: [{service: {account: Acme, subject: "Svc"}, to: "Local"}] }
+              Users {}
+            }
+            system_account: Acme
+            mqtt {
+              port: 5001
+              tls { cert_file: a, key_file: b }
+              authorization { token: T }
+              websocket { port: 5002, no_tls: true, same_origin: true }
+            }
+            websocket { port: 5003, tls { cert_file: a, key_file: b }, same_origin: true }
+            leafnodes { remotes: [] }
+        "#;
+        let config: BrokerConfig = text.parse().unwrap();
+        // Upper case for the first letter of each key, and for all of it
+        let keys = [
+            "listen",
+            "max_payload",
+            "jetstream",
+            "store_dir",
+            "sync_interval",
+            "tls",
+            "cert_file",
+            "key_file",
+            "ca_file",
+            "verify",
+            "authorization",
+            "timeout",
+            "users",
+            "user",
+            "password",
+            "permissions",
+            "publish",
+            "allow",
+            "deny",
+            "subscribe",
+            "allow_responses",
+            "max",
+            "default_permissions",
+            "nkey",
+            "exports",
+            "service",
+            "response_type",
+            "imports",
+            "account",
+            "subject",
+            "to",
+            "system_account",
+            "mqtt",
+            "port",
+            "token",
+            "websocket",
+            "no_tls",
+            "same_origin",
+            "leafnodes",
+            "remotes",
+        ];
+        for all in [false, true] {
+            let mut other = text.to_string();
+            for key in keys {
+                let upper = key.to_ascii_uppercase();
+                let written = if all {
+                    upper
+                } else {
+                    format!("{}{}", &upper[..1], &key[1..])
+                };
+                for before in [" ", "{"] {
+                    for after in [":", " {"] {
+                        other = other.replace(
+                            &format!("{before}{key}{after}"),
+                            &format!("{before}{written}{after}"),
+                        );
+                    }
+                }
+            }
+            // Not the account of that name
+            let accounts = if all { "ACCOUNTS {\n" } else { "Accounts {\n" };
+            other = other.replace("accounts {\n", accounts);
+            assert_ne!(other, text);
+            assert_eq!(other.parse::<BrokerConfig>().unwrap(), config, "{other}");
+        }
+        let names: Vec<_> = config.accounts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Acme", "accounts", "Users"]);
+        assert_eq!(config.auth.unwrap().users[0].name, "Alice");
+    }
+
+    #[test]
+    fn refuses_restrictions_whatever_their_case() {
+        for text in [
+            "Auth_Callout { issuer: A }",
+            "mqtt { Allow_Anonymous: false }",
+            "JetStream { Key: s3cret }",
+            "Authorization { users: [{user: a, Allowed_Connection_Types: [MQTT]}] }",
+        ] {
+            let result = text.parse::<BrokerConfig>();
+            assert!(
+                matches!(result, Err(ConfigError::Unsupported { .. })),
+                "{text}: {result:?}"
+            );
+        }
+        assert!("Include other.conf".parse::<BrokerConfig>().is_err());
+    }
+
+    #[test]
+    fn operator_mode_is_read_whatever_the_case_of_its_keys() {
+        let config: BrokerConfig =
+            "Operator: eyJ.x.y\nResolver: MEMORY\nResolver_Preload { ACME: eyJ.a.b }"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            config.operator,
+            Some(OperatorConfig {
+                operators: vec!["eyJ.x.y".into()],
+                resolver: crate::auth::jwt::Resolver::Memory(vec![(
+                    "ACME".into(),
+                    "eyJ.a.b".into()
+                )]),
+            })
+        );
+    }
+
+    #[test]
     fn default_permissions_apply_to_users_without_their_own() {
         let config: BrokerConfig = r#"
             authorization {

@@ -2704,6 +2704,43 @@ mod tests {
         client.expect("-ERR 'User Authentication Expired'").await;
     }
 
+    #[tokio::test]
+    async fn a_deny_with_a_wildcard_covers_subjects_with_literal_wildcards() {
+        let mut got_through = Vec::new();
+        for (deny, subject) in [
+            ("cmd.*", "cmd.x"),
+            ("cmd.*", "cmd.*"),
+            ("cmd.*", "cmd.>"),
+            ("dev.*.reboot", "dev.>.reboot"),
+            ("*.cmd.>", ">.cmd.reboot"),
+            ("cmd.>", "cmd.>"),
+        ] {
+            let broker = broker_with(&format!(
+                "authorization {{ users: [\
+                 {{user: a, password: a, permissions: {{publish: {{deny: \"{deny}\"}}}}}}\
+                 {{user: b, password: b}}] }}"
+            ));
+            let mut b = TestClient::connect(&broker).await;
+            b.send(&format!(
+                "CONNECT {{\"user\":\"b\",\"pass\":\"b\"}}\r\nSUB {deny} 1\r\nPING\r\n"
+            ))
+            .await;
+            b.expect("PONG").await;
+            let mut a = TestClient::connect(&broker).await;
+            a.send(&format!(
+                "CONNECT {{\"user\":\"a\",\"pass\":\"a\"}}\r\nPUB {subject} 1\r\nx\r\nPING\r\n"
+            ))
+            .await;
+            let answer = a.line().await;
+            b.send("PING\r\n").await;
+            let received = b.line().await;
+            if received != "PONG" || !answer.contains("Permissions Violation") {
+                got_through.push((deny, subject, received));
+            }
+        }
+        assert_eq!(got_through, Vec::<(&str, &str, String)>::new());
+    }
+
     /// A broker with the `authorization` of a configuration file
     fn broker_with(config: &str) -> Arc<Broker> {
         let config: BrokerConfig = config.parse().unwrap();
