@@ -747,6 +747,23 @@ fn a_segment_whose_sequences_run_out_is_ignored() {
 }
 
 #[test]
+fn a_search_by_time_ends_where_the_segment_does() {
+    // Found by fuzzing: the sequences overflowed.
+    let t = TestStore::new();
+    write_segment(&t, &u64::MAX.to_string(), &["a", "b"]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.seq_at_time(0).unwrap(), None);
+
+    // Only c, whose sequence is taken by the next segment, is that new
+    let t = TestStore::new();
+    write_segment(&t, "00000000000000000001", &["a", "b", "c"]);
+    write_segment(&t, "00000000000000000002", &["x"]);
+    let mut store = t.open(StoreConfig::default());
+    assert_eq!(store.seq_at_time(1).unwrap(), Some(1));
+    assert_eq!(store.seq_at_time(3).unwrap(), None);
+}
+
+#[test]
 fn gaps_between_segments_are_skipped_rather_than_walked() {
     // Found by fuzzing: reading walked one sequence at a time across the gap.
     let t = TestStore::new();

@@ -944,8 +944,9 @@ impl StreamStore {
                 .as_ref()
                 .expect("index was just loaded")
                 .entries;
-            // One by one, as the clock may have gone back in between
-            let found = (segment.first_seq..)
+            // One by one, as the clock may have gone back in between. The file may
+            // have more entries than the segment, which ends where the next one starts
+            let found = (segment.first_seq..segment.next_seq)
                 .zip(entries)
                 .filter(|(_, e)| e.ts >= timestamp)
                 .map(|(seq, _)| seq)
