@@ -83,6 +83,11 @@ pub enum TEdgeBrokerCli {
         /// as some of its restrictions (passwords, ACLs, plugins, ...) are not carried over
         #[clap(long)]
         allow_wider_access: bool,
+
+        /// Switch even if the current broker has retained messages that it does not send,
+        /// which are not carried over then
+        #[clap(long)]
+        allow_missing_retained: bool,
     },
 
     /// Publish retained messages saved by `tedge broker use` on the current broker
@@ -129,14 +134,17 @@ impl BuildCommand for TEdgeBrokerCli {
                 backup,
                 timeout,
                 allow_wider_access,
+                allow_missing_retained,
             } => BrokerUseCmd {
                 service_manager,
                 mqtt,
                 broker,
                 backup: backup.unwrap_or_else(|| default_backup_path(config.data.path.as_ref())),
+                data_dir: config.data.path.clone().into(),
                 timeout: timeout.duration(),
                 start_timeout: Duration::from_secs(20),
                 allow_wider_access,
+                allow_missing_retained,
                 mosquitto_conf: "/etc/mosquitto/mosquitto.conf".into(),
             }
             .into_boxed(),
@@ -250,10 +258,12 @@ struct BrokerUseCmd {
     mqtt: MqttTarget,
     broker: BrokerName,
     backup: Utf8PathBuf,
+    data_dir: Utf8PathBuf,
     timeout: Duration,
     /// The longest time a broker may take to accept connections after it was started
     start_timeout: Duration,
     allow_wider_access: bool,
+    allow_missing_retained: bool,
     mosquitto_conf: Utf8PathBuf,
 }
 
@@ -300,8 +310,19 @@ impl BrokerUseCmd {
         let running = manager
             .is_service_running(SystemService::new(current))
             .await;
+        let mut known = true;
         let retained = match read_retained(&self.mqtt, self.timeout).await {
-            Ok(retained) => retained,
+            Ok(Retained { messages, missing }) => {
+                if missing > 0 {
+                    let lost = missing_messages(current, messages.len(), missing);
+                    if !self.allow_missing_retained {
+                        bail!("Nothing was changed: {lost}\nTo switch without them: --allow-missing-retained");
+                    }
+                    say(format!("Warning: {lost}"));
+                    known = false;
+                }
+                messages
+            }
             Err(err) if !matches!(running, Ok(false)) => {
                 return Err(err.context(format!(
                 "Nothing was changed: the retained messages of {current} would be lost, as they \
@@ -312,6 +333,7 @@ impl BrokerUseCmd {
                 say(format!(
                     "Warning: {current} is not running, so its retained messages are not carried over: {err:#}"
                 ));
+                known = false;
                 Vec::new()
             }
         };
@@ -321,6 +343,9 @@ impl BrokerUseCmd {
             retained.len(),
             self.backup
         ));
+        // For the switch back: see [Self::clear_outdated]
+        let last = if known { &retained[..] } else { &[] };
+        save_retained(&self.last_retained(current), last).await?;
 
         // 2. The settings, the services and the retained messages: all of it, or the
         //    device is as before. Ctrl-C, or a terminal that goes away, must not leave it
@@ -340,7 +365,11 @@ impl BrokerUseCmd {
             self.restore_listener(config).await;
             return Err(err.context(format!("{current} is still the MQTT broker")));
         }
-        if let Err(err) = self.switch(&retained).await {
+        let switched = async {
+            self.switch(&retained, known).await?;
+            self.start_at_boot().await
+        };
+        if let Err(err) = switched.await {
             say(format!("Error: {err:#}"));
             if listener.is_some() {
                 self.restore_listener(config).await;
@@ -427,7 +456,7 @@ impl BrokerUseCmd {
         let running = manager.is_service_running(service).await?;
         if running && listener.is_none() {
             say(format!("{name} is already the MQTT broker"));
-            return Ok(());
+            return self.start_at_boot_too().await;
         }
         let start = async {
             if let Some(plan) = &listener {
@@ -438,7 +467,6 @@ impl BrokerUseCmd {
                 manager.restart_service(service).await?;
             } else {
                 say(format!("Starting {name}"));
-                manager.enable_service(service).await?;
                 manager.start_service(service).await?;
             }
             wait_until_reachable(&self.mqtt, self.start_timeout).await
@@ -450,12 +478,30 @@ impl BrokerUseCmd {
                 manager.restart_service(service).await?;
             }
         }
-        result.with_context(|| not_serving(name))
+        result.with_context(|| not_serving(name))?;
+        self.start_at_boot_too().await
+    }
+
+    /// The broker in use may have been started by hand only
+    async fn start_at_boot_too(&self) -> anyhow::Result<()> {
+        let manager = &*self.service_manager;
+        let (target, previous) = (self.broker.service(), self.broker.other().service());
+        let enabled = |name| manager.is_service_enabled(SystemService::new(name));
+        if matches!(
+            (enabled(target).await, enabled(previous).await),
+            (Ok(true), Ok(false))
+        ) {
+            return Ok(());
+        }
+        self.start_at_boot().await?;
+        say(format!("{target}, not {previous}, is started at boot"));
+        Ok(())
     }
 
     /// Stops the previous broker, starts the new one, and publishes the retained
-    /// messages on it. Which of them starts at boot changes last.
-    async fn switch(&self, retained: &[RetainedMessage]) -> anyhow::Result<()> {
+    /// messages on it. If they are `known` to be all that the previous one had, the
+    /// new one is not to have others of when it was last used.
+    async fn switch(&self, retained: &[RetainedMessage], known: bool) -> anyhow::Result<()> {
         let manager = &*self.service_manager;
         let (target, previous) = (self.broker.service(), self.broker.other().service());
         let target_service = SystemService::new(target);
@@ -481,12 +527,77 @@ impl BrokerUseCmd {
         wait_until_reachable(&self.mqtt, self.start_timeout)
             .await
             .with_context(|| not_serving(target))?;
+        if known {
+            self.clear_outdated(retained)
+                .await
+                .with_context(|| format!("Failed to clear old retained messages on {target}"))?;
+        }
         publish_retained(&self.mqtt, retained)
             .await
-            .with_context(|| format!("Failed to publish the retained messages on {target}"))?;
+            .with_context(|| format!("Failed to publish the retained messages on {target}"))
+    }
 
+    /// What a broker had when this command last switched away from it
+    fn last_retained(&self, broker: &str) -> Utf8PathBuf {
+        self.data_dir.join(format!("last-retained-{broker}.jsonl"))
+    }
+
+    /// Clears the retained messages that the new broker had already when it was last
+    /// used, and the previous one has no more: cleared alarms and removed child devices
+    /// would come back otherwise. Others are of clients that are quicker to connect to
+    /// the new broker than this command: these stay
+    async fn clear_outdated(&self, retained: &[RetainedMessage]) -> anyhow::Result<()> {
+        let target = self.broker.service();
+        let last = self.last_retained(target);
+        if !last.exists() {
+            return Ok(());
+        }
+        let topics: std::collections::HashSet<_> = retained.iter().map(|m| &m.topic).collect();
+        let old = load_retained(&last).await.unwrap_or_else(|err| {
+            say(format!(
+                "Warning: {target} may still have retained messages of when it was last used: {err:#}"
+            ));
+            Vec::new()
+        });
+        let mut old: std::collections::HashMap<_, _> = old
+            .into_iter()
+            .filter(|m| !topics.contains(&m.topic))
+            .map(|m| (m.topic, m.payload))
+            .collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        let connection = mqtt_channel::Connection::new(&self.mqtt.config("clear")?).await?;
+        let mut cleared = 0;
+        let topics: Vec<_> = old.keys().cloned().collect();
+        let topics: Vec<_> = topics.iter().map(String::as_str).collect();
+        // Each one as soon as it is read, as a client may publish a new one any time
+        let mut clear = |message: &MqttMessage| {
+            let was = old.remove(&message.topic.name);
+            if was.as_ref() == Some(&RetainedMessage::from_mqtt(message).payload) {
+                let empty = MqttMessage::new(&message.topic, "").with_retain();
+                let empty = empty.with_qos(QoS::AtLeastOnce);
+                cleared += usize::from(connection.published.unbounded_send(empty).is_ok());
+            }
+            was.is_some()
+        };
+        receive_topics(&self.mqtt, &topics, &mut clear).await?;
+        connection.close().await;
+        if cleared > 0 {
+            say(format!(
+                "Cleared {cleared} retained messages that {target} still had of when it was last used"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes the new broker the one that starts at boot
+    async fn start_at_boot(&self) -> anyhow::Result<()> {
+        let manager = &*self.service_manager;
+        let (target, previous) = (self.broker.service(), self.broker.other().service());
+        let previous_service = SystemService::new(previous);
         manager
-            .enable_service(target_service)
+            .enable_service(SystemService::new(target))
             .await
             .with_context(|| format!("Failed to enable {target}"))?;
         if let Err(err) = manager.disable_service(previous_service).await {
@@ -744,57 +855,156 @@ impl RetainedMessage {
     }
 }
 
-/// Reads every retained message of the broker: they are delivered with the
-/// retain flag when subscribing, and the broker has sent them all once none
-/// has arrived for a moment (live messages, without the flag, are ignored)
-async fn read_retained(
+/// None has arrived for this long: the broker has sent its retained messages
+const QUIET: Duration = Duration::from_millis(1500);
+
+/// The retained messages of a broker
+struct Retained {
+    messages: Vec<RetainedMessage>,
+    /// How many more the broker says it has, which it does not send. tedge-broker does
+    /// not say it, nor mosquitto with `sys_interval 0`
+    missing: usize,
+}
+
+fn missing_messages(broker: &str, read: usize, missing: usize) -> String {
+    format!(
+        "{broker} has {missing} more retained messages than the {read} it sends. Either thin-edge.io's \
+        clients cannot see them, as an ACL of {broker} forbids it or their topics start with `$`, or \
+        mosquitto drops them: then add `max_queued_messages 0` to its configuration, restart it, and try again"
+    )
+}
+
+/// Reads the retained messages of the broker, and checks how many it says it has.
+///
+/// mosquitto drops those that do not fit into its queue for the client, of
+/// `max_queued_messages` (1000 by default). With QoS 0, the queue is for what the
+/// connection cannot take at once, so different ones are missing each time: this
+/// subscribes again until there are none.
+async fn read_retained(mqtt: &MqttTarget, timeout: Duration) -> anyhow::Result<Retained> {
+    /// Fewer than that fit into any queue
+    const FEW: usize = 500;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut retained = std::collections::BTreeMap::<String, RetainedMessage>::new();
+    // With their own QoS, up to 1; the ones read later get QoS 1
+    let mut qos = QoS::AtLeastOnce;
+    let mut with_count = true;
+    // What the broker says it has
+    let mut total = None;
+    loop {
+        let mut filter = TopicFilter::empty();
+        if with_count {
+            // First, as they are sent in this order
+            filter.add_all(TopicFilter::with_qos("$SYS/#", qos)?);
+        }
+        filter.add_all(TopicFilter::with_qos("#", qos)?);
+        let before = retained.len();
+        let (mut count, mut of_broker) = (None, 0);
+        let mut keep = |message: &MqttMessage| {
+            let topic = &message.topic.name;
+            if topic.starts_with("$SYS/") {
+                // They are counted too
+                of_broker += 1;
+                if topic == "$SYS/broker/retained messages/count" {
+                    count = message
+                        .payload_str()
+                        .ok()
+                        .and_then(|c| c.parse::<usize>().ok());
+                }
+                return false;
+            }
+            let message = RetainedMessage::from_mqtt(message);
+            match retained.get_mut(topic) {
+                Some(known) => known.payload = message.payload,
+                None => {
+                    let qos = if qos == QoS::AtMostOnce {
+                        1
+                    } else {
+                        message.qos
+                    };
+                    retained.insert(topic.clone(), RetainedMessage { qos, ..message });
+                }
+            }
+            false
+        };
+        let in_time = match receive_retained(mqtt, filter, deadline, &mut keep).await {
+            Err(err) if with_count && is_refused(&err) => {
+                with_count = false;
+                continue;
+            }
+            received => received?,
+        };
+        if in_time {
+            total = count.map(|count| count.saturating_sub(of_broker));
+        } else if before == 0 {
+            bail!(
+                "retained messages kept arriving for {}s; raise --timeout",
+                timeout.as_secs()
+            );
+        }
+        let missing = total.unwrap_or(0).saturating_sub(retained.len());
+        // The count may be some seconds old, or not known
+        let complete = missing == 0 && (retained.len() < FEW || retained.len() == before);
+        if complete || !in_time {
+            return Ok(Retained {
+                messages: retained.into_values().collect(),
+                missing,
+            });
+        }
+        qos = QoS::AtMostOnce;
+    }
+}
+
+fn is_refused(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref(),
+        Some(mqtt_channel::MqttError::SubscriptionFailure)
+    )
+}
+
+/// Subscribes, and passes on the retained messages: they are delivered with the
+/// retain flag, and the broker has sent them all once none has arrived for a moment
+/// (live messages, without the flag, are ignored). Stops earlier if `done` says so.
+/// Returns whether it was finished before the deadline.
+async fn receive_retained(
     mqtt: &MqttTarget,
-    timeout: Duration,
-) -> anyhow::Result<Vec<RetainedMessage>> {
-    const QUIET: Duration = Duration::from_millis(1500);
+    filter: TopicFilter,
+    deadline: tokio::time::Instant,
+    done: &mut (dyn FnMut(&MqttMessage) -> bool + Send),
+) -> anyhow::Result<bool> {
     let config = mqtt
         .config("read")?
-        .with_subscriptions(TopicFilter::with_qos("#", QoS::AtLeastOnce)?)
+        .with_subscriptions(filter)
         // The client drops QoS 0 messages when its queue is full, and a broker
         // sends all its retained messages at once: none may be lost here
         .with_queue_capacity(1_000_000);
     let mut connection = mqtt_channel::Connection::new(&config)
         .await
         .context("connecting to the current broker")?;
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut retained = std::collections::BTreeMap::new();
-    let mut complete = false;
-    loop {
-        let wait = QUIET.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-        match tokio::time::timeout(wait, connection.received.next()).await {
-            Ok(Some(message)) if message.retain => {
-                let message = RetainedMessage::from_mqtt(&message);
-                // An empty retained message clears the topic: nothing to keep
-                if message.payload.is_empty() {
-                    retained.remove(&message.topic);
-                } else {
-                    retained.insert(message.topic.clone(), message);
+    let mut last = tokio::time::Instant::now();
+    let in_time = loop {
+        let wait = deadline.min(last + QUIET);
+        let received = tokio::time::timeout_at(wait, connection.received.next()).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break false;
+        }
+        match received {
+            // An empty retained message clears the topic: nothing to keep
+            Ok(Some(message)) if message.retain && !message.payload_bytes().is_empty() => {
+                last = now;
+                if done(&message) {
+                    break true;
                 }
             }
+            // These may never stop
+            Ok(Some(_live)) if now >= last + QUIET => break true,
             Ok(Some(_live)) => {}
             Ok(None) => bail!("the current broker closed the connection"),
-            Err(_elapsed) => {
-                complete = tokio::time::Instant::now() < deadline;
-                break;
-            }
+            Err(_elapsed) => break true,
         }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-    }
+    };
     connection.close().await;
-    if !complete {
-        bail!(
-            "retained messages kept arriving for {}s; raise --timeout",
-            timeout.as_secs()
-        );
-    }
-    Ok(retained.into_values().collect())
+    Ok(in_time)
 }
 
 /// Publishes retained messages, and checks that the broker has them: it may refuse some,
@@ -827,17 +1037,45 @@ async fn publish_retained(mqtt: &MqttTarget, messages: &[RetainedMessage]) -> an
         .await
         .context("the broker does not acknowledge the messages")??;
 
-    let kept = read_retained(mqtt, timeout).await?;
-    let is_missing =
-        |m: &&RetainedMessage| !m.payload.is_empty() && !kept.iter().any(|k| k.topic == m.topic);
-    let mut missing = messages.iter().filter(is_missing);
-    if let Some(first) = missing.next() {
+    let mut missing: std::collections::BTreeSet<&str> = messages
+        .iter()
+        .filter(|m| !m.payload.is_empty())
+        .map(|m| m.topic.as_str())
+        .collect();
+    let expected: Vec<&str> = missing.iter().copied().collect();
+    receive_topics(mqtt, &expected, &mut |message| {
+        missing.remove(message.topic.name.as_str())
+    })
+    .await?;
+    if let Some(first) = missing.first() {
         bail!(
-            "the broker did not keep {} of the {} messages, such as the one on {}",
-            1 + missing.count(),
+            "the broker did not keep {} of the {} messages, such as the one on {first}",
+            missing.len(),
             messages.len(),
-            first.topic
         );
+    }
+    Ok(())
+}
+
+/// Passes on the retained messages of these topics, a few at a time: mosquitto drops
+/// those that do not fit into its queue. `each` returns whether it is the first of a topic
+async fn receive_topics(
+    mqtt: &MqttTarget,
+    topics: &[&str],
+    each: &mut (dyn FnMut(&MqttMessage) -> bool + Send),
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    for topics in topics.chunks(100) {
+        let mut filter = TopicFilter::empty();
+        for topic in topics {
+            filter.add_all(TopicFilter::new(topic)?);
+        }
+        let mut left = topics.len();
+        receive_retained(mqtt, filter, deadline, &mut |message: &MqttMessage| {
+            left -= usize::from(each(message));
+            left == 0
+        })
+        .await?;
     }
     Ok(())
 }
@@ -905,6 +1143,8 @@ impl Command for RestoreRetainedCmd {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use tedge_system_services::ServiceCommandOutcome;
     use tedge_system_services::SystemServiceError;
     use test_case::test_case;
@@ -939,6 +1179,17 @@ mod tests {
         (running, target)
     }
 
+    async fn read_all(
+        mqtt: &MqttTarget,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<RetainedMessage>> {
+        let read = read_retained(mqtt, timeout).await?;
+        if read.missing > 0 {
+            bail!(missing_messages("it", read.messages.len(), read.missing));
+        }
+        Ok(read.messages)
+    }
+
     fn message(topic: &str, payload: &[u8], qos: u8) -> RetainedMessage {
         RetainedMessage {
             topic: topic.into(),
@@ -963,9 +1214,7 @@ mod tests {
         ];
         publish_retained(&old_mqtt, &state).await.unwrap();
 
-        let read = read_retained(&old_mqtt, Duration::from_secs(10))
-            .await
-            .unwrap();
+        let read = read_all(&old_mqtt, Duration::from_secs(10)).await.unwrap();
         let mut expected = state.clone();
         expected.sort_by(|a, b| a.topic.cmp(&b.topic));
         assert_eq!(read, expected);
@@ -977,9 +1226,7 @@ mod tests {
 
         publish_retained(&new_mqtt, &loaded).await.unwrap();
         assert_eq!(
-            read_retained(&new_mqtt, Duration::from_secs(10))
-                .await
-                .unwrap(),
+            read_all(&new_mqtt, Duration::from_secs(10)).await.unwrap(),
             expected
         );
 
@@ -988,12 +1235,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_messages_are_read_from_a_busy_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let (running, mqtt) = broker(dir).await;
+        publish_retained(&mqtt, &state()).await.unwrap();
+        let config = mqtt.config("sensor").unwrap();
+        let mut sensor = mqtt_channel::Connection::new(&config).await.unwrap();
+        let measurements = async {
+            loop {
+                let topic = Topic::new_unchecked("te/device/main///m/");
+                let sent = sensor.published.send(MqttMessage::new(&topic, "{}"));
+                sent.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            _ = measurements => {}
+            read = read_all(&mqtt, Duration::from_secs(5)) => assert_eq!(read.unwrap(), state()),
+        }
+        running.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn an_empty_broker_has_no_retained_messages() {
         let dir = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(dir.path()).unwrap();
         let (running, mqtt) = broker(dir).await;
         assert_eq!(
-            read_retained(&mqtt, Duration::from_secs(10)).await.unwrap(),
+            read_all(&mqtt, Duration::from_secs(10)).await.unwrap(),
             vec![]
         );
         running.stop().await.unwrap();
@@ -1006,7 +1276,7 @@ mod tests {
             port: free_port(),
             auth: Default::default(),
         };
-        assert!(read_retained(&mqtt, Duration::from_secs(2)).await.is_err());
+        assert!(read_all(&mqtt, Duration::from_secs(2)).await.is_err());
     }
 
     /// A device whose services are real brokers on one port, which keep nothing when
@@ -1016,6 +1286,10 @@ mod tests {
         fail: Vec<&'static str>,
         running: std::sync::Mutex<Vec<(String, tedge_broker::RunningBroker)>>,
         enabled: std::sync::Mutex<Vec<String>>,
+        /// Brokers started from now on keep their state when they stop, as real ones do
+        persistent: AtomicBool,
+        /// Retained messages of a client that connects as soon as a broker is started
+        early: std::sync::Mutex<Vec<RetainedMessage>>,
         dir: tempfile::TempDir,
     }
 
@@ -1037,6 +1311,8 @@ mod tests {
                 fail: fail.to_vec(),
                 running: Default::default(),
                 enabled: std::sync::Mutex::new(vec!["mosquitto".into()]),
+                persistent: AtomicBool::new(false),
+                early: Default::default(),
                 dir: tempfile::tempdir().unwrap(),
             });
             let toml = format!(
@@ -1055,10 +1331,14 @@ mod tests {
 
         async fn start(&self, name: &str, more: &str) -> bool {
             let conf = self.path().join(format!("{name}.broker"));
-            let text = format!(
+            let mut text = format!(
                 "listen: 127.0.0.1:0\nmqtt {{ listen: 127.0.0.1:{} }}\n{more}",
                 self.mqtt.port
             );
+            if self.persistent.load(Ordering::Relaxed) {
+                let state = self.path().join(format!("{name}-state"));
+                text += &format!("jetstream {{ store_dir: \"{state}\" }}\n");
+            }
             std::fs::write(&conf, text).unwrap();
             let config = tedge_broker::Config::from_file(&conf).await.unwrap();
             let Ok(broker) = tedge_broker::start(config).await else {
@@ -1066,6 +1346,27 @@ mod tests {
             };
             self.running.lock().unwrap().push((name.into(), broker));
             true
+        }
+
+        /// Puts a message into the state of a broker that is not running
+        async fn start_on_free_port(&self, name: &str, message: &RetainedMessage) -> bool {
+            let mqtt = MqttTarget {
+                port: free_port(),
+                ..self.mqtt.clone()
+            };
+            let conf = self.path().join("other.broker");
+            let state = self.path().join(format!("{name}-state"));
+            let text = format!(
+                "listen: 127.0.0.1:0\nmqtt {{ listen: 127.0.0.1:{} }}\n\
+                 jetstream {{ store_dir: \"{state}\" }}\n",
+                mqtt.port
+            );
+            std::fs::write(&conf, text).unwrap();
+            let config = tedge_broker::Config::from_file(&conf).await.unwrap();
+            let broker = tedge_broker::start(config).await.unwrap();
+            let published = publish_retained(&mqtt, std::slice::from_ref(message)).await;
+            broker.stop().await.unwrap();
+            published.is_ok()
         }
 
         async fn stop(&self, name: &str) {
@@ -1105,9 +1406,11 @@ mod tests {
                 mqtt: self.mqtt.clone(),
                 broker,
                 backup: self.path().join("backup"),
+                data_dir: self.path().into(),
                 timeout: Duration::from_secs(10),
                 start_timeout: Duration::from_secs(2),
                 allow_wider_access: false,
+                allow_missing_retained: false,
                 mosquitto_conf: self.path().join("mosquitto.conf"),
             };
             change(&mut cmd);
@@ -1117,7 +1420,7 @@ mod tests {
         async fn assert_on(&self, broker: &str) {
             assert_eq!(self.running(), [broker]);
             assert_eq!(self.enabled(), [broker]);
-            let kept = read_retained(&self.mqtt, Duration::from_secs(10)).await;
+            let kept = read_all(&self.mqtt, Duration::from_secs(10)).await;
             assert_eq!(kept.unwrap(), state());
         }
     }
@@ -1168,7 +1471,11 @@ mod tests {
                             permissions: { publish: { deny: \"te.>\" } } } ] }\nno_auth_user: u\n";
                         ok = self.start(&name, more).await;
                     }
-                    "start" => ok = self.start(&name, "").await,
+                    "start" => {
+                        ok = self.start(&name, "").await;
+                        let early = std::mem::take(&mut *self.early.lock().unwrap());
+                        publish_retained(&self.mqtt, &early).await.unwrap();
+                    }
                     "stop" => self.stop(&name).await,
                     "enable" => self.enabled.lock().unwrap().push(name),
                     "disable" => self.enabled.lock().unwrap().retain(|e| *e != name),
@@ -1263,6 +1570,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_changes_when_some_retained_messages_are_missing() {
+        let device = Device::with_mosquitto(&[]).await;
+        // As mosquitto tells how many it has
+        let count = message("$SYS/broker/retained messages/count", b"5", 1);
+        publish_retained(&device.mqtt, &[count]).await.unwrap();
+        let short = |cmd: &mut BrokerUseCmd| cmd.timeout = Duration::from_secs(4);
+        let err = device.use_with(BrokerName::TedgeBroker, short).await;
+        let err = format!("{:#}", err.unwrap_err());
+        assert!(err.contains("3 more retained messages than the 1"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("ACL"), "{err}");
+        assert_eq!(device.running(), ["mosquitto"]);
+        assert_eq!(device.enabled(), ["mosquitto"]);
+
+        // One that clients cannot see would be in the way for good
+        let allow = |cmd: &mut BrokerUseCmd| {
+            short(cmd);
+            cmd.allow_missing_retained = true;
+        };
+        let switched = device.use_with(BrokerName::TedgeBroker, allow).await;
+        switched.unwrap();
+        device.assert_on("tedge-broker").await;
+    }
+
+    #[tokio::test]
     async fn a_failed_switch_restores_the_listener_in_tedge_toml() {
         let device = Device::with_mosquitto(&["start tedge-broker"]).await;
         // The clients use a listener of mosquitto that tedge-broker has to take over
@@ -1304,6 +1636,182 @@ mod tests {
             .await
             .unwrap();
         device.assert_on("tedge-broker").await;
+    }
+
+    #[tokio::test]
+    async fn messages_cleared_on_one_broker_do_not_come_back_on_the_other() {
+        let device = Device::with_mosquitto(&[]).await;
+        device.persistent.store(true, Ordering::Relaxed);
+        let alarm = message("te/device/main///a/temp", b"{}", 1);
+        // What the broker itself says is not for the switch to clear
+        let own = "te/device/main/service/tedge-broker";
+        let health = message(&format!("{own}/status/health"), b"{}", 1);
+        publish_retained(&device.mqtt, std::slice::from_ref(&alarm))
+            .await
+            .unwrap();
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        device.use_broker(BrokerName::Mosquitto).await.unwrap();
+        let read = || read_all(&device.mqtt, Duration::from_secs(10));
+        assert_eq!(read().await.unwrap(), [state(), vec![alarm]].concat());
+
+        // The alarm is cleared, the child device is removed
+        let clear = ["te/device/main///a/temp", "te/device/child1//"];
+        let clear = clear.map(|topic| message(topic, b"", 1));
+        publish_retained(&device.mqtt, &clear).await.unwrap();
+        assert_eq!(read().await.unwrap(), vec![]);
+
+        assert!(device.start_on_free_port("tedge-broker", &health).await);
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(device.running(), ["tedge-broker"]);
+        assert_eq!(read().await.unwrap(), vec![health.clone()]);
+
+        // A damaged file does not prevent the switch
+        device.use_broker(BrokerName::Mosquitto).await.unwrap();
+        let last = device.path().join("last-retained-tedge-broker.jsonl");
+        assert_eq!(load_retained(&last).await.unwrap(), vec![health.clone()]);
+        std::fs::write(&last, "{").unwrap();
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(read().await.unwrap(), vec![health.clone()]);
+
+        // When the messages of the current broker are not known, those of the new one stay
+        device.use_broker(BrokerName::Mosquitto).await.unwrap();
+        publish_retained(&device.mqtt, &state()).await.unwrap();
+        device.stop("mosquitto").await;
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(read().await.unwrap(), vec![health]);
+    }
+
+    #[tokio::test]
+    async fn messages_that_a_client_publishes_during_the_switch_are_kept() {
+        let device = Device::with_mosquitto(&[]).await;
+        device.persistent.store(true, Ordering::Relaxed);
+        let read = || read_all(&device.mqtt, Duration::from_secs(10));
+        let [fire, temp, old_temp] = [
+            message("te/device/main///a/fire", b"{}", 1),
+            message("te/device/main///a/temp", br#"{"text":"again"}"#, 1),
+            message("te/device/main///a/temp", b"{}", 1),
+        ];
+        // Before tedge-broker was ever used
+        *device.early.lock().unwrap() = vec![fire.clone()];
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        let kept = [state(), vec![fire.clone()]].concat();
+        assert_eq!(read().await.unwrap(), kept);
+
+        // And when it has old state: an alarm that was cleared, and is raised again
+        publish_retained(&device.mqtt, &[old_temp]).await.unwrap();
+        device.use_broker(BrokerName::Mosquitto).await.unwrap();
+        let clear = ["te/device/main///a/fire", "te/device/main///a/temp"];
+        let clear = clear.map(|topic| message(topic, b"", 1));
+        publish_retained(&device.mqtt, &clear).await.unwrap();
+        *device.early.lock().unwrap() = vec![temp.clone()];
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(read().await.unwrap(), [state(), vec![temp]].concat());
+    }
+
+    #[tokio::test]
+    async fn using_the_running_broker_makes_it_the_one_that_starts_at_boot() {
+        let device = Device::with_mosquitto(&[]).await;
+        // systemctl start tedge-broker, which conflicts with mosquitto
+        device.stop("mosquitto").await;
+        assert!(device.start("tedge-broker", "").await);
+
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(device.running(), ["tedge-broker"]);
+        assert_eq!(device.enabled(), ["tedge-broker"]);
+    }
+
+    #[tokio::test]
+    async fn starting_the_enabled_broker_disables_the_other_one() {
+        let device = Device::with_mosquitto(&[]).await;
+        device.stop("mosquitto").await;
+        *device.enabled.lock().unwrap() = vec!["mosquitto".into(), "tedge-broker".into()];
+
+        device.use_broker(BrokerName::TedgeBroker).await.unwrap();
+        assert_eq!(device.running(), ["tedge-broker"]);
+        assert_eq!(device.enabled(), ["tedge-broker"]);
+    }
+
+    /// Kills the process when the test ends
+    struct Mosquitto(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
+
+    impl Drop for Mosquitto {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The real one, if it is installed
+    async fn mosquitto(more: &str) -> Option<(Mosquitto, MqttTarget)> {
+        let port = free_port();
+        assert!(port > 30000);
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("mosquitto.conf");
+        let text =
+            format!("listener {port} 127.0.0.1\nallow_anonymous true\nsys_interval 1\n{more}");
+        std::fs::write(&conf, text).unwrap();
+        let child = std::process::Command::new("mosquitto")
+            .arg("-c")
+            .arg(&conf)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let mosquitto = Mosquitto(child, dir);
+        let mqtt = MqttTarget {
+            host: "127.0.0.1".into(),
+            port,
+            auth: Default::default(),
+        };
+        let start = Duration::from_secs(10);
+        wait_until_reachable(&mqtt, start).await.unwrap();
+        Some((mosquitto, mqtt))
+    }
+
+    // Far more than its max_queued_messages, 1000 by default
+    #[test_case("", 3000, 20)]
+    // These do not even fit into the buffers of the connection
+    #[test_case("", 5000, 5000)]
+    #[test_case("max_queued_messages 0\n", 5000, 5000)]
+    #[tokio::test]
+    async fn no_retained_message_of_mosquitto_is_lost_unnoticed(
+        config: &str,
+        n: usize,
+        size: usize,
+    ) {
+        let Some((_mosquitto, mqtt)) = mosquitto(config).await else {
+            eprintln!("skipped: mosquitto is not installed");
+            return;
+        };
+        let payload = vec![b'x'; size];
+        let messages: Vec<_> = (0..n)
+            .map(|i| message(&format!("te/device/child{i:05}//"), &payload, 1))
+            .collect();
+        publish_retained(&mqtt, &messages).await.unwrap();
+        // It updates its count every second
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        match read_all(&mqtt, Duration::from_secs(10)).await {
+            Ok(read) => assert!(read == messages, "{} of {n}", read.len()),
+            Err(err) if config.is_empty() && size > 1000 => {
+                let err = err.to_string();
+                assert!(err.contains("more retained messages than"), "{err}");
+            }
+            Err(err) => panic!("{err:#}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retained_message_that_mosquitto_does_not_show_is_missing() {
+        let Some((_mosquitto, mqtt)) = mosquitto("").await else {
+            eprintln!("skipped: mosquitto is not installed");
+            return;
+        };
+        let hidden = message("$app/state", b"{}", 1);
+        let messages = [state(), vec![hidden]].concat();
+        publish_retained(&mqtt, &messages).await.unwrap();
+        // It updates its count every second
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let read = read_retained(&mqtt, Duration::from_secs(4)).await.unwrap();
+        assert_eq!((read.messages, read.missing), (state(), 1));
     }
 
     #[test]

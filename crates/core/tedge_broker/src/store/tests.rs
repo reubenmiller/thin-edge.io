@@ -63,7 +63,12 @@ fn messages_get_consecutive_sequences_and_read_back() {
     assert_eq!(append(&mut store, "a", "one"), 1);
     assert_eq!(append(&mut store, "b", "two"), 2);
     store
-        .append(b"c", Some(b"NATS/1.0\r\nK: v\r\n\r\n"), b"three", 42)
+        .append(
+            b"c",
+            Some(b"NATS/1.0\r\nK: v\r\n\r\n"),
+            b"three",
+            i64::MAX - 42,
+        )
         .unwrap();
 
     let msg = store.get(3).unwrap().unwrap();
@@ -72,7 +77,7 @@ fn messages_get_consecutive_sequences_and_read_back() {
         msg.headers.as_deref(),
         Some(&b"NATS/1.0\r\nK: v\r\n\r\n"[..])
     );
-    assert_eq!(msg.timestamp, 42);
+    assert_eq!(msg.timestamp, i64::MAX - 42);
     assert_eq!(payloads(&mut store), vec!["one", "two", "three"]);
     assert_eq!(store.get(4).unwrap(), None);
 }
@@ -776,12 +781,12 @@ fn a_purge_far_ahead_of_the_segments_is_applied_at_once() {
 fn timestamps_far_apart_are_stored_without_overflow() {
     let t = TestStore::new();
     let mut store = t.open(StoreConfig::default());
-    store.append(b"s", None, b"a", i64::MAX).unwrap();
-    store.append(b"s", None, b"b", i64::MIN).unwrap();
+    store.append(b"s", None, b"a", i64::MIN).unwrap();
+    store.append(b"s", None, b"b", i64::MAX).unwrap();
     drop(store);
     let mut store = t.open(StoreConfig::default());
-    assert_eq!(store.get(1).unwrap().unwrap().timestamp, i64::MAX);
-    assert_eq!(store.get(2).unwrap().unwrap().timestamp, i64::MIN);
+    assert_eq!(store.get(1).unwrap().unwrap().timestamp, i64::MIN);
+    assert_eq!(store.get(2).unwrap().unwrap().timestamp, i64::MAX);
 }
 
 #[test]
@@ -1168,5 +1173,157 @@ fn what_the_limits_removed_does_not_come_back_once_others_are_deleted() {
             assert_eq!(payloads(&mut store), left, "{removed} {raise}");
             assert_eq!(store.state().first_seq, removed as u64 + 1);
         }
+    }
+}
+
+#[test]
+fn a_segment_that_cannot_be_read_costs_only_its_messages() {
+    for damaged in ["first", "middle", "last"] {
+        let t = TestStore::new();
+        let mut store = t.open(small_segments());
+        for i in 1..=60 {
+            append(&mut store, "s", &format!("message {i}"));
+        }
+        drop(store);
+        let files = t.segment_files();
+        let n = match damaged {
+            "first" => 0,
+            "middle" => 1,
+            _ => files.len() - 1,
+        };
+        let start = |n: usize| {
+            files
+                .get(n)
+                .map_or(61, |f: &String| f[..20].parse().unwrap())
+        };
+        // Reading a directory fails, as reading a bad block of the flash does
+        let bad = t.path.join(&files[n]);
+        std::fs::remove_file(&bad).unwrap();
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("content"), "x").unwrap();
+
+        let mut left: Vec<String> = (1..=60)
+            .filter(|i| !(start(n)..start(n + 1)).contains(i))
+            .map(|i| format!("message {i}"))
+            .collect();
+        for round in 0..2 {
+            let mut store = t.open(small_segments());
+            assert_eq!(payloads(&mut store), left, "{damaged}");
+            assert_eq!(store.state().msgs, left.len() as u64);
+            append(&mut store, "s", &format!("new {round}"));
+            left.push(format!("new {round}"));
+            // Goes through all segments
+            for seq in 1..=30 {
+                store.delete(seq).unwrap();
+            }
+            left = payloads(&mut store);
+            store.sync().unwrap();
+        }
+        // Kept, for whoever wants to try to read it
+        let kept = t.path.join(format!("{}.damaged", files[n]));
+        assert!(kept.join("content").exists());
+    }
+}
+
+/// Whose name leads to itself: reading it fails, but not because the disk does.
+/// A stand-in for a broker that has too many open files
+#[cfg(unix)]
+fn replace_with_loop(path: &Utf8Path) {
+    std::fs::remove_file(path).unwrap();
+    std::os::unix::fs::symlink(path, path).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_segment_that_cannot_be_read_for_now_stays() {
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 1..=60 {
+        append(&mut store, "s", &format!("message {i}"));
+    }
+    drop(store);
+    let files = t.segment_files();
+    let first = t.path.join(&files[0]);
+    let content = std::fs::read(&first).unwrap();
+    replace_with_loop(&first);
+    assert!(StreamStore::open(&t.path, small_segments()).is_err());
+    assert_eq!(t.segment_files(), files);
+
+    std::fs::remove_file(&first).unwrap();
+    std::fs::write(&first, content).unwrap();
+    assert_eq!(t.open(small_segments()).state().msgs, 60);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_purge_that_cannot_be_read_for_now_is_not_undone() {
+    let t = TestStore::new();
+    let mut store = t.open(StoreConfig::default());
+    append(&mut store, "s", "a");
+    store.purge().unwrap();
+    drop(store);
+    replace_with_loop(&t.path.join(HEAD_FILE));
+    assert!(StreamStore::open(&t.path, StoreConfig::default()).is_err());
+}
+
+#[test]
+fn a_head_file_that_cannot_be_read_does_not_make_the_messages_unusable() {
+    let t = TestStore::new();
+    append(&mut t.open(StoreConfig::default()), "s", "a");
+    std::fs::create_dir(t.path.join(HEAD_FILE)).unwrap();
+    assert_eq!(payloads(&mut t.open(StoreConfig::default())), vec!["a"]);
+}
+
+const SECOND: i64 = 1_000_000_000;
+
+#[test]
+fn messages_from_before_the_clock_is_set_are_as_old_as_the_ones_before_them() {
+    let now = now_nanos();
+    let t = TestStore::new();
+    // Over several segments
+    let config = StoreConfig {
+        max_age: Some(Duration::from_secs(7 * 86400)),
+        ..small_segments()
+    };
+    let mut store = t.open(config.clone());
+    let add = |store: &mut StreamStore, ts| store.append(b"s", None, b"x", ts).unwrap();
+    // Before the reboot, half an hour ago
+    for i in 0..10 {
+        add(&mut store, now - 1800 * SECOND + i * SECOND);
+    }
+    // After it, until the time is set
+    for i in 0..10 {
+        add(&mut store, 60 * SECOND + i * SECOND);
+    }
+    assert_eq!(store.seq_at_time(now - 3600 * SECOND).unwrap(), Some(1));
+    for i in 0..5 {
+        add(&mut store, now + i);
+    }
+    drop(store);
+    let mut store = t.open(config);
+    store.expire(now).unwrap();
+    assert_eq!(store.state().msgs, 25);
+    assert_eq!(store.seq_at_time(now - 3600 * SECOND).unwrap(), Some(1));
+    assert_eq!(store.seq_at_time(now).unwrap(), Some(21));
+}
+
+#[test]
+fn finds_messages_by_time_after_the_clock_went_back() {
+    // As at a boot with the time of the last shutdown, or a clock that is corrected
+    let start = now_nanos();
+    let t = TestStore::new();
+    let mut store = t.open(small_segments());
+    for i in 0..100 {
+        let ts = start + i * SECOND - if i < 50 { 0 } else { 70 * SECOND };
+        store.append(b"s", None, b"x", ts).unwrap();
+    }
+    for _ in 0..2 {
+        // 21 is the first one 20 seconds after the start, though later ones are older
+        for after in [0, 20, 49] {
+            let found = store.seq_at_time(start + after * SECOND).unwrap();
+            assert_eq!(found, Some(after as u64 + 1));
+        }
+        drop(store);
+        store = t.open(small_segments());
     }
 }

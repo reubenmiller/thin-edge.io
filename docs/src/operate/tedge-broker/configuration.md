@@ -69,9 +69,12 @@ As with mosquitto, an MQTT listener for clients outside the device, such as chil
 |---|---|
 | `mqtt.external.bind.port` | Port of the external listener; not set means no external listener |
 | `mqtt.external.bind.address` | Address to listen on; `0.0.0.0` when not set |
-| `mqtt.external.bind.interface` | Network interface to listen on: the broker listens on an address of this interface. If it has none when the broker starts, the broker warns and opens the listener once it has one |
+| `mqtt.external.bind.interface` | Network interface to listen on: the broker listens on an address of this interface. If it has none when the broker starts, the broker opens the listener once it has one |
 | `mqtt.external.cert_file`, `mqtt.external.key_file` | Server certificate and private key: clients connect over TLS when both are set |
 | `mqtt.external.ca_path` | CA certificates (a file or a directory): only clients with a certificate signed by one of them can connect. Needs TLS |
+
+If the address or port cannot be used when the broker starts, for example because the network is not up yet, the broker logs a warning,
+serves the clients on the device, and tries again until it can open the external listener.
 
 The external listener shares sessions and retained messages with the local one.
 Its clients can not [administrate the broker](#extra-listeners).
@@ -120,7 +123,7 @@ See [persistence and durability](persistence.md) for what is stored, and when it
 
 | Setting | Default | Description |
 |---|---|---|
-| `broker.mqtt.max_queued_messages` | `10000` | Messages queued for an MQTT session before new ones for it are dropped |
+| `broker.mqtt.max_queued_messages` | `10000` | Messages queued for an MQTT session before new ones for it are dropped; `0` for no limit |
 | `broker.mqtt.max_queued_bytes` | `16777216` (16 MiB) | Bytes queued for an MQTT session before new messages for it are dropped; `0` for no limit |
 | `broker.nats.max_pending` | `16777216` (16 MiB) | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer. One message always fits |
 | `broker.mqtt.max_packet_size` | `268435455` (256 MiB) | Largest MQTT packet a client may send. The broker holds a packet in memory while it receives it, so lower this on a device with little memory |

@@ -106,6 +106,9 @@ Options:
           
           Overrides `--debug`
 
+      --allow-missing-retained
+          Switch even if the current broker has retained messages that it does not send, which are not carried over then
+
   -h, --help
           Print help (see a summary with '-h')
 ```

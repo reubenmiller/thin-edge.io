@@ -18,9 +18,16 @@ group = "edge"
 
 The broker logs the user and group it switched to when it starts.
 If the user or the group does not exist, it does not start, and says which one is missing.
+When you change the user, restart the broker: it gives what it has stored in `broker.state.path` to the new user first.
 
 When it is started as any other user, the broker keeps that user: for example a systemd drop-in with `User=`,
 `tedge run all` in the `tedge` service (which runs as `tedge`), or a developer's shell.
+It cannot start then if its state belongs to another user (`Cannot read /var/tedge/broker/format: Permission denied`).
+Stop the broker, and give the state to the user it runs as:
+
+```sh
+sudo chown -R tedge:tedge /var/tedge/broker
+```
 
 As the broker is no longer root when it opens its listeners, it cannot listen on a port below 1024 by default.
 To use one, run it as the user directly, with the capability to bind such ports (`sudo systemctl edit tedge-broker`):
@@ -111,7 +118,7 @@ NATS_URL=nats://127.0.0.1:34222 tedge nats stream ls
 | Limit | Value |
 |---|---|
 | MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`, where `broker.mqtt.max_packet_size` lowers it; see `max_payload` for a [configuration file](configuration.md#config-file)) |
-| Messages queued per MQTT session | 10,000, set with `broker.mqtt.max_queued_messages` (`max_queued_messages` in the `mqtt` block of a configuration file) |
+| Messages queued per MQTT session | 10,000, set with `broker.mqtt.max_queued_messages` (`max_queued_messages` in the `mqtt` block of a configuration file). `0` in `tedge.toml` is no limit |
 | Bytes queued per MQTT session | 16 MiB, set with `broker.mqtt.max_queued_bytes` (`max_queued_bytes` in the `mqtt` block); one message always fits |
 | Bytes waiting for a NATS client | 16 MiB, set with `broker.nats.max_pending` (`max_pending` in a configuration file); one message always fits |
 | Client connections | As many as the open file limit allows, less an eighth (at least 64, at most 1,024) for the broker's own files. Set with `max_connections` in a configuration file |
@@ -171,8 +178,8 @@ On init systems other than systemd, `system.toml` needs the `is_enabled` action 
 ### Child devices cannot connect
 
 Check the warnings of the broker at start: it does not open the external listener when its TLS settings are incomplete.
-When `mqtt.external.bind.interface` has no address yet, or the address or port cannot be used, the broker tries again,
-at least every 30 seconds, and logs `Listening for MQTT clients on` with the address once it succeeds.
+When `mqtt.external.bind.interface` has no address yet, or the address or port cannot be used, the broker warns, serves the clients
+on the device, and tries again, at least every 30 seconds. It logs `Listening for MQTT clients on` with the address once it succeeds.
 With `broker.config_file`, the external listener has to be defined in that file.
 
 ### Retained messages are missing after switching from mosquitto

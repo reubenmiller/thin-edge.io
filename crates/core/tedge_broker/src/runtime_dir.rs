@@ -31,7 +31,7 @@ pub(crate) fn open(runtime: &Utf8Path, state: &Utf8Path) -> anyhow::Result<Utf8P
         _ => None,
     };
     if let Some(other) = other {
-        // Fails when there are none, as after a clean stop under systemd
+        // Fails when there are none
         let _ = std::fs::rename(runtime.with_file_name(other).join(&id), &dir);
     }
     create_private(&dir)?;

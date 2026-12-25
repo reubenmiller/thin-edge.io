@@ -13,8 +13,8 @@ use tracing::warn;
 /// Goes up when an earlier version could not read the files any more, or would
 /// misread them
 const FORMAT: u32 = 1;
-const FORMAT_FILE: &str = "format";
-const LOCK_FILE: &str = "lock";
+pub(crate) const FORMAT_FILE: &str = "format";
+pub(crate) const LOCK_FILE: &str = "lock";
 
 /// The state directory, locked until this is dropped or the process ends
 #[derive(Debug)]
@@ -32,12 +32,19 @@ pub(crate) fn open(dir: &Utf8Path) -> anyhow::Result<StateDir> {
     std::fs::create_dir_all(dir).with_context(|| format!("Cannot create {dir}"))?;
     let lock = lock(dir)?;
     let path = dir.join(FORMAT_FILE);
-    let format = match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim().parse().unwrap_or_else(|_| {
-            warn!("Ignoring {path}, which is damaged");
-            0
-        }),
+    let format = match std::fs::read(&path) {
+        Ok(text) => {
+            let text = String::from_utf8_lossy(&text);
+            text.trim().parse().unwrap_or_else(|_| {
+                warn!("Ignoring {path}, which is damaged");
+                0
+            })
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) if crate::files::is_unreadable(&e) => {
+            warn!("Ignoring {path}, which cannot be read: {e}");
+            0
+        }
         Err(e) => return Err(e).with_context(|| format!("Cannot read {path}")),
     };
     if format > FORMAT {
@@ -140,6 +147,19 @@ mod tests {
             let format = std::fs::read_to_string(dir.join(FORMAT_FILE)).unwrap();
             assert_eq!(format.trim(), "1");
         }
+    }
+
+    #[test]
+    fn a_format_that_cannot_be_read_as_text_is_damaged() {
+        let (_tmp, dir) = temp();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FORMAT_FILE), [0xff, 0xff]).unwrap();
+        open(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(FORMAT_FILE)).unwrap(), b"1\n");
+        // Reading a directory fails, as reading a bad block of the flash does
+        std::fs::remove_file(dir.join(FORMAT_FILE)).unwrap();
+        std::fs::create_dir(dir.join(FORMAT_FILE)).unwrap();
+        open(&dir).unwrap();
     }
 
     #[test]

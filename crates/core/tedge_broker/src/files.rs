@@ -18,6 +18,27 @@ pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<usize>
     std::os::windows::fs::FileExt::seek_read(file, buf, offset)
 }
 
+/// What the system says about a damaged disk or file system. The last two are for a
+/// wrong checksum or structure, of ext4 for example
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DAMAGED: &[i32] = &[
+    nix::errno::Errno::EIO as i32,
+    nix::errno::Errno::EBADMSG as i32,
+    nix::errno::Errno::EUCLEAN as i32,
+];
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const DAMAGED: &[i32] = &[nix::errno::Errno::EIO as i32];
+/// ERROR_CRC, ERROR_FILE_CORRUPT and ERROR_DISK_CORRUPT
+#[cfg(not(unix))]
+const DAMAGED: &[i32] = &[23, 1392, 1393];
+
+/// Whether a file could not be read because it is damaged, or not a file. Anything
+/// else, such as too many open files, may be over at the next start
+pub(crate) fn is_unreadable(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::IsADirectory
+        || e.raw_os_error().is_some_and(|code| DAMAGED.contains(&code))
+}
+
 /// Makes file creations, renames and removals in `dir` durable
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Utf8Path) -> Result<()> {
@@ -124,5 +145,16 @@ mod tests {
         assert_eq!(read_at(&file, &mut buf, 3).unwrap(), 4);
         assert_eq!(&buf, b"3456");
         assert_eq!(read_at(&file, &mut buf, 8).unwrap(), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_failing_disk_makes_a_file_unreadable() {
+        use nix::errno::Errno;
+        let unreadable = |errno: Errno| is_unreadable(&errno.into());
+        assert!(unreadable(Errno::EIO));
+        for errno in [Errno::EMFILE, Errno::ENFILE, Errno::ENOMEM, Errno::EACCES] {
+            assert!(!unreadable(errno), "{errno}");
+        }
     }
 }

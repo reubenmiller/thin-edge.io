@@ -7,9 +7,12 @@
 //! override for the broker. Started as any other user (a systemd override of
 //! `User=`, `tedge run all`, a developer), it stays that user.
 
+use crate::state_dir::FORMAT_FILE;
+use crate::state_dir::LOCK_FILE;
 use anyhow::bail;
 use anyhow::Context;
 use camino::Utf8Path;
+use camino::Utf8PathBuf;
 use nix::dir::Dir;
 use nix::fcntl::openat;
 use nix::fcntl::OFlag;
@@ -20,6 +23,8 @@ use nix::unistd::Group;
 use nix::unistd::Uid;
 use nix::unistd::User;
 use std::fs::File;
+use std::fs::Metadata;
+use std::fs::TryLockError;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use tedge_config::SystemConfig;
@@ -31,13 +36,17 @@ pub struct SwitchedTo {
     pub group: String,
 }
 
+/// Directories that could not be given to the user, with the reason
+pub type NotGiven = Vec<(Utf8PathBuf, std::io::Error)>;
+
 /// Switches to the user and group of system.toml if running as root. First gives
-/// `runtime_dir` to the user, creating it if needed, as only root can in /run; the
-/// broker runs without it if that fails, and the error is in the second result.
+/// `runtime_dir` to the user, creating it if needed, as only root can in /run, and
+/// `state_dir`. The broker is started even if that fails.
 pub fn switch_to_system_user(
     config_dir: &Utf8Path,
     runtime_dir: &Utf8Path,
-) -> anyhow::Result<Option<(SwitchedTo, std::io::Result<()>)>> {
+    state_dir: Option<&Utf8Path>,
+) -> anyhow::Result<Option<(SwitchedTo, NotGiven)>> {
     if !Uid::effective().is_root() {
         return Ok(None);
     }
@@ -48,13 +57,19 @@ pub fn switch_to_system_user(
     if uid.is_root() {
         return Ok(None);
     }
-    let given = give_runtime_dir(runtime_dir, uid, gid);
+    let mut not_given = Vec::new();
+    if let Err(e) = give_runtime_dir(runtime_dir, uid, gid) {
+        not_given.push((runtime_dir.to_owned(), e));
+    }
+    if let Some((dir, Err(e))) = state_dir.map(|dir| (dir, give_state_dir(dir, uid, gid))) {
+        not_given.push((dir.to_owned(), e));
+    }
     switch(&system.user, uid, gid)?;
     let to = SwitchedTo {
         user: system.user,
         group: system.group,
     };
-    Ok(Some((to, given)))
+    Ok(Some((to, not_given)))
 }
 
 fn resolve(user: &str, group: &str) -> anyhow::Result<(Uid, Gid)> {
@@ -85,13 +100,38 @@ fn give_runtime_dir(dir: &Utf8Path, uid: Uid, gid: Gid) -> std::io::Result<()> {
     if (meta.uid(), meta.gid()) == (uid.as_raw(), gid.as_raw()) {
         return Ok(());
     }
-    give_tree(top, meta.dev(), uid, gid, 0)
+    give_tree(top, &meta, uid, gid, 0)
+}
+
+/// Gives the state directory to the user if another one had it: that of
+/// system.toml before it was changed, or of a systemd unit with `User=`. The files
+/// are private, so the broker could not even start.
+fn give_state_dir(dir: &Utf8Path, uid: Uid, gid: Gid) -> std::io::Result<()> {
+    let is_given = |meta: &Metadata| (meta.uid(), meta.gid()) == (uid.as_raw(), gid.as_raw());
+    match std::fs::metadata(dir) {
+        Ok(meta) if !is_given(&meta) => {}
+        _ => return Ok(()),
+    }
+    let top = open_nofollow(nix::fcntl::AT_FDCWD, dir.as_std_path(), OFlag::O_DIRECTORY)?;
+    let meta = top.metadata()?;
+    // The user may be able to change tedge.toml, where the path is from, but must
+    // not get any other directory by that
+    if is_given(&meta) || open_nofollow(&top, FORMAT_FILE, OFlag::empty()).is_err() {
+        return Ok(());
+    }
+    // Held until all is given
+    let lock = open_nofollow(&top, LOCK_FILE, OFlag::empty());
+    if let Ok(Err(TryLockError::WouldBlock)) = lock.as_ref().map(File::try_lock) {
+        // This broker will not start, and the running one needs its files
+        return Ok(());
+    }
+    give_tree(top, &meta, uid, gid, 0)
 }
 
 /// Gives what is in a directory to the user, then the directory. The user may
 /// not be trusted: only what was opened here, without following links, is given,
-/// and neither a file that has another name elsewhere nor another file system.
-fn give_tree(dir: File, dev: u64, uid: Uid, gid: Gid, depth: usize) -> std::io::Result<()> {
+/// if it has the owner and file system of `top`, and no other name elsewhere.
+fn give_tree(dir: File, top: &Metadata, uid: Uid, gid: Gid, depth: usize) -> std::io::Result<()> {
     // The store's own directories are 3 deep
     if depth > 8 {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -107,11 +147,11 @@ fn give_tree(dir: File, dev: u64, uid: Uid, gid: Gid, depth: usize) -> std::io::
             continue;
         };
         let meta = file.metadata()?;
-        if meta.dev() != dev {
+        if (meta.dev(), meta.uid()) != (top.dev(), top.uid()) {
             continue;
         }
         if meta.is_dir() {
-            give_tree(file, dev, uid, gid, depth + 1)?;
+            give_tree(file, top, uid, gid, depth + 1)?;
         } else if meta.is_file() && meta.nlink() == 1 {
             fchown(&file, Some(uid), Some(gid))?;
         }
@@ -166,7 +206,7 @@ mod tests {
         let dir = Utf8Path::from_path(dir.path()).unwrap();
         std::fs::write(dir.join("system.toml"), "user = \"nobody\"\n").unwrap();
         assert_eq!(
-            switch_to_system_user(dir, "/nonexistent/tedge-broker".into())
+            switch_to_system_user(dir, "/nonexistent/tedge-broker".into(), None)
                 .unwrap()
                 .map(|(to, _)| to),
             None
@@ -235,6 +275,41 @@ mod tests {
         std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
         assert!(give_runtime_dir(&dir.join("link"), uid, gid).is_err());
         assert!(!owned(&outside));
+    }
+
+    #[test]
+    fn the_state_of_the_previous_user_is_given() {
+        let Some((uid, gid)) = another_owner() else {
+            eprintln!("skipped: this user has a single group");
+            return;
+        };
+        let owned = |path: &Utf8Path| {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            (meta.uid(), meta.gid()) == (uid.as_raw(), gid.as_raw())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(dir.path()).unwrap();
+        let state = dir.join("broker");
+        // Nothing yet: the broker creates it
+        give_state_dir(&state, uid, gid).unwrap();
+        assert!(!state.exists());
+
+        // Not the state of a broker, whatever tedge.toml says
+        std::fs::create_dir_all(state.join("mqtt-queue")).unwrap();
+        std::fs::write(state.join("mqtt-queue/1.seg"), "messages").unwrap();
+        give_state_dir(&state, uid, gid).unwrap();
+        assert!(!owned(&state) && !owned(&state.join("mqtt-queue/1.seg")));
+
+        // In use by another broker, as the previous user
+        let running = crate::state_dir::open(&state).unwrap();
+        give_state_dir(&state, uid, gid).unwrap();
+        assert!(!owned(&state));
+        drop(running);
+
+        give_state_dir(&state, uid, gid).unwrap();
+        for given in ["", "format", "lock", "mqtt-queue", "mqtt-queue/1.seg"] {
+            assert!(owned(&state.join(given)), "{given}");
+        }
     }
 
     #[test]

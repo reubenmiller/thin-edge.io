@@ -36,6 +36,7 @@
 //! header, that stays the same wherever it is moved to; ids grow, so records
 //! come back in the order they were first written after a restart.
 
+use crate::files::is_unreadable;
 use crate::store::StoreConfig;
 use crate::store::StoreError;
 use crate::store::StoredMessage;
@@ -194,10 +195,14 @@ impl Journal {
         let recent = recent.filter(|_| !sync_always).and_then(|dir| {
             // What cannot be read back there is lost, but not the rest
             StreamStore::open(dir, recent_config.clone())
-                .or_else(|e| {
-                    warn!("Discarding the {name} in {dir}: {e}");
-                    let _ = std::fs::remove_dir_all(dir);
-                    StreamStore::open(dir, recent_config.clone())
+                .or_else(|e| match e {
+                    // The next start may be able to read them
+                    StoreError::Io { ref source, .. } if !is_unreadable(source) => Err(e),
+                    e => {
+                        warn!("Discarding the {name} in {dir}: {e}");
+                        let _ = std::fs::remove_dir_all(dir);
+                        StreamStore::open(dir, recent_config.clone())
+                    }
                 })
                 .inspect_err(|e| warn!("The {name} go to disk directly: {e}"))
                 .ok()
@@ -530,6 +535,23 @@ impl Journal {
     /// moves them to the disk and syncs it, off the async runtime. Run on a
     /// timer, and with an age of zero to stop. Returns whether it succeeded.
     pub async fn sync(self: Arc<Self>, age: Duration) -> bool {
+        let synced = self.clone().sync_older(age).await;
+        if !synced && age.is_zero() {
+            // The files are left as they are, for the next start
+            let inner = self.inner.lock().unwrap();
+            let left = inner.recent.as_ref().map_or(0, |r| r.state().msgs);
+            if left > 0 {
+                error!(
+                    "{left} of the {} are in RAM only, as they cannot be written to the disk: \
+                     start the broker again once it has space, before the device is restarted",
+                    self.name
+                );
+            }
+        }
+        synced
+    }
+
+    async fn sync_older(self: Arc<Self>, age: Duration) -> bool {
         // Off the runtime, as it may write megabytes to a slow disk
         let journal = self.clone();
         let settled = tokio::task::spawn_blocking(move || {
@@ -806,6 +828,31 @@ mod tests {
         journal.inner.lock().unwrap().disk.refuse_writes(false);
         assert!(journal.clone().commit().await);
         assert_eq!(owed_seqs(path, None), vec![first, second]);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn messages_in_ram_that_cannot_be_read_for_now_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let (path, ram) = (root.join("disk"), root.join("ram"));
+        let (journal, _) = Journal::open(&path, Some(&ram), false).unwrap();
+        let journal = Arc::new(journal);
+        let owed = journal.append(b"dev", b"t", b"1", 1, false).unwrap();
+        assert!(journal.clone().commit().await);
+        drop(journal);
+
+        // Its name leads to itself: a stand-in for too many open files
+        let file = ram.join("00000000000000000001.seg");
+        let content = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &file).unwrap();
+        assert_eq!(owed_seqs(&path, Some(&ram)), Vec::<u64>::new());
+        assert!(file.is_symlink());
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(owed_seqs(&path, Some(&ram)), vec![owed]);
     }
 
     #[test]

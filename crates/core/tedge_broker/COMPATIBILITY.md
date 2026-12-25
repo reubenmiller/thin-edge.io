@@ -119,7 +119,7 @@ until it lands, treat it as not supported.
 | MQTT and NATS sharing one namespace (`a/b` = `a.b`) | supported | mapping as nats-server; tier `interop` |
 | Streams storing MQTT publishes, PUBACK after storage | supported | tier `interop`, `mqtt-restart` |
 | Maximum packet size | supported | 256 MiB, as mosquitto; with a smaller `max_payload` the limit is `max_payload` + 64 KiB, sent to MQTT 5 clients in CONNACK. Messages larger than an MQTT 5 client's own Maximum Packet Size are not sent to it; tier `mqtt5` |
-| External listener for child devices (`mqtt.external.*` in tedge.toml), `bind.interface` | supported | bound to an address of the interface when the broker starts, as mosquitto's `bind_interface`; a `bind.address` that is not one of them is refused, as in mosquitto. One address is used (IPv4 first) where mosquitto opens one per address family; tier `external-listener` |
+| External listener for child devices (`mqtt.external.*` in tedge.toml), `bind.interface` | supported | bound to an address of the interface when the broker starts, as mosquitto's `bind_interface`; a `bind.address` that is not one of them is refused, as in mosquitto. One address is used (IPv4 first) where mosquitto opens one per address family. If the address or port of `mqtt.external.*` cannot be used, the broker starts and tries again, where mosquitto exits; tier `external-listener` |
 | Topics with spaces | supported | as in mosquitto (nats-server refuses them); NATS clients see them escaped, `my topic` as `my/%20topic`; tier `mqtt`. Control characters such as tabs are refused, as in mosquitto |
 | Client ids and user names with control characters | refused | as in mosquitto: CONNACK 0x85 and 0x86 (2 and 4 for MQTT 3.1.1) |
 | Topics and filters with many levels | supported | up to 200 level separators (`/`), as mosquitto: a client that publishes on a deeper topic is disconnected. A deeper filter gets a failure in the SUBACK, where mosquitto disconnects. NATS subjects have at most 256 tokens, where nats-server has no limit; tier `mqtt-robust` |
@@ -169,6 +169,9 @@ relaxes those checks for the reference only (`knownDeviation` in the suite):
   can bring it back.
 - A slow MQTT subscriber slows the publisher down rather than losing QoS 1
   messages; mosquitto drops them beyond `max_queued_messages`.
+- A message stored in a stream before the clock of the device is set (before
+  2001) gets the time of the one before it, so that `max_age` does not remove
+  it once the clock is set; nats-server keeps the wrong time.
 - MQTT 5 sessions, with their subscription options and identifiers, and the
   properties of queued and retained messages survive a crash; mosquitto saves
   them only on autosave or shutdown, and only for sessions that did not

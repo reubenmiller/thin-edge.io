@@ -35,7 +35,8 @@ Where that would let clients do more than before, `tedge broker use tedge-broker
   Other extra listeners, `allow_anonymous`, ACL files and plugins have to be configured again in a
   [configuration file](configuration.md#config-file), where the feature exists.
   Access control lists become `permissions` of users, on NATS subjects.
-- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)).
+- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)). As in mosquitto, `0` means no limit.
+  With more retained messages than mosquitto's limit, see [devices with many retained messages](install.md#many-retained) before switching.
 - **Fewer rights on the other listeners.** Clients of a second listener, the external listener and websockets can not publish to
   `$SYS/#` and `$JS/API/#` (see [configuration](configuration.md#extra-listeners)).
 - **`$SYS` topics.** They are not published (see [known limitations](limitations.md)).
