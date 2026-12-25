@@ -302,10 +302,9 @@ mqtt.external.bind.interface has an address: {err}"
         if local {
             let settings = &config.broker.mqtt;
             // As mosquitto, 0 means no limit
-            let no_limit = tokio::sync::Semaphore::MAX_PERMITS;
-            mqtt.max_queued_messages = Some(match settings.max_queued_messages as usize {
-                0 => no_limit,
-                max => max.min(no_limit),
+            mqtt.max_queued_messages = Some(match settings.max_queued_messages {
+                0 => usize::MAX,
+                max => max as usize,
             });
             mqtt.max_queued_bytes = usize::try_from(settings.max_queued_bytes)
                 .ok()
@@ -1134,6 +1133,26 @@ mod tests {
                 broker.stop().await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_huge_limit_in_the_configuration_file_does_not_lock_out_the_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, mqtt) = (dir.path().join("broker.conf"), free_port());
+        let limit = usize::MAX;
+        let text = format!(
+            "listen: 127.0.0.1:{}\n\
+             mqtt {{ listen: 127.0.0.1:{mqtt}, max_queued_messages: {limit} }}\n",
+            free_port()
+        );
+        std::fs::write(&file, text).unwrap();
+        let toml = format!("broker.config_file = {file:?}\n");
+        let config = TEdgeConfig::load_toml_str(&toml);
+        let broker = start_with_tedge_config(&config, &Overrides::default())
+            .await
+            .unwrap();
+        assert_eq!(connack(mqtt).await.first(), Some(&0x20), "a CONNACK");
+        broker.stop().await.unwrap();
     }
 
     #[tokio::test]

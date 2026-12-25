@@ -647,7 +647,9 @@ impl Mqtt {
             .mqtt
             .as_ref()
             .and_then(|m| m.max_queued_messages)
-            .unwrap_or(SESSION_QUEUE);
+            .unwrap_or(SESSION_QUEUE)
+            // More than that makes the queue panic
+            .min(tokio::sync::Semaphore::MAX_PERMITS);
         let session_queue_bytes = broker
             .config
             .mqtt
