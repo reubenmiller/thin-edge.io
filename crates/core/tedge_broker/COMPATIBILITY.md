@@ -53,7 +53,7 @@ until it lands, treat it as not supported.
 | Users from client certificates (`verify_and_map`) | supported | e-mail and DNS SANs, then the subject |
 | Users with plain text passwords, a single `token` | supported | tier `secure` |
 | `no_auth_user` | supported | |
-| Publish/subscribe permissions (allow/deny) | supported | NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
+| Publish/subscribe permissions (allow/deny) | supported | a published subject is matched literally, also one with a `*` or `>` token; NATS: `-ERR 'Permissions Violation ...'`; MQTT: SUBACK 0x80, denied publishes dropped as mosquitto does |
 | bcrypt-hashed passwords and tokens | supported | `$2a$`, `$2b$`, `$2x$`, `$2y$`, as `nats server passwd` and `htpasswd -B` write them; NATS and MQTT; tier `auth` |
 | `default_permissions` | supported | for users without their own permissions, also those of a password file |
 | Permissions with a queue group (`"foo queue"`) | not supported | refused at start |

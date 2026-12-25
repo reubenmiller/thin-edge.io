@@ -639,11 +639,16 @@ impl User {
     }
 
     pub fn may_publish(&self, subject: &[u8]) -> bool {
-        allows(&self.permissions.publish, subject)
+        allows(&self.permissions.publish, subject, subject_matches)
     }
 
     pub fn may_subscribe(&self, subject: &[u8]) -> bool {
-        allows(&self.permissions.subscribe, subject)
+        allows(&self.permissions.subscribe, subject, covers)
+    }
+
+    /// Whether a message on `subject` may be sent to the user
+    pub fn may_receive(&self, subject: &[u8]) -> bool {
+        allows(&self.permissions.subscribe, subject, subject_matches)
     }
 
     /// Completes when the JWT of the user or its account expires, by the
@@ -677,14 +682,18 @@ pub(crate) async fn expired(user: &Option<Arc<User>>) {
     }
 }
 
-/// A subject (which may contain wildcards) is allowed if an allow pattern
-/// covers it entirely and no deny pattern does
-fn allows(rules: &Rules, subject: &[u8]) -> bool {
+/// A subject is allowed if an allow pattern matches it and no deny pattern does
+///
+/// The subject of a subscription can have wildcards, so that a pattern has to
+/// [cover](covers) it entirely. That of a message is always literal, with
+/// [subject_matches]: a NATS client can publish to `cmd.>`, which is one of the
+/// subjects of `cmd.*`.
+fn allows(rules: &Rules, subject: &[u8], matches: fn(&[u8], &[u8]) -> bool) -> bool {
     let allowed = rules
         .allow
         .as_ref()
-        .is_none_or(|allow| allow.iter().any(|p| covers(p.as_bytes(), subject)));
-    allowed && !rules.deny.iter().any(|p| covers(p.as_bytes(), subject))
+        .is_none_or(|allow| allow.iter().any(|p| matches(p.as_bytes(), subject)));
+    allowed && !rules.deny.iter().any(|p| matches(p.as_bytes(), subject))
 }
 
 /// Whether every subject matched by `subject` is also matched by `pattern`
@@ -797,10 +806,10 @@ mod tests {
         assert!(!covers(b"te.x", b"te.*"));
         assert!(covers(b">", b"*.a"));
         let r = rules(&["te.>"], &["te.secret.>"]);
-        assert!(allows(&r, b"te.device.m"));
-        assert!(!allows(&r, b"te.secret.key"));
-        assert!(!allows(&r, b"other"));
-        assert!(allows(&Rules::default(), b"anything.>"));
+        assert!(allows(&r, b"te.device.m", covers));
+        assert!(!allows(&r, b"te.secret.key", covers));
+        assert!(!allows(&r, b"other", covers));
+        assert!(allows(&Rules::default(), b"anything.>", covers));
     }
 
     #[tokio::test]

@@ -813,6 +813,33 @@ async fn another_user_that_resumes_a_session_gets_only_what_it_may_receive() {
     another_user_resumes(true).await;
 }
 
+#[tokio::test]
+async fn a_message_on_a_subject_with_a_literal_wildcard_is_withheld_too() {
+    let (_guard, dir) = temp();
+    let mqtt = broker(
+        r#"authorization { users = [
+          {user: admin, password: a}
+          {user: star, password: s, permissions: {subscribe: {deny: "te.*.k"}}}
+        ] }"#,
+        "",
+        Some(&dir),
+    );
+    let mut dev = login_as(&mqtt, "dev", "admin", true).await;
+    dev.subscribe("te/#", 1).await;
+    dev.disconnect().await;
+    for subject in ["te.>.k", "te.a.b"] {
+        let message = Message {
+            subject: subject.into(),
+            reply: None,
+            headers: None,
+            payload: subject.into(),
+        };
+        mqtt.broker.publish(message, 0, false, 1);
+    }
+    let mut star = login_as(&mqtt, "dev", "star", true).await;
+    assert_eq!(star.payloads().await, ["te.a.b"]);
+}
+
 async fn another_user_resumes(restarted: bool) {
     let (_guard, dir) = temp();
     let mut mqtt = broker(USERS, "", Some(&dir));

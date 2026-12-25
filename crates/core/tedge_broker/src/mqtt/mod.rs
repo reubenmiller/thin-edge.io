@@ -2789,7 +2789,8 @@ impl Session {
         self.handle.received(&out);
         let checked = self.unchecked == 0;
         self.unchecked = self.unchecked.saturating_sub(1);
-        if !checked && !may_subscribe(&self.user, &out.msg.subject) {
+        let user = self.user.as_ref().filter(|_| !checked);
+        if user.is_some_and(|u| !u.may_receive(&out.msg.subject)) {
             self.forget(out.seq);
             return None;
         }
