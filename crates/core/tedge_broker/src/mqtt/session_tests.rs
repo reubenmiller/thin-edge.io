@@ -1802,3 +1802,25 @@ async fn no_more_retained_messages_come_after_an_unsubscribe() {
     }
     assert_eq!(topics(&take_all(&mut client).await), ["r/249"]);
 }
+
+#[tokio::test]
+async fn reconnecting_leaves_no_timers_behind() {
+    let mqtt = broker("", "", None);
+    let login = || Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((365 * 86400, 10)),
+        ..Login::default()
+    };
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    Client::login(&mqtt, login()).await.0.vanish().await;
+    let before = alive();
+    for _ in 0..20 {
+        Client::login(&mqtt, login()).await.0.vanish().await;
+    }
+    assert!(alive() <= before, "{before} tasks before, {} now", alive());
+}

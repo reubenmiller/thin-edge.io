@@ -93,6 +93,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
 use topic::TopicError;
 use tracing::debug;
 use tracing::error;
@@ -274,9 +275,9 @@ struct Session {
     aliases_in: Vec<Option<Bytes>>,
     /// Topic aliases set for the client on this connection
     aliases_out: Aliases,
-    /// The connection that left the session offline, so timers of an
-    /// earlier connection leave it alone
-    epoch: u64,
+    /// Ends the task that waits for the next of the two below, when the
+    /// client is back or the session ends
+    timer: Option<DropGuard>,
     /// When an offline session ends
     expires_at: Option<Instant>,
     /// A will waiting for its delay to pass while the session is offline
@@ -768,18 +769,10 @@ impl Mqtt {
         }
         let mqtt = Arc::new(mqtt);
         // Restored sessions that expire end that long after the restart.
-        let expiring: Vec<(String, Instant)> = mqtt
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(id, slot)| match slot {
-                Slot::Offline(s) => s.expires_at.map(|at| (id.clone(), at)),
-                Slot::Online { .. } => None,
-            })
-            .collect();
-        for (client_id, at) in expiring {
-            mqtt.schedule(client_id, 0, at);
+        for slot in mqtt.sessions.lock().unwrap().values_mut() {
+            if let Slot::Offline(session) = slot {
+                mqtt.schedule(session);
+            }
         }
         mqtt
     }
@@ -887,7 +880,7 @@ impl Mqtt {
             max_packet: usize::MAX,
             aliases_in: Vec::new(),
             aliases_out: Aliases::default(),
-            epoch: 0,
+            timer: None,
             expires_at: None,
             will: None,
         }
@@ -2197,6 +2190,7 @@ impl Mqtt {
                                 // Reconnected in time: the delayed will is not sent.
                                 session.will = None;
                                 session.expires_at = None;
+                                session.timer = None;
                                 (*session, true, None)
                             }
                             Some(Slot::Offline(mut session)) => {
@@ -2246,7 +2240,6 @@ impl Mqtt {
         let from = session.handle.id;
         let now = Instant::now();
         let mut publish_now = will;
-        let mut timer = None;
         {
             let mut sessions = self.sessions.lock().unwrap();
             let ours = matches!(
@@ -2270,12 +2263,8 @@ impl Mqtt {
                         session.will = Some(will);
                     }
                     session.park();
-                    session.epoch = conn;
                     session.expires_at = expires_at(now, session.expiry);
-                    timer = [session.will.as_ref().and_then(|w| w.at), session.expires_at]
-                        .into_iter()
-                        .flatten()
-                        .min();
+                    self.schedule(&mut session);
                     self.set_persistent_filters(&session);
                     sessions.insert(client_id.to_string(), Slot::Offline(Box::new(session)));
                 }
@@ -2285,39 +2274,44 @@ impl Mqtt {
         if let Some(will) = publish_now {
             self.publish_will(*will, from);
         }
-        if let Some(at) = timer {
-            self.schedule(client_id.to_string(), conn, at);
-        }
     }
 
-    /// Calls [Mqtt::expire] for an offline session at `at`
-    fn schedule(self: &Arc<Self>, client_id: String, epoch: u64, at: Instant) {
+    /// Calls [Mqtt::expire] for an offline session when its will is due or it
+    /// ends, if it still waits for that then
+    fn schedule(self: &Arc<Self>, session: &mut Session) {
+        let will_at = session.will.as_ref().and_then(|w| w.at);
+        let Some(at) = will_at.into_iter().chain(session.expires_at).min() else {
+            session.timer = None;
+            return;
+        };
+        let cancelled = self.stopping.child_token();
+        session.timer = Some(cancelled.clone().drop_guard());
+        let client_id = session.client_id.clone();
         let mqtt = Arc::downgrade(self);
-        let stopping = self.stopping.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep_until(at) => {}
-                _ = stopping.cancelled() => return,
+                _ = cancelled.cancelled() => return,
             }
             if let Some(mqtt) = mqtt.upgrade() {
-                mqtt.expire(client_id, epoch);
+                mqtt.expire(client_id, &cancelled);
             }
         });
     }
 
     /// Publishes the delayed will of an offline session once it is due, and
     /// ends the session once it expires (publishing its will if still held)
-    fn expire(self: &Arc<Self>, client_id: String, epoch: u64) {
+    fn expire(self: &Arc<Self>, client_id: String, cancelled: &CancellationToken) {
         let now = Instant::now();
         let mut will = None;
         let mut ended = false;
-        let mut next = None;
         let from = {
             let mut sessions = self.sessions.lock().unwrap();
             let Some(Slot::Offline(session)) = sessions.get_mut(&client_id) else {
                 return;
             };
-            if session.epoch != epoch {
+            // Under the lock, as the client may have come back just now
+            if cancelled.is_cancelled() {
                 return;
             }
             let from = session.handle.id;
@@ -2339,10 +2333,7 @@ impl Mqtt {
                     ended = true;
                 }
             } else {
-                next = [session.will.as_ref().and_then(|w| w.at), session.expires_at]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                self.schedule(session);
             }
             from
         };
@@ -2351,9 +2342,6 @@ impl Mqtt {
         }
         if let Some(will) = will {
             self.publish_will(*will, from);
-        }
-        if let Some(at) = next {
-            self.schedule(client_id, epoch, at);
         }
     }
 }
