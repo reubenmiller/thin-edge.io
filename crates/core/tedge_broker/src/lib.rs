@@ -369,6 +369,17 @@ impl RunningBroker {
         self.health = Some(health::HealthResponder::start(mqtt.clone(), health));
     }
 
+    /// Completes if the broker can do its work no longer, with the reason: the
+    /// process should stop it and end with that error, so that the service
+    /// manager starts it again
+    pub async fn failed(&self) -> anyhow::Error {
+        match self.broker.jetstream() {
+            Some(js) => js.failed().cancelled().await,
+            None => std::future::pending().await,
+        }
+        anyhow::anyhow!("tedge-broker cannot store messages any more: its JetStream engine failed")
+    }
+
     /// Stops serving clients and saves the broker's state
     pub async fn stop(self) -> anyhow::Result<()> {
         // While the clients are still connected, to tell them

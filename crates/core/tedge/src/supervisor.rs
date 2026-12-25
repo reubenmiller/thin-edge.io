@@ -145,17 +145,26 @@ pub async fn run(opt: RunAllOpt) -> anyhow::Result<()> {
         })
     });
 
-    let result = Supervisor::new(units)
-        .with_log_reload(log_reload)
-        .run()
-        .await;
+    let broker_failed = async {
+        match &broker {
+            Some(broker) => broker.failed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let supervisor = Supervisor::new(units).with_log_reload(log_reload);
+    let result = tokio::select! {
+        result = supervisor.run() => result,
+        // Nothing here can go on without the broker: the service manager starts all of it again
+        err = broker_failed => Err(err),
+    };
     release_pages.abort();
     if let Some(watchdog) = watchdog {
         watchdog.abort();
     }
     if let Some(broker) = broker {
         // Saves the MQTT sessions and retained messages
-        broker.stop().await.context("stopping tedge-broker")?;
+        let stopped = broker.stop().await.context("stopping tedge-broker");
+        return result.and(stopped);
     }
     result
 }
