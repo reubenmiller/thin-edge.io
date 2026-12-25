@@ -1412,7 +1412,9 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
         })
     };
     let mut session = mqtt.new_session("dev".into(), false);
-    session.ack_prefix = Bytes::from_static(b"$MQTT.ack.1.");
+    let mut acks = StoreAcks::new(&mqtt.broker);
+    acks.prefix = Bytes::from_static(b"$MQTT.ack.1.");
+    session.store_acks = Some(acks);
     session.acks.push_back(PendingAck {
         n: 1,
         pid: 1,
@@ -1451,12 +1453,14 @@ async fn only_the_publish_that_a_stream_could_not_write_is_forgotten() {
         session.level = level;
         session.incoming_qos2.extend([7, 8]);
         session.unanswered.extend([(1, 7), (2, 8)]);
+        let acks = StoreAcks::new(&mqtt.broker);
         let answer = Message {
-            subject: [&session.ack_prefix[..], b"2"].concat().into(),
+            subject: [&acks.prefix[..], b"2"].concat().into(),
             reply: None,
             headers: None,
             payload: Bytes::from_static(jetstream::NOT_STORED),
         };
+        session.store_acks = Some(acks);
         // It comes when the client has reconnected: no reason to disconnect it
         let result = session.stored(&Outbound::for_test(answer), sync_always);
         assert!(result.is_ok(), "{result:?}");
@@ -2370,7 +2374,10 @@ async fn a_stop_keeps_what_was_answered_though_another_session_is_busy() {
     assert_eq!(stored_in_stream(&mqtt).await, 10);
     let answered = || {
         let sessions = mqtt.sessions.lock().unwrap();
-        let answered = |slot: &Slot| matches!(slot, Slot::Offline(s) if s.store_acks.len() == 1);
+        let answered = |slot: &Slot| match slot {
+            Slot::Offline(s) => s.store_acks.as_ref().is_some_and(|a| a.rx.len() == 1),
+            _ => false,
+        };
         sessions.values().filter(|slot| answered(slot)).count()
     };
     while answered() < 10 {
@@ -2392,4 +2399,31 @@ async fn a_stop_keeps_what_was_answered_though_another_session_is_busy() {
         .map(|s| s.client_id)
         .collect();
     assert_eq!(known, ids);
+}
+
+#[tokio::test]
+async fn only_clients_that_publish_to_streams_have_a_queue_for_store_acks() {
+    let (_guard, dir) = temp();
+    let (mqtt, _gate) = with_stream(&dir).await;
+    for (id, topic, expected) in [("a", "elsewhere", false), ("b", "s/b", true)] {
+        let mut c = Client::resume(&mqtt, id).await;
+        c.send(&publish(topic, "x", 1, 7)).await;
+        c.ping().await;
+        c.vanish().await;
+        let session = loop {
+            let slot = mqtt.sessions.lock().unwrap().remove(id).unwrap();
+            if let Slot::Offline(session) = slot {
+                break session;
+            }
+            mqtt.sessions.lock().unwrap().insert(id.to_string(), slot);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(session.store_acks.is_some(), expected, "{topic}");
+        if let Some(acks) = &session.store_acks {
+            let subject = [&acks.prefix[..], b"1"].concat();
+            assert!(mqtt.has_interest(&subject));
+            session.discard(&mqtt.broker);
+            assert!(!mqtt.has_interest(&subject));
+        }
+    }
 }

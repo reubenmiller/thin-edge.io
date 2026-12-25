@@ -262,10 +262,9 @@ struct Session {
     /// each publish is stored
     acks: VecDeque<PendingAck>,
     next_ack: u64,
-    /// `$MQTT.ack.<id>.`: JetStream sends store acks for the session here
-    ack_prefix: Bytes,
-    ack_sub: Arc<Subscription>,
-    store_acks: mpsc::Receiver<Outbound>,
+    /// Set from the client's first publish to a subject that a stream stores:
+    /// it takes memory, and most clients never need it
+    store_acks: Option<StoreAcks>,
     /// A stream refused the last publish, which was logged
     refused: bool,
     /// Filters refused on this connection because the broker, unlike others,
@@ -315,6 +314,38 @@ struct PendingAck {
     waits_for: Option<u64>,
     /// Routing it added journal records, which must be committed first
     journaled: bool,
+}
+
+/// Where JetStream sends the store acks for the publishes of a session
+struct StoreAcks {
+    /// `$MQTT.ack.<id>.`, followed by the number of the publish
+    prefix: Bytes,
+    sub: Arc<Subscription>,
+    rx: mpsc::Receiver<Outbound>,
+}
+
+impl StoreAcks {
+    fn new(broker: &Broker) -> StoreAcks {
+        let (tx, rx) = mpsc::channel(STORE_ACK_QUEUE);
+        let handle = ClientHandle::new(broker.next_client_id(), tx, true);
+        let prefix = Bytes::from(format!("$MQTT.ack.{}.", handle.id));
+        let subject = Bytes::from([&prefix[..], b"*"].concat());
+        let sub = Subscription::new(handle, subject, 0, None, None);
+        broker.add_subscription(&sub);
+        StoreAcks { prefix, sub, rx }
+    }
+
+    /// The next one, or nothing for as long as no publish was stored
+    async fn next(acks: &mut Option<StoreAcks>) -> Option<Outbound> {
+        match acks {
+            Some(acks) => acks.rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn try_next(acks: &mut Option<StoreAcks>) -> Option<Outbound> {
+        acks.as_mut()?.rx.try_recv().ok()
+    }
 }
 
 /// Records in the journal what the subscriptions of one filter of a
@@ -856,13 +887,6 @@ impl Mqtt {
     fn new_session(&self, client_id: String, persistent: bool) -> Session {
         let journal = self.journal.clone().filter(|_| persistent);
         let (tx, rx) = mpsc::channel(self.session_queue);
-        // JetStream acks the client's publishes on stream subjects to this
-        let (ack_tx, store_acks) = mpsc::channel(STORE_ACK_QUEUE);
-        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
-        let ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
-        let ack_subject = Bytes::from([&ack_prefix[..], b"*"].concat());
-        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
-        self.broker.add_subscription(&ack_sub);
         Session {
             client_id,
             level: codec::MQTT_3_1_1,
@@ -892,9 +916,7 @@ impl Mqtt {
             journal,
             acks: VecDeque::new(),
             next_ack: 0,
-            ack_prefix,
-            ack_sub,
-            store_acks,
+            store_acks: None,
             refused: false,
             refused_filters: 0,
             save_now: false,
@@ -1816,9 +1838,9 @@ impl Mqtt {
                     }
                     session.committed_below = committing_below;
                 }
-                Some(ack) = session.store_acks.recv() => {
+                Some(ack) = StoreAcks::next(&mut session.store_acks) => {
                     session.stored(&ack, self.sync_always)?;
-                    while let Ok(ack) = session.store_acks.try_recv() {
+                    while let Some(ack) = StoreAcks::try_next(&mut session.store_acks) {
                         session.stored(&ack, self.sync_always)?;
                     }
                 }
@@ -2053,10 +2075,13 @@ impl Mqtt {
         let refusals = self.log_refusals();
         let n = session.next_ack;
         session.next_ack += 1;
-        let ack_subject = Bytes::from(format!(
-            "{}{n}",
-            String::from_utf8_lossy(&session.ack_prefix)
-        ));
+        if session.store_acks.is_none() && self.broker.stores(&subject) {
+            session.store_acks = Some(StoreAcks::new(&self.broker));
+        }
+        let ack_subject = session
+            .store_acks
+            .as_ref()
+            .map(|acks| Bytes::from([&acks.prefix[..], n.to_string().as_bytes()].concat()));
         let mut code = reason::SUCCESS;
         if !allowed {
             code = reason::NOT_AUTHORIZED;
@@ -2074,7 +2099,7 @@ impl Mqtt {
                 subject,
                 reply,
                 from,
-                Some(ack_subject),
+                ack_subject,
                 Some(&mut session.blocked),
             ),
             false => Storing::No,
@@ -2475,7 +2500,9 @@ impl Session {
     /// Ends the session: removes its subscriptions and what it was owed
     fn discard(mut self, broker: &Broker) {
         self.remove_subscriptions(broker);
-        broker.remove_subscription(&self.ack_sub);
+        if let Some(acks) = &self.store_acks {
+            broker.remove_subscription(&acks.sub);
+        }
         self.rx.close();
         while let Ok(out) = self.rx.try_recv() {
             self.forget(out.seq);
@@ -2772,7 +2799,7 @@ impl Session {
     /// Takes the answers of streams that came while the client was offline;
     /// returns whether more are to come
     fn settle(&mut self, sync_always: bool) -> bool {
-        while let Ok(ack) = self.store_acks.try_recv() {
+        while let Some(ack) = StoreAcks::try_next(&mut self.store_acks) {
             // No publish of a connection waits for it
             let _ = self.stored(&ack, sync_always);
         }
@@ -2782,8 +2809,10 @@ impl Session {
     /// JetStream stored one of the client's publishes, or refused it
     fn stored(&mut self, ack: &Outbound, sync_always: bool) -> Result<(), MqttError> {
         let subject = &ack.msg.subject;
-        let Some(n) = subject
-            .strip_prefix(&self.ack_prefix[..])
+        let Some(n) = self
+            .store_acks
+            .as_ref()
+            .and_then(|acks| subject.strip_prefix(&acks.prefix[..]))
             .and_then(|n| std::str::from_utf8(n).ok())
             .and_then(|n| n.parse::<u64>().ok())
         else {

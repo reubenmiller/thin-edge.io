@@ -991,6 +991,14 @@ impl Broker {
         }
     }
 
+    /// Whether JetStream takes a message that an MQTT client publishes on
+    /// `subject`, to store or answer it
+    pub(crate) fn stores(&self, subject: &Bytes) -> bool {
+        self.jetstream
+            .get()
+            .is_some_and(|js| js.claims(&self.local_subject(subject.clone())))
+    }
+
     /// The subject that a message of an MQTT client on `subject` is routed on
     pub(crate) fn local_subject(&self, subject: Bytes) -> Bytes {
         self.leaf
