@@ -963,6 +963,8 @@ fn a_stream_whose_deletion_was_cut_short_does_not_come_back() {
     t.publish("s", None, "1");
     let kept = t.file("S");
     let copy = t.file(".deleted-0123456789abcdef");
+    // Stopped first, as Windows does not rename a directory with open files
+    t.engine.streams.clear();
     // Renamed, and killed before the files were removed
     std::fs::rename(&kept, &copy).unwrap();
     // And a creation that was cut short

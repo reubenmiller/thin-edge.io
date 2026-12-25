@@ -79,6 +79,8 @@ jobs:
           cache: false
       - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
       - uses: taiki-e/install-action@just
+      # The build installs a cross compiler
+      - run: sudo apt-get update -y
       - name: Build, as released
         # "auto" as in build-workflow.yml: a build with zig has another malloc, so
         # its memory use and throughput are not those of the released packages
