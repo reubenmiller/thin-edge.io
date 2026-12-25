@@ -18,9 +18,16 @@ group = "edge"
 
 The broker logs the user and group it switched to when it starts.
 If the user or the group does not exist, it does not start, and says which one is missing.
+When you change the user, restart the broker: it gives what it has stored in `broker.state.path` to the new user first.
 
 When it is started as any other user, the broker keeps that user: for example a systemd drop-in with `User=`,
 `tedge run all` in the `tedge` service (which runs as `tedge`), or a developer's shell.
+It cannot start then if its state belongs to another user (`Cannot read /var/tedge/broker/format: Permission denied`).
+Stop the broker, and give the state to the user it runs as:
+
+```sh
+sudo chown -R tedge:tedge /var/tedge/broker
+```
 
 As the broker is no longer root when it opens its listeners, it cannot listen on a port below 1024 by default.
 To use one, run it as the user directly, with the capability to bind such ports (`sudo systemctl edit tedge-broker`):

@@ -101,6 +101,7 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
     let switched = privileges::switch_to_system_user(
         &opt.common.config_dir,
         &default_runtime_dir(STANDALONE_RUNTIME_DIR),
+        state_dir(&opt).await.as_deref(),
     )?;
     let log_reload = log_init_reloadable_for_services(
         &["tedge-broker"],
@@ -108,16 +109,15 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
         &opt.common.config_dir,
     )?;
     #[cfg(unix)]
-    if let Some((to, runtime_dir)) = switched {
+    if let Some((to, not_given)) = switched {
         tracing::info!(
             "Running as the user {} and group {} of system.toml",
             to.user,
             to.group
         );
-        if let Err(err) = runtime_dir {
+        for (dir, err) in not_given {
             warn!(
-                "Cannot give {} to the user {}, so messages a crash left there may be lost: {err}",
-                default_runtime_dir(STANDALONE_RUNTIME_DIR),
+                "Cannot give {dir} to the user {}, so messages stored there may be missing: {err}",
                 to.user
             );
         }
@@ -159,6 +159,27 @@ pub async fn run(opt: BrokerOpt) -> anyhow::Result<()> {
             Err(err)
         }
     }
+}
+
+/// Where the broker started with these options stores its state, unless its
+/// configuration cannot be read: that is reported when the broker is started
+#[cfg(unix)]
+async fn state_dir(opt: &BrokerOpt) -> Option<Utf8PathBuf> {
+    if opt.state_dir.is_some() {
+        return opt.state_dir.clone();
+    }
+    let file = match &opt.config {
+        Some(file) => file.clone(),
+        None => {
+            let config = TEdgeConfig::load(&opt.common.config_dir).await.ok()?;
+            match config.broker.config_file.or_none() {
+                Some(file) => file.clone().into(),
+                None => return Some(config.broker.state.path.clone().into()),
+            }
+        }
+    };
+    let config = Config::from_file(&file).await.ok()?;
+    Some(config.0.jetstream?.store_dir)
 }
 
 /// Names the runtime directory of tedge-broker.service, and of the broker inside
