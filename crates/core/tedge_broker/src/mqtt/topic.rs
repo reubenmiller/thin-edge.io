@@ -172,7 +172,8 @@ fn has_nats_wildcard_level(topic: &[u8]) -> bool {
         .any(|level| level == b"*" || level == b">")
 }
 
-fn convert(topic: &[u8]) -> Bytes {
+/// Converts a topic or filter without checking it
+pub(crate) fn convert(topic: &[u8]) -> Bytes {
     let mut out = Vec::with_capacity(topic.len() + 4);
     for (i, level) in topic.split(|b| *b == b'/').enumerate() {
         if i > 0 {

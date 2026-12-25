@@ -2381,8 +2381,11 @@ fn may_subscribe(user: &Option<Arc<User>>, subject: &[u8]) -> bool {
     user.as_ref().is_none_or(|u| u.may_subscribe(subject))
 }
 
+/// `topic` is that of a message, which a NATS client may have published on a
+/// subject with a literal `*` or `>`
 fn may_receive(user: &Option<Arc<User>>, topic: &[u8]) -> bool {
-    user.is_none() || topic::topic_to_subject(topic).is_ok_and(|s| may_subscribe(user, &s))
+    user.as_ref()
+        .is_none_or(|u| u.may_receive(&topic::convert(topic)))
 }
 
 /// The subjects of a topic filter, and the queue group if it is that of a
