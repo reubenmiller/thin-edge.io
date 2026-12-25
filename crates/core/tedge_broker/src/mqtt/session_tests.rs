@@ -1773,6 +1773,47 @@ async fn a_retained_message_that_cannot_be_stored_is_not_acknowledged() {
 }
 
 #[tokio::test]
+async fn the_retry_of_a_retained_message_waits_for_the_disk_too() {
+    for payload in ["new", ""] {
+        let (_guard, dir) = temp();
+        let start = || {
+            let persistence = Persistence {
+                dir: dir.clone(),
+                recent: None,
+                sync_always: true,
+            };
+            broker_with("", "", Some(persistence))
+        };
+        let mqtt = start();
+        let mut p = Client::connect(&mqtt, "p").await;
+        retain(&mut p, "cfg", "old").await;
+        let log = mqtt.retained.lock().unwrap().log().unwrap().clone();
+        log.refuse_writes(true);
+        let message = publish_with("cfg", payload, 1, 1, true, false);
+        for _ in 0..3 {
+            let mut p = Client::connect(&mqtt, "p").await;
+            p.send(&message).await;
+            assert_eq!(p.read().await, None);
+        }
+        log.refuse_writes(false);
+        let mut p = Client::connect(&mqtt, "p").await;
+        p.send(&message).await;
+        assert_eq!(p.read().await.unwrap().0, PUBACK);
+        drop(log);
+        drop(mqtt); // Killed
+        let mqtt = start();
+        let retained = mqtt.retained.lock().unwrap();
+        let values: Vec<_> = retained.iter().map(|(_, r)| r.payload.clone()).collect();
+        let expected = if payload.is_empty() {
+            vec![]
+        } else {
+            vec!["new"]
+        };
+        assert_eq!(values, expected);
+    }
+}
+
+#[tokio::test]
 async fn the_retry_of_a_refused_qos_2_publish_is_stored_before_it_is_acknowledged() {
     let (_guard, dir) = temp();
     let start = || {

@@ -2073,9 +2073,9 @@ impl Mqtt {
         // message again when it is back
         let not_stored = (storing == Storing::Refused && !v5)
             || (self.sync_always && self.log_refusals() != refusals);
-        // The first one of a duplicate may not have been acknowledged because
-        // it could not be stored
-        let journaled = self.log_writes() != writes || !first;
+        // The first one of a duplicate, or of a retained message that is there
+        // already, may not have been acknowledged because it could not be stored
+        let journaled = self.log_writes() != writes || !first || publish.retain;
         session.commit_now |= journaled;
         if not_stored {
             return Err(MqttError::NotStored);
