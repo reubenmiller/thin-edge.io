@@ -1824,3 +1824,36 @@ async fn reconnecting_leaves_no_timers_behind() {
     }
     assert!(alive() <= before, "{before} tasks before, {} now", alive());
 }
+
+#[tokio::test(start_paused = true)]
+async fn messages_from_before_a_reconnect_are_not_overtaken() {
+    for clean in [true, false] {
+        let mqtt = broker("", "max_queued_messages: 3", None);
+        let mut other = Client::connect(&mqtt, "other").await;
+        let mut slow = stuck_subscriber(&mqtt, &mut other, "t", 3).await;
+        let login = || Login {
+            id: "p",
+            persistent: !clean,
+            ..Login::default()
+        };
+        let mut p = Client::login(&mqtt, login()).await.0;
+        let old: Vec<u8> = (1..=5)
+            .flat_map(|i| publish("t", &format!("old{i}"), 0, 0))
+            .collect();
+        p.send(&old).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Twice, the last time without waiting for the CONNACK
+        let _p = Client::login(&mqtt, login()).await;
+        let mut p = Client::open(&mqtt);
+        p.send(&[login().packet(), publish("t", "new", 0, 0)].concat())
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut got = Vec::new();
+        for m in take_all(&mut slow).await {
+            if m.payload != "x" {
+                got.push(m.payload);
+            }
+        }
+        assert_eq!(got, ["old1", "old2", "old3", "old4", "old5", "new"]);
+    }
+}

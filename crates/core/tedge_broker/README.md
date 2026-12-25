@@ -127,6 +127,7 @@ Each session queues up to 10,000 messages and keeps up to 100 QoS 1/2
 messages in flight. When the queue of a connected client is full, the
 publishing connection (MQTT or NATS) stops reading until there is room, so
 the publisher slows down instead of losing messages; its PUBACKs wait too.
+If it reconnects meanwhile, what it sends then waits behind these messages.
 A client that makes no room for 5 seconds is marked as lagging, and messages
 for it are dropped until it empties its queue, so a stuck client cannot hold
 up publishers for long: these 5 seconds are for everything a publisher sent at

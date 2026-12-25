@@ -91,6 +91,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
@@ -158,6 +159,9 @@ pub(crate) struct Mqtt {
     broker: Arc<Broker>,
     retained: Mutex<RetainedStore>,
     sessions: Mutex<HashMap<String, Slot>>,
+    /// What clients published before they disconnected and subscribers still
+    /// have no room for, by client id. It goes first if the client is back.
+    held_up: Mutex<HashMap<String, JoinHandle<()>>>,
     /// Subscriptions and expiry of every persistent session, online or
     /// not, so they can be saved without waiting for the client to disconnect
     persistent: Mutex<HashMap<String, (u32, Vec<SavedFilter>)>>,
@@ -731,6 +735,7 @@ impl Mqtt {
             broker,
             retained: Mutex::new(retained),
             sessions: Mutex::new(HashMap::new()),
+            held_up: Mutex::new(HashMap::new()),
             persistent: Mutex::new(HashMap::new()),
             max_packet,
             max_keepalive,
@@ -1365,9 +1370,11 @@ impl Mqtt {
         let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
         self.broker.add_subscription(&ack_sub);
 
+        let mut waiting = self.held_up.lock().unwrap().remove(&connect.client_id);
         let result = self
             .run(
                 &mut session,
+                &mut waiting,
                 keep_alive,
                 &kick,
                 &mut ack_rx,
@@ -1387,7 +1394,14 @@ impl Mqtt {
         }
         // Held for subscribers when a later packet ended the connection
         if !session.blocked.is_empty() {
-            tokio::spawn(wait_for_room(std::mem::take(&mut session.blocked)));
+            let blocked = std::mem::take(&mut session.blocked);
+            waiting = Some(tokio::spawn(wait_for_room(blocked)));
+        }
+        if let Some(waiting) = waiting {
+            let mut held_up = self.held_up.lock().unwrap();
+            // Those of clients that did not come back
+            held_up.retain(|_, waiting| !waiting.is_finished());
+            held_up.insert(connect.client_id.clone(), waiting);
         }
         self.broker.remove_subscription(&ack_sub);
         match &result {
@@ -1566,6 +1580,11 @@ impl Mqtt {
 
     /// Serves a connected client until it disconnects or the connection fails
     ///
+    /// Something is `waiting` while subscribers have no room for what the
+    /// client published, maybe before it reconnected. It is not read from,
+    /// nor are its publishes acknowledged. A task, as the messages must reach
+    /// the subscribers whatever becomes of the client.
+    ///
     /// Everything that can take long is a branch of the loop: writing to a
     /// client that does not read, waiting for subscribers without room, and
     /// saving the subscriptions. So the connection always notices when its
@@ -1574,6 +1593,7 @@ impl Mqtt {
     async fn run<R, W>(
         self: &Arc<Self>,
         session: &mut Session,
+        waiting: &mut Option<JoinHandle<()>>,
         keep_alive: u16,
         kick: &CancellationToken,
         store_acks: &mut mpsc::Receiver<Outbound>,
@@ -1607,17 +1627,13 @@ impl Mqtt {
         // Bytes answered to the client since it last took everything
         let mut answers = 0;
 
-        // Subscribers have no room for what the client published. It is not
-        // read from, nor are its publishes acknowledged. A task, as the
-        // messages must reach the subscribers whatever becomes of the client.
-        let mut waiting: Option<tokio::task::JoinHandle<()>> = None;
         // Its subscriptions are being saved: the SUBACK has to wait
-        let mut saving: Option<tokio::task::JoinHandle<()>> = None;
-        let mut commit: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut saving: Option<JoinHandle<()>> = None;
+        let mut commit: Option<JoinHandle<bool>> = None;
         let mut committing_below = 0;
 
         loop {
-            if std::mem::take(&mut received) {
+            if waiting.is_none() && std::mem::take(&mut received) {
                 let before = wbuf.len();
                 let mut closed = None;
                 while let Some(packet) = codec::decode(&mut rbuf, self.max_packet, session.level)? {
@@ -1629,7 +1645,7 @@ impl Mqtt {
                 answers += wbuf.len() - before;
                 if !session.blocked.is_empty() {
                     let blocked = std::mem::take(&mut session.blocked);
-                    waiting = Some(tokio::spawn(wait_for_room(blocked)));
+                    *waiting = Some(tokio::spawn(wait_for_room(blocked)));
                 }
                 if std::mem::take(&mut session.save_now) {
                     let mqtt = self.clone();
@@ -1638,8 +1654,8 @@ impl Mqtt {
                 if let Some(closed) = closed {
                     let commit_now = session.commit_now.then(|| self.commit_logs());
                     let settled = tokio::spawn(async move {
-                        for task in [waiting, saving].into_iter().flatten() {
-                            let _ = task.await;
+                        if let Some(saving) = saving {
+                            let _ = saving.await;
                         }
                         let mut stored = true;
                         if let Some(commit) = commit {
@@ -1650,6 +1666,13 @@ impl Mqtt {
                         }
                         stored
                     });
+                    let settled = async {
+                        if let Some(task) = waiting {
+                            let _ = task.await;
+                            *waiting = None;
+                        }
+                        settled.await
+                    };
                     tokio::select! {
                         stored = settled => {
                             if !matches!(stored, Ok(true)) {
@@ -1766,7 +1789,7 @@ impl Mqtt {
                         .reset(Instant::now() + WRITE_DEADLINE);
                 }
                 _ = async { waiting.as_mut().expect("checked").await }, if waiting.is_some() => {
-                    waiting = None;
+                    *waiting = None;
                     // It was not read from
                     deadline.as_mut().reset(Instant::now() + keep_alive_timeout);
                 }
@@ -1805,8 +1828,10 @@ impl Mqtt {
                 _ = expired(&session.user) => return Err(MqttError::AuthenticationExpired),
                 _ = self.stopping.cancelled() => {
                     // The subscribers are going offline too, so it does not take long
-                    if let Some(waiting) = waiting {
-                        let _ = tokio::time::timeout(FAREWELL_TIMEOUT, waiting).await;
+                    if let Some(task) = waiting {
+                        if tokio::time::timeout(FAREWELL_TIMEOUT, task).await.is_ok() {
+                            *waiting = None;
+                        }
                     }
                     return Ok(Closed::Shutdown);
                 }
