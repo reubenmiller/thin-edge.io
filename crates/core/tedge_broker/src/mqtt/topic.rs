@@ -137,7 +137,7 @@ pub(crate) fn is_valid_topic(topic: &[u8]) -> bool {
 
 /// UTF-8 without control characters and noncharacters. MQTT lets a receiver
 /// disconnect for these ([MQTT-1.5.4]), which mosquitto and its clients do.
-fn is_text(topic: &[u8]) -> bool {
+pub(crate) fn is_text(topic: &[u8]) -> bool {
     let refused = |c: char| {
         c.is_control() || matches!(c, '\u{fdd0}'..='\u{fdef}') || u32::from(c) & 0xfffe == 0xfffe
     };

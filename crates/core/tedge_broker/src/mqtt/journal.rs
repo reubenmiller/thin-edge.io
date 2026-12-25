@@ -270,7 +270,13 @@ impl Journal {
         inner.next_id += 1;
         let place = match inner.append_recent(id, subject, record) {
             Some(place) => place,
-            None => Place::Disk(inner.append_disk(id, subject, record)?),
+            None => {
+                let appended = inner.append_disk(id, subject, record);
+                Place::Disk(appended.inspect_err(|e| {
+                    self.refused.fetch_add(1, Ordering::AcqRel);
+                    self.failed("write", e)
+                })?)
+            }
         };
         inner.records.insert(id, place);
         self.writes.fetch_add(1, Ordering::AcqRel);
@@ -320,10 +326,7 @@ impl Journal {
             put_optional(&mut record, extra.reply.as_deref());
         }
         record.put_slice(payload);
-        self.append_record(client_id, &record).inspect_err(|e| {
-            self.refused.fetch_add(1, Ordering::AcqRel);
-            self.failed("write", e)
-        })
+        self.append_record(client_id, &record)
     }
 
     /// Appends that failed so far: these records are not even in memory here

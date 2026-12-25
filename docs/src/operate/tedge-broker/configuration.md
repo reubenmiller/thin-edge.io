@@ -127,6 +127,8 @@ See [persistence and durability](persistence.md) for what is stored, and when it
 
 The process can take up to about twice `broker.mqtt.max_queued_bytes` for a session with a full queue,
 and keeps that memory for later messages once the queue is empty.
+The retained messages that a client gets when it subscribes do not count towards these limits, however many there are:
+they are not queued for the client, but read as it takes them.
 On a device with 64 MiB of memory or less, lower the limits, for example:
 
 ```sh

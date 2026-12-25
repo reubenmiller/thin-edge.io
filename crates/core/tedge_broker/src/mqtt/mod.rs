@@ -42,7 +42,6 @@ use crate::security::Credentials;
 use crate::security::Tls;
 use crate::security::User;
 use crate::server::deny_list;
-use crate::server::hides_dollar;
 use crate::server::wait_for_room;
 use crate::server::Blocked;
 use crate::server::Broker;
@@ -50,6 +49,7 @@ use crate::server::ClientHandle;
 use crate::server::DeliveryLog;
 use crate::server::Outbound;
 use crate::server::ReadSize;
+use crate::server::Storing;
 use crate::server::Subscription;
 use bytes::BufMut;
 use bytes::Bytes;
@@ -68,6 +68,8 @@ use journal::Extra;
 use journal::Journal;
 use meta::Meta;
 use portable_atomic::AtomicU64;
+use retained::Cursor;
+use retained::Next;
 use retained::RetainedStore;
 use snapshot::Exchanges;
 use snapshot::SavedFilter;
@@ -90,8 +92,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
 use topic::TopicError;
 use tracing::debug;
 use tracing::error;
@@ -133,6 +137,8 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(20);
 const WRITE_BUFFER: usize = 64 * 1024;
 /// Answers a client may leave unread before nothing more is read from it
 const MAX_UNREAD_ANSWERS: usize = 256 * 1024;
+/// Refused filters that are logged as warnings, per connection
+const MAX_REFUSALS_LOGGED: usize = 10;
 const READ_BUFFER: usize = 512;
 const SHRINK_ABOVE: usize = 16 * 1024;
 /// Largest packet read from a client before it is let in: room for a will of
@@ -154,6 +160,9 @@ pub(crate) struct Mqtt {
     broker: Arc<Broker>,
     retained: Mutex<RetainedStore>,
     sessions: Mutex<HashMap<String, Slot>>,
+    /// What clients published before they disconnected and subscribers still
+    /// have no room for, by client id. It goes first if the client is back.
+    held_up: Mutex<HashMap<String, JoinHandle<()>>>,
     /// Subscriptions and expiry of every persistent session, online or
     /// not, so they can be saved without waiting for the client to disconnect
     persistent: Mutex<HashMap<String, (u32, Vec<SavedFilter>)>>,
@@ -229,11 +238,22 @@ struct Session {
     /// How many at the front of `queued` count towards the limits of the
     /// session's queue ([ClientHandle::set_kept]), and their size
     kept: (usize, usize),
+    /// Retained messages still to be sent for its filters, by the number in
+    /// [Filter::retained], each once `received` has reached the number next
+    /// to it. Also kept while the client is offline: it may take the session
+    /// up again without subscribing again.
+    retained: BTreeMap<u64, (u64, Cursor)>,
+    /// Messages taken out of `rx` so far
+    received: u64,
     /// Messages at the front of `rx` that were routed before the user of this
     /// connection was known, who may not be allowed to receive them
     unchecked: usize,
-    /// QoS 2 publishes received and not yet released, to drop duplicates
+    /// QoS 2 publishes received and not yet released, to drop duplicates.
+    /// Not those that were refused: the client may send them again
     incoming_qos2: HashSet<u16>,
+    /// Those of them that a stream is still to answer, by the number that the
+    /// answer comes with. It may come after the client reconnected.
+    unanswered: VecDeque<(u64, u16)>,
     next_pid: u16,
     /// Holds the messages owed to a persistent session
     journal: Option<Arc<Journal>>,
@@ -241,10 +261,15 @@ struct Session {
     /// each publish is stored
     acks: VecDeque<PendingAck>,
     next_ack: u64,
-    /// `$MQTT.ack.<id>.`: JetStream sends store acks for this connection here
+    /// `$MQTT.ack.<id>.`: JetStream sends store acks for the session here
     ack_prefix: Bytes,
+    ack_sub: Arc<Subscription>,
+    store_acks: mpsc::Receiver<Outbound>,
     /// A stream refused the last publish, which was logged
     refused: bool,
+    /// Filters refused on this connection because the broker, unlike others,
+    /// does not support them
+    refused_filters: usize,
     /// Subscriptions changed: save them before answering
     save_now: bool,
     /// A publish added records to the journal since the last commit started
@@ -261,9 +286,9 @@ struct Session {
     aliases_in: Vec<Option<Bytes>>,
     /// Topic aliases set for the client on this connection
     aliases_out: Aliases,
-    /// The connection that left the session offline, so timers of an
-    /// earlier connection leave it alone
-    epoch: u64,
+    /// Ends the task that waits for the next of the two below, when the
+    /// client is back or the session ends
+    timer: Option<DropGuard>,
     /// When an offline session ends
     expires_at: Option<Instant>,
     /// A will waiting for its delay to pass while the session is offline
@@ -285,8 +310,8 @@ struct PendingAck {
     pid: u16,
     reply: Reply,
     reason: u8,
-    /// No stream stores the message, or one has
-    ready: bool,
+    /// The store ack it waits for, if a stream stores the message
+    waits_for: Option<u64>,
     /// Routing it added journal records, which must be committed first
     journaled: bool,
 }
@@ -340,6 +365,9 @@ struct Filter {
     subs: Vec<Arc<Subscription>>,
     /// What its subscriptions do not deliver ([Session::deny])
     deny: Option<Arc<Vec<Bytes>>>,
+    /// The entry in [Session::retained] with its retained messages, if any
+    /// are still to be sent
+    retained: u64,
     /// Counts the filter while it asks for Retain As Published
     _rap: Option<RapFilter>,
 }
@@ -425,6 +453,10 @@ fn shared(filter: &Bytes) -> Result<(Option<Bytes>, Bytes), TopicError> {
             .any(|b| matches!(b, b'+' | b'#' | b'.' | b'*' | b'>'))
     {
         return Err(TopicError::InvalidWildcard);
+    }
+    // Leaf nodes send it to the hub as part of a line
+    if !topic::is_text(group) {
+        return Err(TopicError::InvalidCharacter);
     }
     Ok((Some(filter.slice_ref(group)), filter.slice_ref(inner)))
 }
@@ -710,6 +742,7 @@ impl Mqtt {
             broker,
             retained: Mutex::new(retained),
             sessions: Mutex::new(HashMap::new()),
+            held_up: Mutex::new(HashMap::new()),
             persistent: Mutex::new(HashMap::new()),
             max_packet,
             max_keepalive,
@@ -748,18 +781,10 @@ impl Mqtt {
         }
         let mqtt = Arc::new(mqtt);
         // Restored sessions that expire end that long after the restart.
-        let expiring: Vec<(String, Instant)> = mqtt
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(id, slot)| match slot {
-                Slot::Offline(s) => s.expires_at.map(|at| (id.clone(), at)),
-                Slot::Online { .. } => None,
-            })
-            .collect();
-        for (client_id, at) in expiring {
-            mqtt.schedule(client_id, 0, at);
+        for slot in mqtt.sessions.lock().unwrap().values_mut() {
+            if let Slot::Offline(session) = slot {
+                mqtt.schedule(session);
+            }
         }
         mqtt
     }
@@ -828,6 +853,13 @@ impl Mqtt {
     fn new_session(&self, client_id: String, persistent: bool) -> Session {
         let journal = self.journal.clone().filter(|_| persistent);
         let (tx, rx) = mpsc::channel(self.session_queue);
+        // JetStream acks the client's publishes on stream subjects to this
+        let (ack_tx, store_acks) = mpsc::channel(STORE_ACK_QUEUE);
+        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
+        let ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
+        let ack_subject = Bytes::from([&ack_prefix[..], b"*"].concat());
+        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
+        self.broker.add_subscription(&ack_sub);
         Session {
             client_id,
             level: codec::MQTT_3_1_1,
@@ -848,14 +880,20 @@ impl Mqtt {
             sent: 0,
             queued: VecDeque::new(),
             kept: (0, 0),
+            retained: BTreeMap::new(),
+            received: 0,
             unchecked: 0,
             incoming_qos2: HashSet::new(),
+            unanswered: VecDeque::new(),
             next_pid: 0,
             journal,
             acks: VecDeque::new(),
             next_ack: 0,
-            ack_prefix: Bytes::new(),
+            ack_prefix,
+            ack_sub,
+            store_acks,
             refused: false,
+            refused_filters: 0,
             save_now: false,
             commit_now: false,
             committed_below: 0,
@@ -864,7 +902,7 @@ impl Mqtt {
             max_packet: usize::MAX,
             aliases_in: Vec::new(),
             aliases_out: Aliases::default(),
-            epoch: 0,
+            timer: None,
             expires_at: None,
             will: None,
         }
@@ -994,13 +1032,16 @@ impl Mqtt {
         self.stopping.cancel();
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         while Instant::now() < deadline {
-            let online = self
+            let busy = self
                 .sessions
                 .lock()
                 .unwrap()
-                .values()
-                .any(|slot| matches!(slot, Slot::Online { .. }));
-            if !online {
+                .values_mut()
+                .any(|slot| match slot {
+                    Slot::Online { .. } => true,
+                    Slot::Offline(session) => session.settle(self.sync_always),
+                });
+            if !busy {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1205,10 +1246,19 @@ impl Mqtt {
         if level == 0 {
             return Self::refuse(&mut writer, 0, reason::UNSUPPORTED_PROTOCOL_VERSION).await;
         }
+        // As mosquitto. They end up in the log, where a line break could
+        // pass off the rest as another message
+        if !topic::is_text(connect.client_id.as_bytes()) {
+            return Self::refuse(&mut writer, level, reason::CLIENT_ID_NOT_VALID).await;
+        }
+        let user_name = connect.username.as_deref().unwrap_or_default();
+        if !topic::is_text(user_name.as_bytes()) {
+            return Self::refuse(&mut writer, level, reason::BAD_USER_NAME_OR_PASSWORD).await;
+        }
         if connect.props.auth_method.is_some() {
             debug!(
                 "Refusing MQTT client {:?}: enhanced authentication is not supported",
-                connect.client_id
+                brief(&connect.client_id)
             );
             return Self::refuse(&mut writer, level, reason::BAD_AUTHENTICATION_METHOD).await;
         }
@@ -1222,14 +1272,14 @@ impl Mqtt {
                 props.assigned_client_id = Some(connect.client_id.clone());
             }
         }
+        let id = brief(&connect.client_id);
         let mut keep_alive = connect.keep_alive;
         if let Some(max) = self.max_keepalive {
             if keep_alive == 0 || keep_alive > max {
                 if !v5 {
                     // MQTT 3.1.1 cannot tell the client, so it is refused, as by mosquitto.
                     info!(
-                        "Refusing MQTT client {:?}: keep alive {keep_alive}s is not within max_keepalive {max}s",
-                        connect.client_id
+                        "Refusing MQTT client {id:?}: keep alive {keep_alive}s is not within max_keepalive {max}s"
                     );
                     return Self::refuse(&mut writer, level, reason::CLIENT_ID_NOT_VALID).await;
                 }
@@ -1250,16 +1300,15 @@ impl Mqtt {
             Ok(user) => user,
             Err(_) => {
                 info!(
-                    "MQTT client {:?} failed to authenticate as {:?}",
-                    connect.client_id,
-                    connect.username.as_deref().unwrap_or_default()
+                    "MQTT client {id:?} failed to authenticate as {:?}",
+                    brief(connect.username.as_deref().unwrap_or_default())
                 );
                 return Self::refuse(&mut writer, level, reason::NOT_AUTHORIZED).await;
             }
         };
         connections::logged_in();
         let will = match connect.will.take() {
-            Some(will) => self.check_will(&connect.client_id, &user, will),
+            Some(will) => self.check_will(id, &user, will),
             None => None,
         };
         let expiry = match (v5, connect.clean_start) {
@@ -1275,7 +1324,7 @@ impl Mqtt {
             .await;
         let (mut session, present, ended_will) = match taken {
             Err(e @ MqttError::SessionBusy) => {
-                warn!("Refusing MQTT client {:?}: {e}", connect.client_id);
+                warn!("Refusing MQTT client {id:?}: {e}");
                 return Self::refuse(&mut writer, level, reason::SERVER_UNAVAILABLE).await;
             }
             taken => taken?,
@@ -1285,6 +1334,7 @@ impl Mqtt {
         }
         session.handle.set_online(true);
         session.set_user(&self.broker, &self.rap_filters, user);
+        session.resume_retained(&self.retained);
         session.level = level;
         session.expiry = expiry;
         session.persistent = expiry > 0;
@@ -1296,6 +1346,7 @@ impl Mqtt {
             .props
             .maximum_packet_size
             .map_or(usize::MAX, |n| n as usize);
+        session.refused_filters = 0;
         session.aliases_in = Vec::new();
         session.aliases_out = Aliases::new(
             connect
@@ -1307,9 +1358,8 @@ impl Mqtt {
         self.set_persistent_filters(&session);
         // In the words of mosquitto's connection messages, which scripts look for
         info!(
-            "New client connected from {} as {} (p{}, c{}, k{keep_alive}{}).",
+            "New client connected from {} as {id} (p{}, c{}, k{keep_alive}{}).",
             peer.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
-            connect.client_id,
             match level {
                 3 => 1,
                 4 => 2,
@@ -1319,12 +1369,9 @@ impl Mqtt {
             connect
                 .username
                 .as_ref()
-                .map_or(String::new(), |u| format!(", u'{u}'")),
+                .map_or(String::new(), |u| format!(", u'{}'", brief(u))),
         );
-        debug!(
-            "MQTT client {:?}: session expiry {expiry}, resumed: {present}",
-            connect.client_id
-        );
+        debug!("MQTT client {id:?}: session expiry {expiry}, resumed: {present}");
         if v5 {
             props.topic_alias_maximum = Some(TOPIC_ALIAS_MAXIMUM);
             let max_packet = self.max_packet + 2;
@@ -1336,21 +1383,16 @@ impl Mqtt {
         let mut out = BytesMut::new();
         codec::encode_connack(&mut out, level, present, reason::SUCCESS, &props);
 
-        // JetStream acks the client's publishes on stream subjects to this connection.
-        let (ack_tx, mut ack_rx) = mpsc::channel(STORE_ACK_QUEUE);
-        let ack_handle = ClientHandle::new(self.broker.next_client_id(), ack_tx, true);
-        session.ack_prefix = Bytes::from(format!("$MQTT.ack.{}.", ack_handle.id));
         session.acks.clear();
-        let ack_subject = Bytes::from([&session.ack_prefix[..], b"*"].concat());
-        let ack_sub = Subscription::new(ack_handle, ack_subject, 0, None, None);
-        self.broker.add_subscription(&ack_sub);
+        session.settle(self.sync_always);
 
+        let mut waiting = self.held_up.lock().unwrap().remove(&connect.client_id);
         let result = self
             .run(
                 &mut session,
+                &mut waiting,
                 keep_alive,
                 &kick,
-                &mut ack_rx,
                 &mut reader,
                 &mut writer,
                 rbuf,
@@ -1359,16 +1401,22 @@ impl Mqtt {
             .await;
         // Held for subscribers when a later packet ended the connection
         if !session.blocked.is_empty() {
-            tokio::spawn(wait_for_room(std::mem::take(&mut session.blocked)));
+            let blocked = std::mem::take(&mut session.blocked);
+            waiting = Some(tokio::spawn(wait_for_room(blocked)));
         }
-        self.broker.remove_subscription(&ack_sub);
+        if let Some(waiting) = waiting {
+            let mut held_up = self.held_up.lock().unwrap();
+            // Those of clients that did not come back
+            held_up.retain(|_, waiting| !waiting.is_finished());
+            held_up.insert(connect.client_id.clone(), waiting);
+        }
         match &result {
             Err(MqttError::Codec(CodecError::TooLarge(size))) => warn!(
-                "Disconnecting MQTT client {:?}: it sent a packet of {size} bytes, more than the {} allowed",
-                connect.client_id, self.max_packet
+                "Disconnecting MQTT client {id:?}: it sent a packet of {size} bytes, more than the {} allowed",
+                self.max_packet
             ),
             Err(e @ (MqttError::Protocol(_) | MqttError::TopicAlias(_) | MqttError::Codec(_))) => {
-                warn!("Disconnecting MQTT client {:?}: {e}", connect.client_id)
+                warn!("Disconnecting MQTT client {id:?}: {e}")
             }
             _ => {}
         }
@@ -1388,7 +1436,6 @@ impl Mqtt {
             }
         };
 
-        let id = &connect.client_id;
         match &result {
             Ok(Closed::Normal | Closed::WithWill) => {
                 info!("Received DISCONNECT from {id}");
@@ -1539,6 +1586,11 @@ impl Mqtt {
 
     /// Serves a connected client until it disconnects or the connection fails
     ///
+    /// Something is `waiting` while subscribers have no room for what the
+    /// client published, maybe before it reconnected. It is not read from,
+    /// nor are its publishes acknowledged. A task, as the messages must reach
+    /// the subscribers whatever becomes of the client.
+    ///
     /// Everything that can take long is a branch of the loop: writing to a
     /// client that does not read, waiting for subscribers without room, and
     /// saving the subscriptions. So the connection always notices when its
@@ -1547,9 +1599,9 @@ impl Mqtt {
     async fn run<R, W>(
         self: &Arc<Self>,
         session: &mut Session,
+        waiting: &mut Option<JoinHandle<()>>,
         keep_alive: u16,
         kick: &CancellationToken,
-        store_acks: &mut mpsc::Receiver<Outbound>,
         reader: &mut R,
         writer: &mut W,
         mut rbuf: BytesMut,
@@ -1580,17 +1632,13 @@ impl Mqtt {
         // Bytes answered to the client since it last took everything
         let mut answers = 0;
 
-        // Subscribers have no room for what the client published. It is not
-        // read from, nor are its publishes acknowledged. A task, as the
-        // messages must reach the subscribers whatever becomes of the client.
-        let mut waiting: Option<tokio::task::JoinHandle<()>> = None;
         // Its subscriptions are being saved: the SUBACK has to wait
-        let mut saving: Option<tokio::task::JoinHandle<()>> = None;
-        let mut commit: Option<tokio::task::JoinHandle<bool>> = None;
+        let mut saving: Option<JoinHandle<()>> = None;
+        let mut commit: Option<JoinHandle<bool>> = None;
         let mut committing_below = 0;
 
         loop {
-            if std::mem::take(&mut received) {
+            if waiting.is_none() && std::mem::take(&mut received) {
                 let before = wbuf.len();
                 let mut closed = None;
                 while let Some(packet) = codec::decode(&mut rbuf, self.max_packet, session.level)? {
@@ -1602,7 +1650,7 @@ impl Mqtt {
                 answers += wbuf.len() - before;
                 if !session.blocked.is_empty() {
                     let blocked = std::mem::take(&mut session.blocked);
-                    waiting = Some(tokio::spawn(wait_for_room(blocked)));
+                    *waiting = Some(tokio::spawn(wait_for_room(blocked)));
                 }
                 if std::mem::take(&mut session.save_now) {
                     let mqtt = self.clone();
@@ -1611,8 +1659,8 @@ impl Mqtt {
                 if let Some(closed) = closed {
                     let commit_now = session.commit_now.then(|| self.commit_logs());
                     let settled = tokio::spawn(async move {
-                        for task in [waiting, saving].into_iter().flatten() {
-                            let _ = task.await;
+                        if let Some(saving) = saving {
+                            let _ = saving.await;
                         }
                         let mut stored = true;
                         if let Some(commit) = commit {
@@ -1623,6 +1671,13 @@ impl Mqtt {
                         }
                         stored
                     });
+                    let settled = async {
+                        if let Some(task) = waiting {
+                            let _ = task.await;
+                            *waiting = None;
+                        }
+                        settled.await
+                    };
                     tokio::select! {
                         stored = settled => {
                             if !matches!(stored, Ok(true)) {
@@ -1668,7 +1723,7 @@ impl Mqtt {
                     answers += wbuf.len() - before;
                 }
                 if out.len() < WRITE_BUFFER {
-                    session.pump(&mut wbuf);
+                    session.pump(&self.retained, &mut wbuf);
                 }
                 if !wbuf.is_empty() {
                     if out.is_empty() {
@@ -1739,7 +1794,7 @@ impl Mqtt {
                         .reset(Instant::now() + WRITE_DEADLINE);
                 }
                 _ = async { waiting.as_mut().expect("checked").await }, if waiting.is_some() => {
-                    waiting = None;
+                    *waiting = None;
                     // It was not read from
                     deadline.as_mut().reset(Instant::now() + keep_alive_timeout);
                 }
@@ -1754,9 +1809,9 @@ impl Mqtt {
                     }
                     session.committed_below = committing_below;
                 }
-                Some(ack) = store_acks.recv() => {
+                Some(ack) = session.store_acks.recv() => {
                     session.stored(&ack, self.sync_always)?;
-                    while let Ok(ack) = store_acks.try_recv() {
+                    while let Ok(ack) = session.store_acks.try_recv() {
                         session.stored(&ack, self.sync_always)?;
                     }
                 }
@@ -1778,8 +1833,10 @@ impl Mqtt {
                 _ = expired(&session.user) => return Err(MqttError::AuthenticationExpired),
                 _ = self.stopping.cancelled() => {
                     // The subscribers are going offline too, so it does not take long
-                    if let Some(waiting) = waiting {
-                        let _ = tokio::time::timeout(FAREWELL_TIMEOUT, waiting).await;
+                    if let Some(task) = waiting {
+                        if tokio::time::timeout(FAREWELL_TIMEOUT, task).await.is_ok() {
+                            *waiting = None;
+                        }
                     }
                     return Ok(Closed::Shutdown);
                 }
@@ -1830,13 +1887,22 @@ impl Mqtt {
             }
             Packet::Subscribe(subscribe) => {
                 let mut codes = Vec::with_capacity(subscribe.filters.len());
-                let mut retained = Vec::new();
+                // After what waits for the client already
+                let after = session.received + session.rx.len() as u64;
                 for f in subscribe.filters {
                     let (subjects, group) = match filter_subjects(&f.filter) {
                         Ok(parts) => parts,
                         Err(e) => {
+                            // Fine for other brokers, so the user has to know
                             if matches!(e, TopicError::NatsWildcard | TopicError::TooManyLevels) {
-                                warn!("Refusing subscription to {:?}: {e}", f.filter);
+                                session.refused_filters += 1;
+                                if session.refused_filters <= MAX_REFUSALS_LOGGED {
+                                    warn!(
+                                        "Refusing the subscription of MQTT client {:?} to {:?}: {e}",
+                                        brief(&session.client_id),
+                                        brief(&String::from_utf8_lossy(&f.filter))
+                                    );
+                                }
                             } else {
                                 debug!("Refusing subscription to {:?}: {e}", f.filter);
                             }
@@ -1861,28 +1927,25 @@ impl Mqtt {
                     session.subscribe(
                         &self.broker,
                         &self.rap_filters,
-                        f.filter,
+                        f.filter.clone(),
                         &subjects,
                         group,
                         request,
                     );
                     codes.push(qos);
                     if send_retained {
-                        retained.push((subjects, qos, sub_id));
+                        // Read now that the subscription is there: what is
+                        // retained from now on is delivered by it
+                        let missed = session.handle.missed();
+                        let store = self.retained.lock().unwrap();
+                        let cursor = store.cursor(f.filter, subjects, missed);
+                        drop(store);
+                        session.send_retained(cursor, after);
                     }
                 }
                 codec::encode_suback(wbuf, level, subscribe.pid, &codes);
                 self.set_persistent_filters(session);
                 session.save_now |= session.persistent && self.state_file.is_some();
-                let now = meta::now_ms();
-                for (subjects, qos, sub_id) in retained {
-                    let deny = session.deny.clone();
-                    let messages =
-                        self.retained_matching(&subjects, qos, sub_id, deny.as_deref(), now);
-                    for message in messages {
-                        session.enqueue(message, wbuf);
-                    }
-                }
             }
             Packet::Unsubscribe { pid, filters } => {
                 let codes: Vec<u8> = filters
@@ -1936,9 +1999,9 @@ impl Mqtt {
         }
         let subject = topic::topic_to_subject(&publish.topic).inspect_err(|e| {
             warn!(
-                "Disconnecting MQTT client {}: invalid publish topic {:?}: {e}",
-                session.client_id,
-                String::from_utf8_lossy(&publish.topic)
+                "Disconnecting MQTT client {:?}: invalid publish topic {:?}: {e}",
+                brief(&session.client_id),
+                brief(&String::from_utf8_lossy(&publish.topic))
             )
         })?;
         let reply = match publish
@@ -1978,7 +2041,7 @@ impl Mqtt {
             return Ok(());
         }
         // QoS 2 is routed once; a resent duplicate is only acknowledged.
-        let first = publish.qos == 1 || session.incoming_qos2.insert(publish.pid);
+        let first = publish.qos == 1 || !session.incoming_qos2.contains(&publish.pid);
         let writes = self.log_writes();
         let refusals = self.log_refusals();
         let n = session.next_ack;
@@ -1998,23 +2061,48 @@ impl Mqtt {
             self.log_message(&publish, session);
         }
         // Acknowledged once a stream has stored it, if one does.
-        let waits = allowed
-            && first
-            && self.route(
+        let storing = match allowed && first {
+            true => self.route(
                 &publish,
                 subject,
                 reply,
                 from,
                 Some(ack_subject),
                 Some(&mut session.blocked),
-            );
-        if self.sync_always && self.log_refusals() != refusals {
+            ),
+            false => Storing::No,
+        };
+        if storing == Storing::Refused {
+            code = reason::QUOTA_EXCEEDED;
+        }
+        // MQTT 3.1.1 cannot be told that JetStream has no room, but sends the
+        // message again when it is back
+        let not_stored = (storing == Storing::Refused && !v5)
+            || (self.sync_always && self.log_refusals() != refusals);
+        // The first one of a duplicate, or of a retained message that is there
+        // already, may not have been acknowledged because it could not be stored
+        let journaled = self.log_writes() != writes || !first || publish.retain;
+        session.commit_now |= journaled;
+        if not_stored {
             return Err(MqttError::NotStored);
         }
-        // The first one of a duplicate may not have been acknowledged because
-        // it could not be stored
-        let journaled = self.log_writes() != writes || !first;
-        session.commit_now |= journaled;
+        let mut waits_for = (storing == Storing::Acked).then_some(n);
+        if !first {
+            // A stream may still have to answer the first one
+            let mut unanswered = session.unanswered.iter().rev();
+            waits_for = unanswered
+                .find(|(_, pid)| *pid == publish.pid)
+                .map(|(n, _)| *n);
+            // One answer is enough on the same connection
+            if waits_for.is_some() && session.acks.iter().any(|a| a.waits_for == waits_for) {
+                return Ok(());
+            }
+        } else if publish.qos == 2 && allowed && storing != Storing::Refused {
+            session.incoming_qos2.insert(publish.pid);
+            session
+                .unanswered
+                .extend(waits_for.map(|n| (n, publish.pid)));
+        }
         session.acks.push_back(PendingAck {
             n,
             pid: publish.pid,
@@ -2024,7 +2112,7 @@ impl Mqtt {
                 Reply::PubRec
             },
             reason: code,
-            ready: !waits,
+            waits_for,
             journaled,
         });
         Ok(())
@@ -2060,7 +2148,7 @@ impl Mqtt {
         from: u64,
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
-    ) -> bool {
+    ) -> Storing {
         let none = Properties::default();
         let props = publish.props.as_deref().unwrap_or(&none);
         let now_ms = meta::now_ms();
@@ -2097,58 +2185,6 @@ impl Mqtt {
         };
         self.broker
             .publish_and_store(msg, from, false, publish.qos, store_ack, blocked)
-    }
-
-    /// The retained messages for a new subscription; drops those that expired
-    fn retained_matching(
-        &self,
-        subjects: &[Bytes],
-        qos: u8,
-        sub_id: u32,
-        deny: Option<&Vec<Bytes>>,
-        now_ms: u64,
-    ) -> Vec<Outgoing> {
-        let mut retained = self.retained.lock().unwrap();
-        let mut expired = Vec::new();
-        let mut matching = Vec::new();
-        // The two subjects of `a/#` have no message in common
-        let found = subjects.iter().flat_map(|filter| {
-            let prefix = literal_prefix(filter);
-            let exact = prefix.len() == filter.len();
-            let one = retained.get(filter).filter(|_| exact);
-            let several = (!exact).then(|| retained.starting_with(prefix));
-            one.into_iter()
-                .chain(several.into_iter().flatten())
-                .filter(move |(subject, _)| {
-                    subject_matches(filter, subject) && !hides_dollar(filter, subject)
-                })
-        });
-        for (subject, r) in found {
-            if deny.is_some_and(|deny| deny.iter().any(|d| subject_matches(d, subject))) {
-                continue;
-            }
-            let mut extra = r.extra.clone();
-            if sub_id > 0 {
-                extra.get_or_insert_with(Default::default).sub_id = sub_id;
-            }
-            let message = Outgoing {
-                topic: topic::subject_to_topic(subject),
-                payload: r.payload.clone(),
-                qos: r.qos.min(qos),
-                retain: true,
-                seq: 0,
-                extra,
-            };
-            if message.expired(now_ms) {
-                expired.push(subject.clone());
-            } else {
-                matching.push(message);
-            }
-        }
-        for subject in expired {
-            retained.remove(&subject);
-        }
-        matching
     }
 
     /// Takes the client's session, starting a new one if needed and
@@ -2204,6 +2240,7 @@ impl Mqtt {
                                 // Reconnected in time: the delayed will is not sent.
                                 session.will = None;
                                 session.expires_at = None;
+                                session.timer = None;
                                 (*session, true, None)
                             }
                             Some(Slot::Offline(mut session)) => {
@@ -2253,7 +2290,6 @@ impl Mqtt {
         let from = session.handle.id;
         let now = Instant::now();
         let mut publish_now = will;
-        let mut timer = None;
         {
             let mut sessions = self.sessions.lock().unwrap();
             let ours = matches!(
@@ -2277,12 +2313,8 @@ impl Mqtt {
                         session.will = Some(will);
                     }
                     session.park();
-                    session.epoch = conn;
                     session.expires_at = expires_at(now, session.expiry);
-                    timer = [session.will.as_ref().and_then(|w| w.at), session.expires_at]
-                        .into_iter()
-                        .flatten()
-                        .min();
+                    self.schedule(&mut session);
                     self.set_persistent_filters(&session);
                     sessions.insert(client_id.to_string(), Slot::Offline(Box::new(session)));
                 }
@@ -2292,39 +2324,44 @@ impl Mqtt {
         if let Some(will) = publish_now {
             self.publish_will(*will, from);
         }
-        if let Some(at) = timer {
-            self.schedule(client_id.to_string(), conn, at);
-        }
     }
 
-    /// Calls [Mqtt::expire] for an offline session at `at`
-    fn schedule(self: &Arc<Self>, client_id: String, epoch: u64, at: Instant) {
+    /// Calls [Mqtt::expire] for an offline session when its will is due or it
+    /// ends, if it still waits for that then
+    fn schedule(self: &Arc<Self>, session: &mut Session) {
+        let will_at = session.will.as_ref().and_then(|w| w.at);
+        let Some(at) = will_at.into_iter().chain(session.expires_at).min() else {
+            session.timer = None;
+            return;
+        };
+        let cancelled = self.stopping.child_token();
+        session.timer = Some(cancelled.clone().drop_guard());
+        let client_id = session.client_id.clone();
         let mqtt = Arc::downgrade(self);
-        let stopping = self.stopping.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep_until(at) => {}
-                _ = stopping.cancelled() => return,
+                _ = cancelled.cancelled() => return,
             }
             if let Some(mqtt) = mqtt.upgrade() {
-                mqtt.expire(client_id, epoch);
+                mqtt.expire(client_id, &cancelled);
             }
         });
     }
 
     /// Publishes the delayed will of an offline session once it is due, and
     /// ends the session once it expires (publishing its will if still held)
-    fn expire(self: &Arc<Self>, client_id: String, epoch: u64) {
+    fn expire(self: &Arc<Self>, client_id: String, cancelled: &CancellationToken) {
         let now = Instant::now();
         let mut will = None;
         let mut ended = false;
-        let mut next = None;
         let from = {
             let mut sessions = self.sessions.lock().unwrap();
             let Some(Slot::Offline(session)) = sessions.get_mut(&client_id) else {
                 return;
             };
-            if session.epoch != epoch {
+            // Under the lock, as the client may have come back just now
+            if cancelled.is_cancelled() {
                 return;
             }
             let from = session.handle.id;
@@ -2346,10 +2383,7 @@ impl Mqtt {
                     ended = true;
                 }
             } else {
-                next = [session.will.as_ref().and_then(|w| w.at), session.expires_at]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                self.schedule(session);
             }
             from
         };
@@ -2358,9 +2392,6 @@ impl Mqtt {
         }
         if let Some(will) = will {
             self.publish_will(*will, from);
-        }
-        if let Some(at) = next {
-            self.schedule(client_id, epoch, at);
         }
     }
 }
@@ -2388,6 +2419,13 @@ fn may_receive(user: &Option<Arc<User>>, topic: &[u8]) -> bool {
         .is_none_or(|u| u.may_receive(&topic::convert(topic)))
 }
 
+/// The start of a name that a client chose, which can be 64 KiB long, for the log
+fn brief(name: &str) -> &str {
+    name.char_indices()
+        .nth(100)
+        .map_or(name, |(end, _)| &name[..end])
+}
+
 /// The subjects of a topic filter, and the queue group if it is that of a
 /// shared subscription
 fn filter_subjects(filter: &Bytes) -> Result<(Vec<Bytes>, Option<Bytes>), TopicError> {
@@ -2396,18 +2434,6 @@ fn filter_subjects(filter: &Bytes) -> Result<(Vec<Bytes>, Option<Bytes>), TopicE
     // Named after the whole filter, `$share/<group>/<filter>`: members of a
     // group with another filter are another shared subscription
     Ok((subjects, group.map(|_| topic::queue_group(filter))))
-}
-
-/// The part of a subject before its first wildcard
-fn literal_prefix(subject: &[u8]) -> &[u8] {
-    let mut end = 0;
-    for token in subject.split(|b| *b == b'.') {
-        if token == b"*" || token == b">" {
-            return &subject[..end];
-        }
-        end += token.len() + 1;
-    }
-    subject
 }
 
 /// Writes `out` to the client, counting the bytes in `written`. Can be
@@ -2442,6 +2468,7 @@ impl Session {
     /// Ends the session: removes its subscriptions and what it was owed
     fn discard(mut self, broker: &Broker) {
         self.remove_subscriptions(broker);
+        broker.remove_subscription(&self.ack_sub);
         self.rx.close();
         while let Ok(out) = self.rx.try_recv() {
             self.forget(out.seq);
@@ -2469,9 +2496,15 @@ impl Session {
     fn exchanges(&self) -> Option<Exchanges> {
         let mut inflight: Vec<_> = self.inflight.iter().collect();
         inflight.sort_by_key(|(_, m)| m.n);
+        // Whether these are stored will not be known after a restart
+        let unanswered: HashSet<u16> = self.unanswered.iter().map(|(_, pid)| *pid).collect();
         let exchanges = Exchanges {
             last_pid: self.next_pid,
-            incoming: self.incoming_qos2.iter().copied().collect(),
+            incoming: self
+                .incoming_qos2
+                .difference(&unanswered)
+                .copied()
+                .collect(),
             outgoing: inflight
                 .into_iter()
                 .map(|(pid, m)| SavedInflight {
@@ -2630,12 +2663,111 @@ impl Session {
 
     /// Whether a message can be sent without overtaking another
     fn has_room(&self) -> bool {
-        self.has_slot() && self.queued.is_empty() && self.resending.is_empty()
+        self.has_slot()
+            && self.queued.is_empty()
+            && self.resending.is_empty()
+            && !self.retained_due()
     }
 
     /// Whether [Self::pump] has something to send
     fn can_pump(&self) -> bool {
-        self.has_slot() && !(self.queued.is_empty() && self.resending.is_empty())
+        match self.queued.is_empty() && self.resending.is_empty() {
+            true => self.retained_due() && (self.has_slot() || self.retained_at_qos_0()),
+            false => self.has_slot(),
+        }
+    }
+
+    /// Whether the next retained messages take no slot. A client may wait for
+    /// them before it acknowledges others.
+    fn retained_at_qos_0(&self) -> bool {
+        let next = self.retained.first_key_value();
+        next.and_then(|(_, (_, cursor))| self.filters.get(&cursor.filter))
+            .is_some_and(|filter| filter.options & 3 == 0)
+    }
+
+    /// Whether retained messages are to be sent before the next one in `rx`
+    fn retained_due(&self) -> bool {
+        self.retained
+            .first_key_value()
+            .is_some_and(|(_, (after, _))| *after <= self.received)
+    }
+
+    /// Sends the retained messages for a filter, from the start if it was at
+    /// it already, once `after` messages were received
+    fn send_retained(&mut self, cursor: Cursor, after: u64) {
+        let n = self.retained.last_key_value().map_or(1, |(n, _)| n + 1);
+        if let Some(filter) = self.filters.get_mut(&cursor.filter) {
+            self.retained.remove(&filter.retained);
+            filter.retained = n;
+            self.retained.insert(n, (after, cursor));
+        }
+    }
+
+    /// Goes on with the retained messages that the last connection did not
+    /// get, after what was queued since
+    fn resume_retained(&mut self, store: &Mutex<RetainedStore>) {
+        let now = self.received + self.rx.len() as u64;
+        let store = store.lock().unwrap();
+        for (after, cursor) in self.retained.values_mut() {
+            *after = now;
+            store.resume(cursor, self.handle.missed());
+        }
+    }
+
+    /// The next retained message to send, or `None` at the end of those for
+    /// one filter, or if others go first. Drops those that expired.
+    fn next_retained(&mut self, store: &Mutex<RetainedStore>) -> Option<Outgoing> {
+        let mut entry = self.retained.first_entry()?;
+        let (after, cursor) = entry.get_mut();
+        let filter = self.filters.get_mut(&cursor.filter);
+        let mut store = store.lock().unwrap();
+        while let Some(filter) = &filter {
+            let (subject, r) = match store.next(cursor, self.handle.missed()) {
+                Next::Message(subject, r) => (subject, r),
+                Next::Changed => {
+                    *after = self.received + self.rx.len() as u64;
+                    return None;
+                }
+                Next::End => break,
+            };
+            let mut deny = self.deny.iter().flat_map(|deny| deny.iter());
+            if deny.any(|d| subject_matches(d, subject)) {
+                continue;
+            }
+            let mut extra = r.extra.clone();
+            if filter.sub_id > 0 {
+                extra.get_or_insert_with(Default::default).sub_id = filter.sub_id;
+            }
+            let message = Outgoing {
+                topic: topic::subject_to_topic(subject),
+                payload: r.payload.clone(),
+                qos: r.qos.min(filter.options & 3),
+                retain: true,
+                seq: 0,
+                extra,
+            };
+            if message.extra.is_some() && message.expired(meta::now_ms()) {
+                let subject = subject.clone();
+                store.remove(&subject);
+                continue;
+            }
+            return Some(message);
+        }
+        if let Some(filter) = filter {
+            filter.retained = 0;
+        }
+        entry.remove();
+        None
+    }
+
+    /// Takes the answers of streams that came while the client was offline;
+    /// returns whether more are to come
+    fn settle(&mut self, sync_always: bool) -> bool {
+        while let Ok(ack) = self.store_acks.try_recv() {
+            // No publish of a connection waits for it
+            let _ = self.stored(&ack, sync_always);
+        }
+        !self.unanswered.is_empty()
     }
 
     /// JetStream stored one of the client's publishes, or refused it
@@ -2650,7 +2782,18 @@ impl Session {
         };
         let payload = &ack.msg.payload;
         let not_stored = payload == jetstream::NOT_STORED;
-        if not_stored && sync_always {
+        let disconnect = not_stored && sync_always;
+        let exchange = self.unanswered.iter().position(|(m, _)| *m == n);
+        if let Some((_, pid)) = exchange.and_then(|i| self.unanswered.remove(i)) {
+            // Not a duplicate when the client sends it again, unless it is
+            // acknowledged anyway, see below
+            if disconnect || (self.level == MQTT_5 && (not_stored || is_refusal(payload))) {
+                self.incoming_qos2.remove(&pid);
+            }
+        }
+        // One of an earlier connection is no reason to end this one
+        let pending = self.acks.iter_mut().find(|a| a.waits_for == Some(n));
+        if disconnect && pending.is_some() {
             return Err(MqttError::NotStored);
         }
         let mut code = reason::SUCCESS;
@@ -2671,8 +2814,8 @@ impl Session {
         } else {
             self.refused = false;
         }
-        if let Some(pending) = self.acks.iter_mut().find(|a| a.n == n) {
-            pending.ready = true;
+        if let Some(pending) = pending {
+            pending.waits_for = None;
             if pending.reason == reason::SUCCESS {
                 pending.reason = code;
             }
@@ -2686,7 +2829,7 @@ impl Session {
         while self
             .acks
             .front()
-            .is_some_and(|a| a.ready && (!a.journaled || a.n < committed_below))
+            .is_some_and(|a| a.waits_for.is_none() && (!a.journaled || a.n < committed_below))
         {
             if let Some(ack) = self.acks.pop_front() {
                 let code = if self.level == MQTT_5 { ack.reason } else { 0 };
@@ -2744,8 +2887,9 @@ impl Session {
                 )
             })
             .collect();
-        let old = self.filters.get(&filter).map_or(&[][..], |old| &old.subs);
-        broker.replace_subscriptions(old, &subs);
+        let old = self.filters.get(&filter);
+        let retained = old.map_or(0, |old| old.retained);
+        broker.replace_subscriptions(old.map_or(&[][..], |old| &old.subs), &subs);
         self.filters.insert(
             filter,
             Filter {
@@ -2753,6 +2897,7 @@ impl Session {
                 sub_id: request.sub_id,
                 subs,
                 deny: self.deny.clone(),
+                retained,
                 _rap: rap,
             },
         );
@@ -2762,6 +2907,7 @@ impl Session {
     fn unsubscribe(&mut self, broker: &Broker, filter: &Bytes) -> bool {
         match self.filters.remove(filter) {
             Some(old) => {
+                self.retained.remove(&old.retained);
                 for sub in &old.subs {
                     broker.remove_subscription(sub);
                 }
@@ -2790,6 +2936,7 @@ impl Session {
     /// not to get it
     fn receive(&mut self, out: Outbound, now_ms: u64) -> Option<Outgoing> {
         self.handle.received(&out);
+        self.received += 1;
         let checked = self.unchecked == 0;
         self.unchecked = self.unchecked.saturating_sub(1);
         let user = self.user.as_ref().filter(|_| !checked);
@@ -2850,15 +2997,18 @@ impl Session {
         }
     }
 
-    /// Sends queued messages while there is room in flight
-    fn pump(&mut self, wbuf: &mut BytesMut) {
-        while self.has_slot() && wbuf.len() < WRITE_BUFFER {
+    /// Sends queued and retained messages while there is room in flight
+    fn pump(&mut self, retained: &Mutex<RetainedStore>, wbuf: &mut BytesMut) {
+        while self.can_pump() && wbuf.len() < WRITE_BUFFER {
             if let Some(pid) = self.resending.pop_front() {
                 self.send_again(pid, wbuf);
                 continue;
             }
             let Some(message) = self.queued.pop_front() else {
-                break;
+                if let Some(message) = self.next_retained(retained) {
+                    self.send(message, wbuf);
+                }
+                continue;
             };
             if self.kept.0 > 0 {
                 self.kept = (self.kept.0 - 1, self.kept.1 - message.size());
@@ -3602,6 +3752,43 @@ mod tests {
             Packet::Disconnect(reason::NOT_AUTHORIZED)
         );
         assert!(client.closed().await);
+    }
+
+    #[test]
+    fn a_share_name_cannot_hold_control_characters() {
+        for filter in [
+            &b"$share/g\t1\r\nLMSG\tsecret\t5\r\nhello\r\nLS-\tzz/x"[..],
+            b"$share/g\nh/x",
+            b"$share/g\x01/x",
+            b"$share/g\xc2\x85/x",
+        ] {
+            assert_eq!(
+                filter_subjects(&Bytes::from_static(filter)),
+                Err(TopicError::InvalidCharacter),
+                "{:?}",
+                String::from_utf8_lossy(filter)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn names_that_could_forge_lines_in_the_log_are_refused() {
+        let mqtt = memory_only();
+        for id in ["evil\nforged line", "evil\u{85}", "evil\u{1b}[31m"] {
+            let mut client = TestClient::connect(&mqtt, id, true).await;
+            assert_eq!(client.read().await, Packet::ConnAck(false, 2), "{id:?}");
+            let mut client = TestClient::connect5(&mqtt, id, true, 0, None).await;
+            assert!(matches!(
+                client.read().await,
+                Packet::ConnAck5(false, 0x85, _)
+            ));
+        }
+        let mut client = TestClient::open(&mqtt);
+        let connect = b"\x00\x04MQTT\x04\x82\x00\x00\x00\x01c\x00\x03a\nb";
+        client.packet(0x10, connect).await;
+        assert_eq!(client.read().await, Packet::ConnAck(false, 4));
+        assert_eq!(brief("sensor"), "sensor");
+        assert_eq!(brief(&"\u{e9}".repeat(200)), "\u{e9}".repeat(100));
     }
 
     fn in_memory(config: BrokerConfig, auth: Authenticator) -> Arc<Mqtt> {

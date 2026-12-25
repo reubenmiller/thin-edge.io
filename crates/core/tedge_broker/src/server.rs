@@ -276,6 +276,9 @@ pub(crate) struct ClientHandle {
     /// Dropping messages for a full queue; set from the first drop until a
     /// message fits again, so that each episode is logged once
     dropping: AtomicBool,
+    /// Messages that found the queue full so far. They were dropped, or may
+    /// still be
+    missed: AtomicUsize,
     /// Bytes this client's queue takes at most; counted only if limited
     max_queued_bytes: usize,
     queued_bytes: AtomicUsize,
@@ -311,6 +314,7 @@ impl ClientHandle {
             offline: AtomicBool::new(false),
             lagging: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
+            missed: AtomicUsize::new(0),
             max_queued_bytes,
             queued_bytes: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
@@ -338,8 +342,13 @@ impl ClientHandle {
     /// [kept](Self::set_kept) and the limit on bytes. One always fits an
     /// empty queue, however large it is.
     fn has_room(&self, size: usize) -> bool {
+        self.has_room_behind(queued(self), size)
+    }
+
+    /// [Self::has_room] behind so many messages in the queue itself
+    fn has_room_behind(&self, queued: usize, size: usize) -> bool {
         let kept = self.kept.load(Ordering::Relaxed);
-        if kept > 0 && kept + queued(self) >= self.tx.max_capacity() {
+        if kept > 0 && kept + queued >= self.tx.max_capacity() {
             return false;
         }
         if self.max_queued_bytes == usize::MAX {
@@ -359,8 +368,14 @@ impl ClientHandle {
             && (self.tx.capacity() == 0 || !self.has_room(queued_size(msg)))
     }
 
+    /// Changes with each message that may not get to the client
+    pub(crate) fn missed(&self) -> usize {
+        self.missed.load(Ordering::Relaxed)
+    }
+
     /// Logs that messages are being dropped, once until there is room again
     fn report_dropping(&self) {
+        self.missed.fetch_add(1, Ordering::Relaxed);
         if !self.dropping.swap(true, Ordering::Relaxed) {
             warn!(
                 "Queue of client {} is full ({} messages); dropping new messages for it \
@@ -417,6 +432,17 @@ impl ClientHandle {
             self.lagging.store(false, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether JetStream stores a message
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Storing {
+    /// No stream takes it, or nobody asked for an ack
+    No,
+    /// The ack is on its way
+    Acked,
+    /// JetStream has no room for it: it is behind, or has stopped
+    Refused,
 }
 
 /// What a publisher's connection waits on after a read, before it reads
@@ -483,7 +509,8 @@ impl Held {
             }
             let retry = tokio::time::Instant::now() + Duration::from_millis(100);
             match tokio::time::timeout_at(retry.min(deadline), client.tx.reserve()).await {
-                Ok(Ok(permit)) if client.has_room(size) => {
+                // The place reserved for this message counts as queued already
+                Ok(Ok(permit)) if client.has_room_behind(queued(&client) - 1, size) => {
                     if let Some(out) = self.out.take() {
                         if client.max_queued_bytes != usize::MAX {
                             client.queued_bytes.fetch_add(size, Ordering::Relaxed);
@@ -918,7 +945,7 @@ impl Broker {
         qos: u8,
         store_ack: Option<Bytes>,
         blocked: Option<&mut Vec<Blocked>>,
-    ) -> bool {
+    ) -> Storing {
         self.publish_in(
             self.home(),
             msg,
@@ -985,12 +1012,12 @@ impl Broker {
         store_ack: Option<Bytes>,
         mut blocked: Option<&mut Vec<Blocked>>,
         stall: bool,
-    ) -> bool {
+    ) -> Storing {
         self.map_domain(account, &mut msg);
         // JetStream answers API requests and acks, and stores messages on
         // stream subjects; for no-responders it counts as a subscriber.
         let mut claimed = false;
-        let mut acked = false;
+        let mut storing = Storing::No;
         if let Some(js) = self.jetstream.get() {
             if self.accounts.has_jetstream(account) {
                 if js.claims(&msg.subject) {
@@ -999,7 +1026,11 @@ impl Broker {
                     if wants_ack {
                         stored.reply = store_ack;
                     }
-                    acked = js.submit(stored) && wants_ack && stored_ack_expected(&msg.subject);
+                    if !js.submit(stored) {
+                        storing = Storing::Refused;
+                    } else if wants_ack && stored_ack_expected(&msg.subject) {
+                        storing = Storing::Acked;
+                    }
                     claimed = true;
                     if let (Some(blocked), Some(queued)) = (blocked.as_mut(), js.backlog()) {
                         if !blocked.iter().any(|b| matches!(b, Blocked::Storing(_))) {
@@ -1038,7 +1069,7 @@ impl Broker {
                 self.send_no_responders(account, reply, from);
             }
         }
-        acked
+        storing
     }
 
     /// Delivers a message published in `account` to the accounts that
@@ -1409,6 +1440,7 @@ impl Broker {
     ) -> bool {
         let client = &sub.client;
         let hold = |out| {
+            client.missed.fetch_add(1, Ordering::Relaxed);
             Blocked::Held(Held {
                 client: client.clone(),
                 out: Some(out),

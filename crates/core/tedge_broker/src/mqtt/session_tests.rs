@@ -739,9 +739,11 @@ fn many_filters_do_not_each_look_at_every_retained_message() {
     }
     let started = std::time::Instant::now();
     for i in 0..3_000 {
-        let filter = [Bytes::from(format!("te.device.child{i}.*.*.m.env"))];
-        let found = mqtt.retained_matching(&filter, 0, 0, None, 0);
-        assert_eq!(found.len(), 1);
+        let subject = Bytes::from(format!("te.device.child{i}.*.*.m.env"));
+        let store = mqtt.retained.lock().unwrap();
+        let mut cursor = store.cursor("filter".into(), vec![subject], 0);
+        assert!(matches!(store.next(&mut cursor, 0), Next::Message(..)));
+        assert!(matches!(store.next(&mut cursor, 0), Next::End));
     }
     // 60 million comparisons take far longer, 3,000 lookups a few ms
     let took = started.elapsed();
@@ -1411,6 +1413,14 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
     };
     let mut session = mqtt.new_session("dev".into(), false);
     session.ack_prefix = Bytes::from_static(b"$MQTT.ack.1.");
+    session.acks.push_back(PendingAck {
+        n: 1,
+        pid: 1,
+        reply: Reply::PubAck,
+        reason: reason::SUCCESS,
+        waits_for: None,
+        journaled: false,
+    });
     let full = br#"{"error":{"code":503,"err_code":10077},"seq":0}"#;
 
     for (sync_always, payload, stays, refused) in [
@@ -1420,8 +1430,799 @@ async fn a_message_that_a_stream_cannot_write_is_acknowledged_only_without_sync_
         (true, &full[..], true, true),
         (true, b"{\"seq\":1}", true, false),
     ] {
+        session.acks[0].waits_for = Some(1);
         let result = session.stored(&answer(payload), sync_always);
         assert_eq!(result.is_ok(), stays, "{result:?}");
         assert_eq!(session.refused, refused);
+    }
+}
+
+#[tokio::test]
+async fn only_the_publish_that_a_stream_could_not_write_is_forgotten() {
+    let mqtt = broker("", "", None);
+    for (level, sync_always, left) in [
+        (MQTT_5, false, vec![7]),
+        (MQTT_5, true, vec![7]),
+        (codec::MQTT_3_1_1, true, vec![7]),
+        // It is acknowledged anyway, so it stays a duplicate
+        (codec::MQTT_3_1_1, false, vec![7, 8]),
+    ] {
+        let mut session = mqtt.new_session("dev".into(), true);
+        session.level = level;
+        session.incoming_qos2.extend([7, 8]);
+        session.unanswered.extend([(1, 7), (2, 8)]);
+        let answer = Message {
+            subject: [&session.ack_prefix[..], b"2"].concat().into(),
+            reply: None,
+            headers: None,
+            payload: Bytes::from_static(jetstream::NOT_STORED),
+        };
+        // It comes when the client has reconnected: no reason to disconnect it
+        let result = session.stored(&Outbound::for_test(answer), sync_always);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(session.unanswered, [(1, 7)]);
+        let mut pids: Vec<u16> = session.incoming_qos2.iter().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, left);
+    }
+}
+
+/// A subscriber with a full queue, most of which is kept outside of its
+/// channel, as after it reconnected
+async fn full_backlog(mqtt: &Arc<Mqtt>) -> (Client, Client) {
+    let login = || Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((1000, 1)),
+        ..Login::default()
+    };
+    let (mut dev, _) = Client::login(mqtt, login()).await;
+    dev.send(&packet(0x82, &[0, 1, 0, 0, 1, b't', 1])).await;
+    dev.ping().await;
+    dev.vanish().await;
+    let mut publisher = Client::connect(mqtt, "publisher").await;
+    for i in 0..12 {
+        publisher.publish("t", &i.to_string()).await;
+    }
+    Client::login(mqtt, login()).await.0.vanish().await;
+    let (dev, _) = Client::login(mqtt, login()).await;
+    (dev, publisher)
+}
+
+// In real time: with a paused clock, a busy loop would never let time advance
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_message_is_queued_once_there_is_room() {
+    let mqtt = broker("", "max_queued_messages: 10", None);
+    let (mut dev, mut publisher) = full_backlog(&mqtt).await;
+    let first = dev.messages().await;
+    assert_eq!(first.len(), 1);
+    // Takes the place of the message that is now in flight
+    publisher.send(&publish("t", "fill", 1, 1)).await;
+    assert!(publisher
+        .read_within(Duration::from_millis(500))
+        .await
+        .is_ok());
+    publisher.send(&publish("t", "held", 1, 2)).await;
+    assert!(publisher
+        .read_within(Duration::from_millis(500))
+        .await
+        .is_err());
+    let at = std::time::Instant::now();
+    dev.send(&ack(PUBACK, first[0].pid)).await;
+    assert!(publisher.read_within(Duration::from_secs(10)).await.is_ok());
+    let took = at.elapsed();
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}
+
+// ---- Streams that store the publishes of MQTT clients
+
+/// Routes the messages of JetStream, whose engine waits while `held` is locked
+struct Gate {
+    broker: Arc<Broker>,
+    held: Mutex<()>,
+}
+
+impl Router for Gate {
+    fn route(&self, to: &[u8], msg: Message) -> usize {
+        let _held = self.held.lock().unwrap();
+        self.broker.route(to, msg)
+    }
+
+    fn has_interest(&self, subject: &[u8]) -> bool {
+        Router::has_interest(&*self.broker, subject)
+    }
+}
+
+/// A broker with a stream for `s.>`
+async fn with_stream(dir: &Utf8Path) -> (Arc<Mqtt>, Arc<Gate>) {
+    let mqtt = broker(&format!("jetstream {{ store_dir: {dir} }}"), "", None);
+    let config = mqtt.broker.config.jetstream.clone().unwrap();
+    let gate = Arc::new(Gate {
+        broker: mqtt.broker.clone(),
+        held: Mutex::new(()),
+    });
+    let (js, _) = jetstream::JetStream::start(config, gate.clone()).unwrap();
+    mqtt.broker.set_jetstream(js);
+    let config = r#"{"name":"S","subjects":["s.>"],"storage":"file"}"#;
+    request(&mqtt, "STREAM.CREATE.S", config).await;
+    (mqtt, gate)
+}
+
+fn api(mqtt: &Mqtt, subject: &str, reply: &str, payload: &str) {
+    let msg = Message {
+        subject: format!("$JS.API.{subject}").into(),
+        reply: Some(reply.to_string().into()),
+        headers: None,
+        payload: payload.to_string().into(),
+    };
+    mqtt.broker.publish(msg, 999_999, false, 0);
+}
+
+async fn request(mqtt: &Arc<Mqtt>, subject: &str, payload: &str) -> serde_json::Value {
+    let mut client = Client::connect(mqtt, "request").await;
+    client.subscribe("answer", 0).await;
+    api(mqtt, subject, "answer", payload);
+    let (_, body) = client.read().await.expect("closed");
+    let answer: serde_json::Value = serde_json::from_slice(&body[8..]).unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
+    answer
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_publish_to_a_stream_that_is_being_deleted_is_answered() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let mut client = Client::connect(&mqtt, "dev").await;
+    client.publish("s/a", "stored").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        // The engine waits with the answer to the first request
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        api(&mqtt, "STREAM.DELETE.S", "nobody", "");
+        client.send(&publish("s/a", "late", 1, 2)).await;
+        client.send(&publish("elsewhere", "x", 1, 3)).await;
+        client.ping().await;
+    }
+    for pid in [2, 3] {
+        let answer = client.read_within(Duration::from_secs(5)).await;
+        assert_eq!(answer, Ok(Some((PUBACK, vec![0, pid]))));
+    }
+}
+
+/// Fills the queue of the engine, which is held up
+fn fill_queue(mqtt: &Mqtt) {
+    api(mqtt, "STREAM.NAMES", "nobody", "");
+    let js = mqtt.broker.jetstream().unwrap();
+    let ignored = Message {
+        subject: Bytes::from_static(b"$JS.FC.x"),
+        reply: None,
+        headers: None,
+        payload: Bytes::from(vec![0; 1024 * 1024]),
+    };
+    while js.submit(ignored.clone()) {}
+    let small = Message {
+        payload: Bytes::new(),
+        ..ignored
+    };
+    while js.submit(small.clone()) {}
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_publish_that_jetstream_has_no_room_for_is_not_acknowledged_as_stored() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let login = Login {
+        id: "v5",
+        v5: Some((0, 100)),
+        ..Login::default()
+    };
+    let (mut v5, _) = Client::login(&mqtt, login).await;
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        fill_queue(&mqtt);
+        let publish = packet(0x32, &[&string("s/a")[..], &[0, 1, 0], b"x"].concat());
+        v5.send(&publish).await;
+        v5.ping().await;
+        // MQTT 3.1.1 has no way to refuse it, but the client sends it again
+        // when it is back
+        v3.send(&publish_with("s/a", "x", 2, 7, false, false)).await;
+        assert_eq!(v3.read_within(Duration::from_secs(5)).await, Ok(None));
+    }
+    // Quota exceeded
+    assert_eq!(v5.read().await, Some((PUBACK, vec![0, 1, 0x97])));
+
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    v3.send(&publish_with("s/a", "x", 2, 7, false, true)).await;
+    assert_eq!(v3.read().await, Some((PUBREC, vec![0, 7])));
+    let info = request(&mqtt, "STREAM.INFO.S", "").await;
+    assert_eq!(info["state"]["messages"], 1);
+}
+
+/// A QoS 2 PUBLISH of an MQTT 5 client
+fn publish5(topic: &str, payload: &str, pid: u8, dup: bool) -> Vec<u8> {
+    let first = if dup { 0x3c } else { 0x34 };
+    let body = [&string(topic)[..], &[0, pid, 0], payload.as_bytes()].concat();
+    packet(first, &body)
+}
+
+async fn stored_in_stream(mqtt: &Arc<Mqtt>) -> u64 {
+    let info = request(mqtt, "STREAM.INFO.S", "").await;
+    info["state"]["messages"].as_u64().unwrap()
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_refused_qos_2_publish_is_stored_when_the_client_is_back_before_its_answer() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let login = || Login {
+        id: "v5",
+        persistent: true,
+        v5: Some((1000, 100)),
+        ..Login::default()
+    };
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    {
+        let _held = gate.held.lock().unwrap();
+        fill_queue(&mqtt);
+        v5.send(&publish5("s/a", "x", 7, false)).await;
+        // The PUBREC waits until JetStream has caught up
+        assert!(v5.read_within(Duration::from_millis(200)).await.is_err());
+        v5.vanish().await;
+    }
+    let (mut v5, present) = Client::login(&mqtt, login()).await;
+    assert!(present);
+    v5.send(&publish5("s/a", "x", 7, true)).await;
+    assert_eq!(v5.read().await, Some((PUBREC, vec![0, 7])));
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn the_answer_of_a_stream_reaches_a_client_that_reconnected_meanwhile() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let config = r#"{"name":"S","subjects":["s.>"],"storage":"file","max_msgs":1,"discard":"new"}"#;
+    request(&mqtt, "STREAM.UPDATE.S", config).await;
+    let login = || Login {
+        id: "v5",
+        persistent: true,
+        v5: Some((1000, 100)),
+        ..Login::default()
+    };
+    // While the engine is held up, both clients come back, and send again
+    // what they have no answer for
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v5.send(&publish5("s/a", "stored", 1, false)).await;
+        v5.send(&publish5("s/a", "refused", 2, false)).await;
+        v5.ping().await;
+        v5.vanish().await;
+        v5 = Client::login(&mqtt, login()).await.0;
+        for _ in 0..2 {
+            v5.send(&publish5("s/a", "stored", 1, true)).await;
+            v5.send(&publish5("s/a", "refused", 2, true)).await;
+        }
+        v5.ping().await;
+        assert!(v5.read_within(Duration::from_millis(200)).await.is_err());
+    }
+    // Quota exceeded for the second
+    let answers = [(PUBREC, vec![0, 1]), (PUBREC, vec![0, 2, 0x97])];
+    assert_eq!(v5.packets().await, answers);
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+
+    // Also when the answer comes while the client is away
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v5.send(&publish5("s/a", "refused", 3, false)).await;
+        v5.ping().await;
+        v5.vanish().await;
+    }
+    assert_eq!(stored_in_stream(&mqtt).await, 1);
+    let (mut v5, _) = Client::login(&mqtt, login()).await;
+    v5.send(&publish5("s/a", "refused", 3, true)).await;
+    assert_eq!(v5.read().await, Some((PUBREC, vec![0, 3, 0x97])));
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn what_was_accepted_before_a_refused_publish_is_stored_once() {
+    let (_guard, dir) = temp();
+    let (mqtt, gate) = with_stream(&dir).await;
+    let mut live = Client::connect(&mqtt, "live").await;
+    live.subscribe("s/#", 2).await;
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    {
+        let _held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        for pid in 1..=5 {
+            v3.send(&publish("s/a", &format!("m{pid}"), 2, pid)).await;
+        }
+        v3.ping().await;
+        fill_queue(&mqtt);
+        v3.send(&publish("s/a", "m6", 2, 6)).await;
+        assert_eq!(v3.read_within(Duration::from_secs(5)).await, Ok(None));
+    }
+    let mut v3 = Client::resume(&mqtt, "v3").await;
+    for pid in 1..=6 {
+        let again = publish_with("s/a", &format!("m{pid}"), 2, pid, false, true);
+        v3.send(&again).await;
+        assert_eq!(v3.read().await, Some((PUBREC, vec![0, pid as u8])));
+    }
+    assert_eq!(stored_in_stream(&mqtt).await, 6);
+    let mut got = live.payloads().await;
+    // Only the refused one was sent to subscribers before
+    got.sort();
+    assert_eq!(got, ["m1", "m2", "m3", "m4", "m5", "m6", "m6"]);
+}
+
+// The lock is for the thread of the engine
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn a_clean_stop_waits_for_the_answers_of_streams() {
+    for answered in [true, false] {
+        let (_guard, dir) = temp();
+        let (mqtt, gate) = with_stream(&dir).await;
+        let mut v3 = Client::resume(&mqtt, "v3").await;
+        let held = gate.held.lock().unwrap();
+        api(&mqtt, "STREAM.NAMES", "nobody", "");
+        v3.send(&publish("s/a", "x", 2, 7)).await;
+        v3.ping().await;
+        let stop = mqtt.shutdown();
+        match answered {
+            true => {
+                tokio::pin!(stop);
+                let early = timeout(Duration::from_millis(200), &mut stop).await;
+                assert!(early.is_err());
+                drop(held);
+                stop.await;
+            }
+            false => {
+                stop.await;
+                drop(held);
+            }
+        }
+        // Without an answer, the client has to send the message again
+        let expected = if answered { vec![7] } else { Vec::new() };
+        let saved = mqtt.snapshot(true).sessions.remove(0).exchanges;
+        assert_eq!(saved.map_or(Vec::new(), |e| e.incoming), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_retained_message_that_cannot_be_stored_is_not_acknowledged() {
+    let (_guard, dir) = temp();
+    let start = || {
+        let persistence = Persistence {
+            dir: dir.clone(),
+            recent: None,
+            sync_always: true,
+        };
+        broker_with("", "", Some(persistence))
+    };
+    let mqtt = start();
+    let mut publisher = Client::connect(&mqtt, "p").await;
+    publisher
+        .send(&publish_with("before", "x", 1, 1, true, false))
+        .await;
+    assert_eq!(publisher.read().await.unwrap().0, PUBACK);
+    let log = mqtt.retained.lock().unwrap().log().unwrap().clone();
+    log.refuse_writes(true);
+    // So much is buffered after the first that nothing more is taken
+    let large = "x".repeat(100_000);
+    for topic in ["a", "b", "c"] {
+        let mut p = Client::connect(&mqtt, topic).await;
+        p.send(&publish_with(topic, &large, 1, 1, true, false))
+            .await;
+        assert_eq!(p.read().await, None, "{topic}");
+    }
+    log.refuse_writes(false);
+    let mut p = Client::connect(&mqtt, "b").await;
+    p.send(&publish_with("b", &large, 1, 1, true, false)).await;
+    assert_eq!(p.read().await.unwrap().0, PUBACK);
+    drop(log);
+    drop(mqtt); // Killed
+    let mqtt = start();
+    let retained = mqtt.retained.lock().unwrap();
+    assert!(retained.iter().any(|(subject, _)| subject == "b"));
+}
+
+#[tokio::test]
+async fn the_retry_of_a_retained_message_waits_for_the_disk_too() {
+    for payload in ["new", ""] {
+        let (_guard, dir) = temp();
+        let start = || {
+            let persistence = Persistence {
+                dir: dir.clone(),
+                recent: None,
+                sync_always: true,
+            };
+            broker_with("", "", Some(persistence))
+        };
+        let mqtt = start();
+        let mut p = Client::connect(&mqtt, "p").await;
+        retain(&mut p, "cfg", "old").await;
+        let log = mqtt.retained.lock().unwrap().log().unwrap().clone();
+        log.refuse_writes(true);
+        let message = publish_with("cfg", payload, 1, 1, true, false);
+        for _ in 0..3 {
+            let mut p = Client::connect(&mqtt, "p").await;
+            p.send(&message).await;
+            assert_eq!(p.read().await, None);
+        }
+        log.refuse_writes(false);
+        let mut p = Client::connect(&mqtt, "p").await;
+        p.send(&message).await;
+        assert_eq!(p.read().await.unwrap().0, PUBACK);
+        drop(log);
+        drop(mqtt); // Killed
+        let mqtt = start();
+        let retained = mqtt.retained.lock().unwrap();
+        let values: Vec<_> = retained.iter().map(|(_, r)| r.payload.clone()).collect();
+        let expected = if payload.is_empty() {
+            vec![]
+        } else {
+            vec!["new"]
+        };
+        assert_eq!(values, expected);
+    }
+}
+
+#[tokio::test]
+async fn the_retry_of_a_refused_qos_2_publish_is_stored_before_it_is_acknowledged() {
+    let (_guard, dir) = temp();
+    let start = || {
+        let persistence = Persistence {
+            dir: dir.clone(),
+            recent: None,
+            sync_always: true,
+        };
+        broker_with("", "", Some(persistence))
+    };
+    let mqtt = start();
+    let mut subscriber = Client::resume(&mqtt, "subscriber").await;
+    subscriber.subscribe("t", 2).await;
+    subscriber.disconnect().await;
+    let mut p = Client::connect(&mqtt, "p").await;
+    p.publish("t", "before").await;
+    let journal = mqtt.journal.clone().unwrap();
+    journal.refuse_writes(true);
+    let mut large = Client::connect(&mqtt, "large").await;
+    large.send(&publish("t", &"x".repeat(100_000), 1, 9)).await;
+    assert_eq!(large.read().await, None);
+    // Refused by the journal, as its buffer is full
+    let mut two = Client::resume(&mqtt, "two").await;
+    two.send(&publish("t", "two", 2, 9)).await;
+    assert_eq!(two.read().await, None);
+    journal.refuse_writes(false);
+    let mut two = Client::resume(&mqtt, "two").await;
+    two.send(&publish_with("t", "two", 2, 9, false, true)).await;
+    assert_eq!(two.read().await.map(|(first, _)| first), Some(PUBREC));
+    drop(journal);
+    drop(mqtt); // Killed
+    let mut subscriber = Client::resume(&start(), "subscriber").await;
+    let mut got = subscriber.payloads().await;
+    got.retain(|p| p.len() < 100);
+    assert!(got.iter().any(|p| p == "two"), "{got:?}");
+}
+
+// ---- Retained messages, which are read as the client takes them
+
+/// Retains `x` on `r/000`, `r/001`, ...
+async fn retain_many(mqtt: &Arc<Mqtt>, count: usize, payload: &str) -> Client {
+    let mut publisher = Client::connect(mqtt, "publisher").await;
+    for i in 0..count {
+        retain(&mut publisher, &format!("r/{i:03}"), payload).await;
+    }
+    publisher
+}
+
+async fn retain(publisher: &mut Client, topic: &str, payload: &str) {
+    let message = publish_with(topic, payload, 1, 1, true, false);
+    publisher.send(&message).await;
+    while publisher.read().await.expect("closed").0 != PUBACK {}
+}
+
+/// Everything that arrives while each message is acknowledged
+async fn take_all(client: &mut Client) -> Vec<Got> {
+    let mut got = Vec::new();
+    while let Ok(Some(packet)) = client.read_within(Duration::from_millis(300)).await {
+        if let Some(m) = message(&packet) {
+            if m.qos > 0 {
+                client.send(&ack(PUBACK, m.pid)).await;
+            }
+            got.push(m);
+        }
+    }
+    got
+}
+
+fn topics(got: &[Got]) -> Vec<&str> {
+    got.iter().map(|m| &m.topic[..]).collect()
+}
+
+fn payloads_on<'a>(got: &'a [Got], topic: &str) -> Vec<&'a str> {
+    let on_topic = got.iter().filter(|m| m.topic == topic);
+    on_topic.map(|m| &m.payload[..]).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_gets_all_retained_messages_however_few_may_be_queued() {
+    let mqtt = broker("", "max_queued_messages: 10\nmax_queued_bytes: 1000", None);
+    let _publisher = retain_many(&mqtt, 300, &"x".repeat(1000)).await;
+    let expected: Vec<String> = (0..300).map(|i| format!("r/{i:03}")).collect();
+    for qos in [0, 1] {
+        let mut client = Client::connect(&mqtt, "client").await;
+        client.subscribe("r/#", qos).await;
+        assert_eq!(topics(&take_all(&mut client).await), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_filter_repeated_in_a_packet_gets_the_retained_messages_once() {
+    let mqtt = broker("", "", None);
+    let _publisher = retain_many(&mqtt, 100, "x").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    let filters = [&string("#")[..], &[0]].concat().repeat(100);
+    client
+        .send(&packet(0x82, &[&[0, 1], &filters[..]].concat()))
+        .await;
+    assert_eq!(client.messages().await.len(), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_subscribes_again_and_again_without_reading_takes_no_memory() {
+    let mqtt = broker("", "max_queued_messages: 10\nmax_queued_bytes: 1000", None);
+    let _publisher = retain_many(&mqtt, 100, &"x".repeat(1000)).await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    for _ in 0..200 {
+        client.send(&subscribe("#", 0)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = client.messages().await.len();
+    // The last time all of them, and before that what the connection holds
+    assert!((100..=300).contains(&got), "got {got} messages");
+}
+
+#[tokio::test]
+async fn retained_messages_do_not_pile_up_with_each_reconnect() {
+    let mqtt = broker("", "max_queued_messages: 10", None);
+    let mut publisher = retain_many(&mqtt, 200, "x").await;
+    for _ in 0..50 {
+        let mut dev = Client::resume(&mqtt, "dev").await;
+        dev.send(&subscribe("r/#", 1)).await;
+        dev.ping().await;
+        dev.vanish().await;
+    }
+    publisher.publish("r/cmd", "restart").await;
+    {
+        let sessions = mqtt.sessions.lock().unwrap();
+        let Some(Slot::Offline(session)) = sessions.get("dev") else {
+            panic!("no session");
+        };
+        assert_eq!((session.queued.len(), session.rx.len()), (0, 1));
+    }
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    let got = take_all(&mut dev).await;
+    assert_eq!(payloads_on(&got, "r/cmd"), ["restart"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_session_gets_the_retained_messages_it_did_not_get_yet() {
+    let mqtt = broker("", "", None);
+    let mut publisher = retain_many(&mqtt, 250, "x").await;
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    dev.send(&subscribe("r/#", 1)).await;
+    assert_eq!(dev.messages().await.len(), MAX_INFLIGHT);
+    dev.vanish().await;
+    // Not kept for a client that is offline, and yet the current value
+    let message = publish_with("r/240", "new", 0, 0, true, false);
+    publisher.send(&message).await;
+    publisher.ping().await;
+
+    // It does not subscribe again, as its session is there
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    let got = take_all(&mut dev).await;
+    let expected: Vec<String> = (0..250).map(|i| format!("r/{i:03}")).collect();
+    assert_eq!(topics(&got), expected);
+    assert_eq!(payloads_on(&got, "r/240"), ["new"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_retained_message_overtakes_a_newer_one() {
+    let mqtt = broker("", "", None);
+    let mut publisher = retain_many(&mqtt, 250, "old").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.send(&subscribe("r/#", 1)).await;
+    let sent = client.messages().await;
+    // While the client is still to get most of the retained messages
+    publisher.publish("r/239", "live").await;
+    retain(&mut publisher, "r/240", "new1").await;
+    retain(&mut publisher, "r/240", "new2").await;
+    retain(&mut publisher, "r/241", "").await;
+    retain(&mut publisher, "r/250", "new").await;
+    for m in sent {
+        client.send(&ack(PUBACK, m.pid)).await;
+    }
+    let got = take_all(&mut client).await;
+    assert_eq!(payloads_on(&got, "r/238"), ["old"]);
+    assert_eq!(payloads_on(&got, "r/239"), ["old", "live"]);
+    // Not the old value any more: the new ones are on their way
+    assert_eq!(payloads_on(&got, "r/240"), ["new1", "new2"]);
+    assert_eq!(payloads_on(&got, "r/241"), [""]);
+    assert_eq!(payloads_on(&got, "r/249"), ["old"]);
+    assert_eq!(payloads_on(&got, "r/250"), ["new"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retained_message_that_changes_while_the_queue_is_full_is_not_missed() {
+    // Without waiting, the publisher is held up, and nothing is dropped
+    for wait in [true, false] {
+        let mqtt = broker("", "max_queued_messages: 5", None);
+        let mut publisher = retain_many(&mqtt, 250, "old").await;
+        let mut client = Client::connect(&mqtt, "client").await;
+        client.send(&subscribe("r/#", 1)).await;
+        let sent = client.messages().await;
+        // More than its queue takes
+        for i in 230..250 {
+            let message = publish_with(&format!("r/{i:03}"), "new", 1, 1, true, false);
+            publisher.send(&message).await;
+        }
+        if wait {
+            publisher.ping().await;
+        }
+        for m in sent {
+            client.send(&ack(PUBACK, m.pid)).await;
+        }
+        let got = take_all(&mut client).await;
+        for i in 230..250 {
+            let topic = format!("r/{i:03}");
+            assert_eq!(payloads_on(&got, &topic).last(), Some(&"new"), "{topic}");
+        }
+        assert_eq!(payloads_on(&got, "r/229"), ["old"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retained_message_with_qos_0_does_not_wait_for_acknowledgements() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    retain(&mut publisher, "state", "on").await;
+    let login = Login {
+        id: "dev",
+        v5: Some((0, 1)),
+        ..Login::default()
+    };
+    let (mut dev, _) = Client::login(&mqtt, login).await;
+    let subscribe5 =
+        |topic: &str, qos: u8| packet(0x82, &[&[0, 1, 0], &string(topic)[..], &[qos]].concat());
+    dev.send(&subscribe5("cmd", 1)).await;
+    dev.ping().await;
+    publisher.publish("cmd", "do").await;
+    assert_eq!(dev.packets().await.len(), 1);
+    // Reads the state before it acknowledges the command
+    dev.send(&subscribe5("state", 0)).await;
+    let got: Vec<u8> = dev
+        .packets()
+        .await
+        .iter()
+        .map(|(first, _)| *first)
+        .collect();
+    assert_eq!(got, [0x90, 0x31]);
+    // With QoS 1 there is no room for it
+    dev.send(&subscribe5("state", 1)).await;
+    let got: Vec<u8> = dev
+        .packets()
+        .await
+        .iter()
+        .map(|(first, _)| *first)
+        .collect();
+    assert_eq!(got, [0x90]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_queued_before_a_subscribe_comes_before_the_retained_messages() {
+    let mqtt = broker("", "", None);
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    let mut dev = Client::resume(&mqtt, "dev").await;
+    dev.subscribe("status", 1).await;
+    dev.disconnect().await;
+    for value in ["1", "2", "3"] {
+        retain(&mut publisher, "status", value).await;
+    }
+    let login = Login {
+        id: "dev",
+        persistent: true,
+        ..Login::default()
+    };
+    let mut dev = Client::open(&mqtt);
+    // Subscribes before it is sent anything
+    dev.send(&[login.packet(), subscribe("status", 1)].concat())
+        .await;
+    let got = take_all(&mut dev).await;
+    assert_eq!(payloads_on(&got, "status"), ["1", "2", "3", "3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_more_retained_messages_come_after_an_unsubscribe() {
+    let mqtt = broker("", "", None);
+    let _publisher = retain_many(&mqtt, 250, "x").await;
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.send(&subscribe("r/#", 1)).await;
+    client.send(&subscribe("r/249", 1)).await;
+    let sent = client.messages().await;
+    assert_eq!(sent.len(), MAX_INFLIGHT);
+    let filter = [&[0, 2], &string("r/#")[..]].concat();
+    client.send(&packet(0xa2, &filter)).await;
+    client.ping().await;
+    for m in sent {
+        client.send(&ack(PUBACK, m.pid)).await;
+    }
+    assert_eq!(topics(&take_all(&mut client).await), ["r/249"]);
+}
+
+#[tokio::test]
+async fn reconnecting_leaves_no_timers_behind() {
+    let mqtt = broker("", "", None);
+    let login = || Login {
+        id: "dev",
+        persistent: true,
+        v5: Some((365 * 86400, 10)),
+        ..Login::default()
+    };
+    let alive = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    Client::login(&mqtt, login()).await.0.vanish().await;
+    let before = alive();
+    for _ in 0..20 {
+        Client::login(&mqtt, login()).await.0.vanish().await;
+    }
+    assert!(alive() <= before, "{before} tasks before, {} now", alive());
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_from_before_a_reconnect_are_not_overtaken() {
+    for clean in [true, false] {
+        let mqtt = broker("", "max_queued_messages: 3", None);
+        let mut other = Client::connect(&mqtt, "other").await;
+        let mut slow = stuck_subscriber(&mqtt, &mut other, "t", 3).await;
+        let login = || Login {
+            id: "p",
+            persistent: !clean,
+            ..Login::default()
+        };
+        let mut p = Client::login(&mqtt, login()).await.0;
+        let old: Vec<u8> = (1..=5)
+            .flat_map(|i| publish("t", &format!("old{i}"), 0, 0))
+            .collect();
+        p.send(&old).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Twice, the last time without waiting for the CONNACK
+        let _p = Client::login(&mqtt, login()).await;
+        let mut p = Client::open(&mqtt);
+        p.send(&[login().packet(), publish("t", "new", 0, 0)].concat())
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut got = Vec::new();
+        for m in take_all(&mut slow).await {
+            if m.payload != "x" {
+                got.push(m.payload);
+            }
+        }
+        assert_eq!(got, ["old1", "old2", "old3", "old4", "old5", "new"]);
     }
 }
