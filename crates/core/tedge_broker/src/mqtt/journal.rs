@@ -1137,6 +1137,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_tmpfs_loses_nothing() {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(guard.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        journal.append(b"c", b"t", b"written", 1, false).unwrap();
+        assert!(journal.clone().commit().await);
+        {
+            let mut inner = journal.inner.lock().unwrap();
+            inner.recent.as_mut().unwrap().fail_writes();
+        }
+        journal.append(b"c", b"t", b"collected", 1, false).unwrap();
+        assert!(journal.clone().commit().await);
+        assert!(!dir.join("recent").exists());
+        journal.append(b"c", b"t", b"on disk", 1, false).unwrap();
+        assert!(journal.clone().commit().await);
+        drop(journal);
+        let (_, owed) = Journal::open(&dir.join("disk"), None, false).unwrap();
+        let got: Vec<_> = owed["c"].iter().map(|m| m.payload.clone()).collect();
+        assert_eq!(got, ["written", "collected", "on disk"]);
+    }
+
+    #[tokio::test]
     async fn a_crash_of_the_broker_loses_no_recent_message() {
         let dir = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(dir.path()).unwrap();

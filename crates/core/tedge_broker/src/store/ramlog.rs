@@ -43,6 +43,10 @@ const SEGMENT: u64 = 128 * 1024;
 /// How much the files may hold beyond twice what is live
 const SLACK: u64 = 4 * SEGMENT;
 
+/// Files with a higher number are not from this log, which would have to run
+/// for ages to get there
+const MAX_NUMBER: u64 = 1 << 62;
+
 /// Where a record is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct At {
@@ -87,8 +91,6 @@ pub(crate) struct RamLog {
     /// Bytes in all segments, and of the live records
     size: u64,
     live: u64,
-    /// The only copies of some records are not written yet
-    moved: bool,
 }
 
 struct Segment {
@@ -98,6 +100,10 @@ struct Segment {
     ids: Vec<u64>,
     /// How many of them are live
     live: usize,
+}
+
+fn file_name(number: u64) -> String {
+    format!("{number:020}{SUFFIX}")
 }
 
 /// Encodes a record, for [`RamLog::append`]
@@ -114,27 +120,29 @@ pub(crate) fn encode(id: u64, subject: &[u8], payload: &[u8]) -> Vec<u8> {
 }
 
 impl RamLog {
-    /// Opens the log in this directory. What is damaged is lost. Fails if a file cannot be read, and changes
-    /// nothing then: the next start may be able to.
+    /// Opens the log in this directory. What is damaged is lost. Fails if a file
+    /// cannot be read, and changes nothing then: the next start may be able to.
     pub fn open(dir: &Utf8Path) -> Result<Opened, StoreError> {
         create_private_dir(dir).ctx("create", dir)?;
         let mut numbers = Vec::new();
         for file in dir.read_dir_utf8().ctx("read", dir)? {
             let file = file.ctx("read", dir)?;
             let number = file.file_name().strip_suffix(SUFFIX);
-            numbers.extend(number.and_then(|n| n.parse::<u64>().ok()));
+            let number = number.and_then(|n| n.parse::<u64>().ok());
+            // Only names that this log gives to its files
+            let ours = |n: &u64| *n < MAX_NUMBER && file.file_name() == file_name(*n);
+            numbers.extend(number.filter(ours));
         }
         numbers.sort_unstable();
         let mut log = RamLog {
             dir: dir.to_owned(),
             segments: VecDeque::new(),
-            next: numbers.last().map_or(1, |n| n.saturating_add(1)),
+            next: numbers.last().map_or(1, |n| n + 1),
             writer: None,
             wbuf: Vec::new(),
             torn: false,
             size: 0,
             live: 0,
-            moved: false,
         };
         let mut found: HashMap<u64, (At, Entry)> = HashMap::new();
         let mut next_id = 1;
@@ -213,13 +221,7 @@ impl RamLog {
     /// Adds a record that [`encode`] made. It is in the file after the next
     /// [`Self::flush`]. If this fails, it was not added.
     pub fn append(&mut self, id: u64, encoded: &[u8]) -> Result<At, StoreError> {
-        if self.wbuf.len() >= WRITE_BUFFER {
-            self.flush()?;
-        }
-        let full = self.segments.back().is_none_or(|s| s.len >= SEGMENT);
-        if full || self.writer.is_none() {
-            self.start_segment()?;
-        }
+        self.make_room()?;
         let segment = self.segments.back_mut().expect("one was started");
         let at = At {
             segment: segment.number,
@@ -242,9 +244,9 @@ impl RamLog {
         if let Some(segment) = self.segment(at.segment) {
             segment.live = segment.live.saturating_sub(1);
         }
-        if self.writer.is_none() {
-            if let Err(e) = self.start_segment() {
-                debug!("Failed to delete a record: {e}");
+        if let Err(e) = self.make_room() {
+            debug!("Failed to write the log in {}: {e}", self.dir);
+            if self.writer.is_none() {
                 return;
             }
         }
@@ -283,7 +285,6 @@ impl RamLog {
                 Ok(to) => {
                     self.live = self.live.saturating_sub(u64::from(at.len));
                     self.segments[0].live = self.segments[0].live.saturating_sub(1);
-                    self.moved = true;
                     place(*id, Some(to));
                 }
                 Err(e) => {
@@ -293,14 +294,12 @@ impl RamLog {
             }
         }
         self.segments[0].ids = ids;
-        result?;
-        self.flush()?;
         self.drop_oldest();
-        Ok(())
+        result
     }
 
     /// Reads a record
-    pub fn read(&mut self, id: u64, at: At, cache: &mut Cache) -> Result<Entry, StoreError> {
+    pub fn read(&self, id: u64, at: At, cache: &mut Cache) -> Result<Entry, StoreError> {
         let data = self.bytes(at, cache)?;
         match record::decode(&data) {
             Decoded::Record(
@@ -343,7 +342,6 @@ impl RamLog {
         if self.wbuf.capacity() > 4 * WRITE_BUFFER {
             self.wbuf = Vec::new();
         }
-        self.moved = false;
         Ok(())
     }
 
@@ -355,8 +353,15 @@ impl RamLog {
         }
     }
 
+    /// Makes writes fail from now on, as on a full tmpfs
+    #[cfg(test)]
+    pub fn fail_writes(&mut self) {
+        let path = self.path(self.segments.back().unwrap().number);
+        self.writer = Some(File::open(path).unwrap());
+    }
+
     fn path(&self, number: u64) -> Utf8PathBuf {
-        self.dir.join(format!("{number:020}{SUFFIX}"))
+        self.dir.join(file_name(number))
     }
 
     fn segment(&mut self, number: u64) -> Option<&mut Segment> {
@@ -372,7 +377,7 @@ impl RamLog {
     }
 
     /// The encoded record at `at`
-    fn bytes(&mut self, at: At, cache: &mut Cache) -> Result<Bytes, StoreError> {
+    fn bytes(&self, at: At, cache: &mut Cache) -> Result<Bytes, StoreError> {
         let (start, end) = (at.offset as usize, at.offset as usize + at.len as usize);
         let cached = |cache: &Cache| {
             let (number, data) = cache.0.as_ref()?;
@@ -381,13 +386,32 @@ impl RamLog {
         if let Some(record) = cached(cache) {
             return Ok(record);
         }
-        if self.segments.back().is_some_and(|s| s.number == at.segment) {
-            self.flush()?;
+        // What is not written yet may never be, if the tmpfs is full
+        if let Some(last) = self.segments.back().filter(|s| s.number == at.segment) {
+            let written = last.len as usize - self.wbuf.len();
+            if start >= written {
+                let record = self.wbuf.get(start - written..end - written);
+                let record = record.ok_or_else(|| self.corrupt(at))?;
+                return Ok(Bytes::copy_from_slice(record));
+            }
         }
         let path = self.path(at.segment);
         let data = std::fs::read(&path).ctx("read", &path)?;
         cache.0 = Some((at.segment, Bytes::from(data)));
         cached(cache).ok_or_else(|| self.corrupt(at))
+    }
+
+    /// Writes what was collected if that is enough, and starts another segment if
+    /// the last one is full
+    fn make_room(&mut self) -> Result<(), StoreError> {
+        if self.wbuf.len() >= WRITE_BUFFER {
+            self.flush()?;
+        }
+        let full = self.segments.back().is_none_or(|s| s.len >= SEGMENT);
+        if full || self.writer.is_none() {
+            self.start_segment()?;
+        }
+        Ok(())
     }
 
     fn start_segment(&mut self) -> Result<(), StoreError> {
@@ -405,9 +429,10 @@ impl RamLog {
         Ok(())
     }
 
-    /// Removes the oldest segments without live records
+    /// Removes the oldest segments without live records, but not before what may
+    /// have replaced those is written
     fn drop_oldest(&mut self) {
-        while self.segments.len() > 1 && self.segments[0].live == 0 && !self.moved {
+        while self.segments.len() > 1 && self.segments[0].live == 0 && self.flush().is_ok() {
             let path = self.path(self.segments[0].number);
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -499,6 +524,22 @@ mod tests {
     }
 
     #[test]
+    fn files_with_other_names_are_left_alone() {
+        let (_guard, dir) = temp();
+        std::fs::create_dir(&dir).unwrap();
+        let names = [format!("{}.log", u64::MAX), "7.log".into(), "x.log".into()];
+        for name in &names {
+            std::fs::write(dir.join(name), encode(9, b"s", b"other")).unwrap();
+        }
+        let (mut log, before, next) = open(&dir);
+        assert_eq!((before.len(), next), (0, 1));
+        log.append(1, &encode(1, b"s", b"one")).unwrap();
+        drop(log);
+        assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [1]);
+        assert!(names.iter().all(|name| dir.join(name).exists()));
+    }
+
+    #[test]
     fn a_failed_write_is_done_again_from_its_start() {
         let (_guard, dir) = temp();
         let (mut log, ..) = open(&dir);
@@ -574,25 +615,38 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_record_is_not_lost_while_its_copy_is_not_written() {
+    fn what_replaces_a_record_is_written_before_that_is_removed() {
         let (_guard, dir) = temp();
         let (mut log, ..) = open(&dir);
-        let first = log.append(1, &encode(1, b"s", b"kept")).unwrap();
         let big = vec![0; SEGMENT as usize];
-        let second = log.append(2, &encode(2, b"s", &big)).unwrap();
-        log.flush().unwrap();
-        // As compact() does, up to the write that then fails
-        let mut cache = Cache::default();
-        let copy = log.bytes(first, &mut cache).unwrap();
-        log.append(1, &copy).unwrap();
-        log.segments[0].live -= 1;
-        log.moved = true;
-        log.delete(2, second);
-        assert_eq!(files(&dir), 2);
-        log.flush().unwrap();
-        log.delete(3, second);
+        let old = log.append(1, &encode(1, b"s", &big)).unwrap();
+        log.append(2, &encode(2, b"s", b"new")).unwrap();
+        log.delete(1, old);
         assert_eq!(files(&dir), 1);
         std::mem::forget(log);
-        assert_eq!(found(&dir)[&1], b"kept");
+        assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [2]);
+        // Not removed if that cannot be written
+        let (mut log, ..) = open(&dir);
+        let old = log.append(3, &encode(3, b"s", &big)).unwrap();
+        log.append(4, &encode(4, b"s", b"new")).unwrap();
+        log.fail_writes();
+        log.delete(3, old);
+        std::mem::forget(log);
+        assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn what_cannot_be_written_can_be_read() {
+        let (_guard, dir) = temp();
+        let (mut log, ..) = open(&dir);
+        let one = log.append(1, &encode(1, b"s", b"one")).unwrap();
+        log.flush().unwrap();
+        log.fail_writes();
+        let two = log.append(2, &encode(2, b"s", b"two")).unwrap();
+        assert!(log.flush().is_err());
+        let mut cache = Cache::default();
+        for (id, at, payload) in [(1, one, "one"), (2, two, "two")] {
+            assert_eq!(log.read(id, at, &mut cache).unwrap().payload, payload);
+        }
     }
 }
