@@ -14,7 +14,7 @@
 //! Nearly every record is short-lived: a queued message is acknowledged within
 //! milliseconds, a retained status is replaced by the next one. Writing them to
 //! the disk only to delete them would wear out the flash of a device for
-//! nothing. So records first go to a second store, in a directory in RAM
+//! nothing. So records first go to a second log ([RamLog]), in a directory in RAM
 //! (tmpfs, such as /run/tedge-broker), and only those still live after a while
 //! are moved to the store on disk ([Journal::sync]). A crash of the broker loses
 //! nothing, as both stores are read back; a power cut loses at most what was
@@ -37,6 +37,10 @@
 //! come back in the order they were first written after a restart.
 
 use crate::files::is_unreadable;
+use crate::store::encode_ram_record;
+use crate::store::At;
+use crate::store::Cache;
+use crate::store::RamLog;
 use crate::store::StoreConfig;
 use crate::store::StoreError;
 use crate::store::StoredMessage;
@@ -48,6 +52,8 @@ use bytes::Bytes;
 use camino::Utf8Path;
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::hash::Hasher;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -66,8 +72,6 @@ const COMPACT_SLACK: u64 = 1024;
 /// Segments of deleted records a store may keep, likewise
 const COMPACT_SEGMENTS: u64 = 4;
 
-/// Segment size of the store in RAM: small, as its files take memory
-const RECENT_SEGMENT: u64 = 128 * 1024;
 /// Live records kept in RAM at most; beyond it, they all go to the disk
 const RECENT_BYTES: u64 = 4 * 1024 * 1024;
 /// How long to leave a disk alone that refused them, such as a full one
@@ -77,6 +81,7 @@ pub(crate) struct Journal {
     /// What it holds, for log messages
     name: &'static str,
     inner: Mutex<Inner>,
+    next_id: AtomicU64,
     /// `fsync` before acknowledging publishes, as JetStream's `sync_interval: always`
     sync_always: bool,
     /// Appends and deletes so far; changed under the lock
@@ -91,12 +96,35 @@ pub(crate) struct Journal {
 struct Inner {
     disk: StreamStore,
     /// New records, in a RAM-backed directory
-    recent: Option<StreamStore>,
+    recent: Option<RamLog>,
     /// Record id → where it is now
-    records: HashMap<u64, Place>,
-    next_id: u64,
+    records: Places,
     /// The records in RAM could not be moved to the disk: not before then again
     settle_after: Option<Instant>,
+}
+
+type Places = HashMap<u64, Place, BuildHasherDefault<IdHasher>>;
+
+/// Hashes ids, which are given out one after the other: no client can choose
+/// them to make them collide
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(self.0 ^ u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        // Fibonacci hashing: spreads them over the high bits, too
+        self.0 = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,8 +132,8 @@ enum Place {
     /// Sequence in the store on disk
     Disk(u64),
     Recent {
-        /// Sequence in the store in RAM
-        seq: u64,
+        /// Where in the log in RAM
+        at: At,
         /// When it, or the first of the records it replaced since, was written
         since: Instant,
         /// The record on disk to delete once this one is on disk
@@ -160,13 +188,6 @@ impl Journal {
             sync: SyncPolicy::Never,
             ..StoreConfig::default()
         };
-        let recent_config = StoreConfig {
-            segment_size: RECENT_SEGMENT,
-            // All of it, as its messages are deleted soon
-            cached_segments: (2 * RECENT_BYTES / RECENT_SEGMENT) as usize,
-            in_ram: true,
-            ..disk_config.clone()
-        };
         let mut disk = StreamStore::open(dir, disk_config)?;
         let mut found: HashMap<u64, (u64, StoredMessage)> = HashMap::new();
         let mut next_id = disk.state().last_seq.saturating_add(1);
@@ -186,7 +207,7 @@ impl Journal {
                 disk.delete(old)?;
             }
         }
-        let mut places = HashMap::with_capacity(found.len());
+        let mut places = Places::with_capacity_and_hasher(found.len(), Default::default());
         let mut records = Vec::with_capacity(found.len());
         for (id, (seq, msg)) in found {
             places.insert(id, Place::Disk(seq));
@@ -194,14 +215,14 @@ impl Journal {
         }
         let recent = recent.filter(|_| !sync_always).and_then(|dir| {
             // What cannot be read back there is lost, but not the rest
-            StreamStore::open(dir, recent_config.clone())
+            RamLog::open(dir)
                 .or_else(|e| match e {
                     // The next start may be able to read them
                     StoreError::Io { ref source, .. } if !is_unreadable(source) => Err(e),
                     e => {
                         warn!("Discarding the {name} in {dir}: {e}");
                         let _ = std::fs::remove_dir_all(dir);
-                        StreamStore::open(dir, recent_config.clone())
+                        RamLog::open(dir)
                     }
                 })
                 .inspect_err(|e| {
@@ -211,38 +232,44 @@ impl Journal {
                 })
                 .ok()
         });
-        let mut inner = Inner {
+        let recent = recent.map(|opened| {
+            let mut recent = opened.log;
+            next_id = next_id.max(opened.next_id);
+            let since = Instant::now();
+            for (at, entry) in opened.records {
+                if entry.id > MAX_ID || places.contains_key(&entry.id) {
+                    // The broker stopped while moving it to the disk
+                    recent.delete(entry.id, at);
+                    continue;
+                }
+                let place = Place::Recent {
+                    at,
+                    since,
+                    replaces: None,
+                };
+                places.insert(entry.id, place);
+                records.push(StoredMessage {
+                    seq: entry.id,
+                    timestamp: 0,
+                    subject: entry.subject,
+                    headers: None,
+                    payload: entry.payload,
+                });
+            }
+            recent
+        });
+        let inner = Inner {
             disk,
             recent,
             records: places,
-            next_id: next_id.min(MAX_ID),
             settle_after: None,
         };
-        if let Some(recent) = inner.recent.as_mut() {
-            let mut seq = 0;
-            while let Some(mut msg) = recent.next_from(seq + 1)? {
-                seq = msg.seq;
-                msg.seq = id_of(&msg);
-                if msg.seq > MAX_ID || inner.records.contains_key(&msg.seq) {
-                    // The broker stopped while moving it to the disk
-                    recent.delete(seq)?;
-                    continue;
-                }
-                inner.next_id = inner.next_id.max(msg.seq + 1);
-                let place = Place::Recent {
-                    seq,
-                    since: Instant::now(),
-                    replaces: None,
-                };
-                inner.records.insert(msg.seq, place);
-                records.push(msg);
-            }
-        }
         records.sort_by_key(|r| r.seq);
         Ok((
             Journal {
                 name,
                 inner: Mutex::new(inner),
+                next_id: AtomicU64::new(next_id.min(MAX_ID)),
                 sync_always,
                 writes: AtomicU64::new(0),
                 refused: AtomicU64::new(0),
@@ -274,10 +301,14 @@ impl Journal {
 
     /// Appends a record; returns its id
     pub fn append_record(&self, subject: &[u8], record: &[u8]) -> Result<u64, StoreError> {
+        // Encoded before the lock is taken: every publisher needs it. Records of
+        // different publishers may be written in another order than their ids.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let encoded = (!self.sync_always).then(|| encode_ram_record(id, subject, record));
+        let since = Instant::now();
         let mut inner = self.inner.lock().unwrap();
-        let id = inner.next_id;
-        inner.next_id += 1;
-        let place = match inner.append_recent(id, subject, record) {
+        let recent = encoded.and_then(|encoded| inner.append_recent(id, &encoded, since));
+        let place = match recent {
             Some(place) => place,
             None => {
                 let appended = inner.append_disk(id, subject, record);
@@ -356,14 +387,29 @@ impl Journal {
 
     fn remove_record(&self, id: u64) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
+        self.remove_from(&mut inner, id)
+    }
+
+    /// Deletes several records, such as those of the messages that a client
+    /// acknowledged together
+    pub fn remove_all(&self, ids: impl Iterator<Item = u64>) {
+        let mut inner = self.inner.lock().unwrap();
+        for id in ids {
+            if let Err(e) = self.remove_from(&mut inner, id) {
+                self.failed("write", &e);
+            }
+        }
+    }
+
+    fn remove_from(&self, inner: &mut Inner, id: u64) -> Result<(), StoreError> {
         let Some(place) = inner.records.remove(&id) else {
             return Ok(());
         };
         self.writes.fetch_add(1, Ordering::AcqRel);
         match place {
             Place::Disk(seq) => inner.delete_on_disk(seq),
-            Place::Recent { seq, replaces, .. } => {
-                inner.delete_recent(seq);
+            Place::Recent { at, replaces, .. } => {
+                inner.delete_recent(id, at);
                 match replaces.and_then(|old| inner.records.remove(&old)) {
                     Some(Place::Disk(seq)) => inner.delete_on_disk(seq),
                     _ => Ok(()),
@@ -393,7 +439,7 @@ impl Journal {
                     return Ok(());
                 }
                 Place::Recent {
-                    seq,
+                    at,
                     since: first,
                     replaces: older,
                 } => {
@@ -402,7 +448,7 @@ impl Journal {
                     *since = first;
                     *replaces = older;
                     inner.records.remove(&old);
-                    inner.delete_recent(seq);
+                    inner.delete_recent(old, at);
                     self.writes.fetch_add(1, Ordering::AcqRel);
                     return Ok(());
                 }
@@ -412,8 +458,8 @@ impl Journal {
         self.writes.fetch_add(1, Ordering::AcqRel);
         match from {
             Place::Disk(seq) => inner.delete_on_disk(seq),
-            Place::Recent { seq, .. } => {
-                inner.delete_recent(seq);
+            Place::Recent { at, .. } => {
+                inner.delete_recent(old, at);
                 Ok(())
             }
         }
@@ -421,24 +467,24 @@ impl Journal {
 
     /// Keeps the stores small, after an append
     fn tidy(&self, inner: &mut Inner) -> Result<(), StoreError> {
-        let moved = compact(&mut inner.disk, StoreConfig::default().segment_size)?;
+        let moved = compact(&mut inner.disk)?;
         for (id, seq) in moved {
             inner.records.insert(id, Place::Disk(seq));
         }
         let Some(recent) = inner.recent.as_mut() else {
             return Ok(());
         };
-        if recent.state().bytes > RECENT_BYTES
-            && inner.settle_after.is_none_or(|at| at <= Instant::now())
+        if recent.live() > RECENT_BYTES && inner.settle_after.is_none_or(|at| at <= Instant::now())
         {
             return self.settle(inner, Duration::ZERO);
         }
-        for (id, moved_to) in compact(recent, RECENT_SEGMENT)? {
-            if let Some(Place::Recent { seq, .. }) = inner.records.get_mut(&id) {
-                *seq = moved_to;
+        recent.compact(|id, to| match inner.records.get_mut(&id) {
+            Some(Place::Recent { at, .. }) => {
+                *at = to.unwrap_or(*at);
+                Some(*at)
             }
-        }
-        Ok(())
+            _ => None,
+        })
     }
 
     /// Moves the records that have been in RAM for `age` to the disk
@@ -446,34 +492,41 @@ impl Journal {
         let Some(recent) = inner.recent.as_mut() else {
             return Ok(());
         };
-        if recent.state().msgs == 0 {
+        if recent.live() == 0 {
             return Ok(());
         }
-        let mut due: Vec<(u64, u64, Option<u64>)> = inner
+        let mut due: Vec<(u64, At, Option<u64>)> = inner
             .records
             .iter()
             .filter_map(|(id, place)| match place {
                 Place::Recent {
-                    seq,
+                    at,
                     since,
                     replaces,
-                } if since.elapsed() >= age => Some((*id, *seq, *replaces)),
+                } if since.elapsed() >= age => Some((*id, *at, *replaces)),
                 _ => None,
             })
             .collect();
         if due.is_empty() {
             return Ok(());
         }
-        due.sort_unstable();
+        due.sort_unstable_by_key(|(id, ..)| *id);
+        let mut cache = Cache::default();
         let mut moved = Vec::with_capacity(due.len());
         let mut result = Ok(());
-        for (id, seq, replaces) in due {
-            let Some(record) = recent.get(seq)? else {
-                inner.records.remove(&id);
-                continue;
+        for (id, at, replaces) in due {
+            let appended = match recent.read(id, at, &mut cache) {
+                Ok(record) => append(&mut inner.disk, id, &record.subject, &record.payload),
+                Err(e @ StoreError::Corrupt { .. }) => {
+                    error!("Lost one of the {}: {e}", self.name);
+                    inner.records.remove(&id);
+                    recent.delete(id, at);
+                    continue;
+                }
+                Err(e) => Err(e),
             };
-            match append(&mut inner.disk, id, &record.subject, &record.payload) {
-                Ok(at) => moved.push((id, seq, replaces, at)),
+            match appended {
+                Ok(seq) => moved.push((id, at, replaces, seq)),
                 Err(e) => {
                     result = Err(e);
                     break;
@@ -483,16 +536,16 @@ impl Journal {
         // Out of the broker's memory before they leave the other store
         if let Err(e) = inner.disk.flush() {
             // They stay where they are, and their copies are not needed
-            for (.., at) in moved {
-                let _ = inner.disk.delete(at);
+            for (.., seq) in moved {
+                let _ = inner.disk.delete(seq);
             }
             inner.settle_after = Some(Instant::now() + SETTLE_RETRY);
             return Err(e);
         }
         inner.settle_after = result.is_err().then(|| Instant::now() + SETTLE_RETRY);
-        for (id, seq, replaces, at) in moved {
-            inner.records.insert(id, Place::Disk(at));
-            inner.delete_recent(seq);
+        for (id, at, replaces, seq) in moved {
+            inner.records.insert(id, Place::Disk(seq));
+            inner.delete_recent(id, at);
             if let Some(Place::Disk(old)) = replaces.and_then(|old| inner.records.remove(&old)) {
                 inner.delete_on_disk(old)?;
             }
@@ -543,7 +596,8 @@ impl Journal {
         if !synced && age.is_zero() {
             // The files are left as they are, for the next start
             let inner = self.inner.lock().unwrap();
-            let left = inner.recent.as_ref().map_or(0, |r| r.state().msgs);
+            let in_ram = |p: &&Place| matches!(p, Place::Recent { .. });
+            let left = inner.records.values().filter(in_ram).count();
             if left > 0 {
                 error!(
                     "{left} of the {} are in RAM only, as they cannot be written to the disk: \
@@ -641,13 +695,13 @@ impl Journal {
 }
 
 impl Inner {
-    /// Appends to the store in RAM; `None` if there is none (any more)
-    fn append_recent(&mut self, id: u64, subject: &[u8], record: &[u8]) -> Option<Place> {
+    /// Appends to the log in RAM; `None` if there is none (any more)
+    fn append_recent(&mut self, id: u64, encoded: &[u8], since: Instant) -> Option<Place> {
         let recent = self.recent.as_mut()?;
-        match append(recent, id, subject, record) {
-            Ok(seq) => Some(Place::Recent {
-                seq,
-                since: Instant::now(),
+        match recent.append(id, encoded) {
+            Ok(at) => Some(Place::Recent {
+                at,
+                since,
                 replaces: None,
             }),
             Err(e) => {
@@ -667,9 +721,9 @@ impl Inner {
 
     /// Deletes a record in RAM. If that fails, the record comes back after a
     /// crash of the broker, and is delivered a second time
-    fn delete_recent(&mut self, seq: u64) {
-        if let Some(Err(e)) = self.recent.as_mut().map(|recent| recent.delete(seq)) {
-            debug!("Failed to delete a record: {e}");
+    fn delete_recent(&mut self, id: u64, at: At) {
+        if let Some(recent) = self.recent.as_mut() {
+            recent.delete(id, at);
         }
     }
 }
@@ -687,7 +741,8 @@ fn append(
 
 /// Moves the oldest records to the end while the store spans far more than is
 /// live; returns the ids of those moved, and their new sequences
-fn compact(store: &mut StreamStore, segment: u64) -> Result<Vec<(u64, u64)>, StoreError> {
+fn compact(store: &mut StreamStore) -> Result<Vec<(u64, u64)>, StoreError> {
+    let segment = StoreConfig::default().segment_size;
     let mut moved = Vec::new();
     // A few at a time: this runs with each append
     while moved.len() < 4 {
@@ -849,7 +904,7 @@ mod tests {
         drop(journal);
 
         // Its name leads to itself: a stand-in for too many open files
-        let file = ram.join("00000000000000000001.seg");
+        let file = ram.join("00000000000000000001.log");
         let content = std::fs::read(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(&file, &file).unwrap();

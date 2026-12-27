@@ -29,11 +29,16 @@
 //! directly from async code.
 
 mod consumer;
+mod ramlog;
 mod record;
 mod seqset;
 
 pub use consumer::ConsumerState;
 pub use consumer::ConsumerStateError;
+pub(crate) use ramlog::encode as encode_ram_record;
+pub(crate) use ramlog::At;
+pub(crate) use ramlog::Cache;
+pub(crate) use ramlog::RamLog;
 
 use crate::files::create_private_dir;
 use crate::files::is_unreadable;
@@ -104,9 +109,6 @@ pub struct StoreConfig {
     /// memory; for others, reading or deleting a message reads its segment
     pub cached_segments: usize,
     pub sync: SyncPolicy,
-    /// The directory is in RAM: a power cut takes it whole, so nothing in it
-    /// has to wait for a sync, and the owner need not run any
-    pub in_ram: bool,
 }
 
 impl Default for StoreConfig {
@@ -118,7 +120,6 @@ impl Default for StoreConfig {
             segment_size: 1024 * 1024,
             cached_segments: 2,
             sync: SyncPolicy::Interval(Duration::from_secs(1)),
-            in_ram: false,
         }
     }
 }
@@ -533,14 +534,6 @@ impl StreamStore {
         self.open_writer().unwrap();
         if let (true, Some(segment)) = (refuse, self.segments.last()) {
             self.writer = Some(File::open(&segment.path).unwrap());
-        }
-    }
-
-    /// Removes everything stored, files and all
-    pub fn discard(mut self) {
-        self.wbuf.clear();
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            warn!("Failed to remove {}: {e}", self.dir);
         }
     }
 
@@ -1459,9 +1452,6 @@ impl StreamStore {
                 self.dirty = true;
             }
             Err(e) => warn!("Some deleted messages may come back after a restart: {e}"),
-        }
-        if self.config.in_ram && self.flush().is_ok() {
-            self.retired.retain(|r| remove_file(&r.path).is_err());
         }
     }
 

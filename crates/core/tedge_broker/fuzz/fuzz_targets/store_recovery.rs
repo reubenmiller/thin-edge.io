@@ -1,6 +1,6 @@
 //! What the broker reads from its state directory on start, damaged: stream
 //! segments, head.json, stream and consumer configurations, and the MQTT
-//! session queue, retained messages and mqtt.dat
+//! session queue, retained messages and mqtt.dat, also those kept in RAM
 #![no_main]
 
 use arbitrary::Arbitrary;
@@ -393,6 +393,15 @@ libfuzzer_sys::fuzz_target!(|input: Input| {
                 _ => "mqtt-retained",
             };
             write_segments(&dir.join(name), &input);
+            // Every second file is one of the log in RAM, which has names of its own
+            let ram = dir.join("recent").join(name);
+            std::fs::create_dir_all(&ram).unwrap();
+            for (i, file) in dir.join(name).read_dir_utf8().unwrap().enumerate() {
+                let file = file.unwrap();
+                if let (1, Some(stem)) = (i % 2, file.file_name().strip_suffix(".seg")) {
+                    std::fs::rename(file.path(), ram.join(format!("{stem}.log"))).unwrap();
+                }
+            }
             if let Some(dat) = &input.mqtt_dat {
                 std::fs::write(dir.join("mqtt.dat"), dat).unwrap();
             }

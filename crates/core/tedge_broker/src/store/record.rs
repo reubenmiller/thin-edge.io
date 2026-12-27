@@ -54,7 +54,12 @@ pub(crate) enum Decoded<'a> {
 }
 
 pub(crate) fn encode(out: &mut Vec<u8>, record: &Record<'_>) {
-    let mut body = Vec::with_capacity(64);
+    // The length is known before the body: most often, in one byte or two
+    let len = body_len(record) + 4;
+    put_varint(out, len as u64);
+    let start = out.len();
+    out.reserve(len);
+    let body = &mut *out;
     match record {
         Record::Message {
             ts_delta,
@@ -67,10 +72,10 @@ pub(crate) fn encode(out: &mut Vec<u8>, record: &Record<'_>) {
             } else {
                 KIND_MESSAGE
             });
-            put_varint(&mut body, zigzag(*ts_delta));
-            put_varint(&mut body, subject.len() as u64);
+            put_varint(body, zigzag(*ts_delta));
+            put_varint(body, subject.len() as u64);
             if let Some(headers) = headers {
-                put_varint(&mut body, headers.len() as u64);
+                put_varint(body, headers.len() as u64);
             }
             body.extend_from_slice(subject);
             if let Some(headers) = headers {
@@ -80,16 +85,39 @@ pub(crate) fn encode(out: &mut Vec<u8>, record: &Record<'_>) {
         }
         Record::Delete { seq } => {
             body.push(KIND_DELETE);
-            put_varint(&mut body, *seq);
+            put_varint(body, *seq);
         }
         Record::Skip { count } => {
             body.push(KIND_SKIP);
-            put_varint(&mut body, *count);
+            put_varint(body, *count);
         }
     }
-    put_varint(out, body.len() as u64 + 4);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&body).to_le_bytes());
+    debug_assert_eq!(out.len() - start + 4, len);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+}
+
+fn body_len(record: &Record<'_>) -> usize {
+    1 + match record {
+        Record::Message {
+            ts_delta,
+            subject,
+            headers,
+            payload,
+        } => {
+            let headers = headers.map_or(0, |h| varint_len(h.len() as u64) + h.len());
+            varint_len(zigzag(*ts_delta))
+                + varint_len(subject.len() as u64)
+                + subject.len()
+                + headers
+                + payload.len()
+        }
+        Record::Delete { seq: n } | Record::Skip { count: n } => varint_len(*n),
+    }
+}
+
+fn varint_len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
 }
 
 pub(crate) fn decode(buf: &[u8]) -> Decoded<'_> {

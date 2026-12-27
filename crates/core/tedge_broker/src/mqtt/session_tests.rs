@@ -2303,7 +2303,7 @@ async fn retained_messages_survive_a_start_that_cannot_read_those_in_ram() {
     assert!(store.log().unwrap().clone().commit().await);
     drop(store);
     // Run 2: too many open files, for the store in RAM
-    let file = ram.join("00000000000000000001.seg");
+    let file = ram.join("00000000000000000001.log");
     let content = std::fs::read(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&file, &file).unwrap();
@@ -2335,7 +2335,7 @@ async fn queued_messages_survive_a_start_that_cannot_read_those_in_ram() {
     journal.append(b"dev", b"t", b"first", 1, false).unwrap();
     assert!(journal.clone().commit().await);
     drop(journal);
-    let file = ram.join("00000000000000000001.seg");
+    let file = ram.join("00000000000000000001.log");
     let content = std::fs::read(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink(&file, &file).unwrap();

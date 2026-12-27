@@ -276,6 +276,9 @@ struct Session {
     commit_now: bool,
     /// Acks numbered below this have their journal records committed
     committed_below: u64,
+    /// Journal sequences of messages that the client acknowledged, to be deleted
+    /// together once all that it sent is handled
+    acknowledged: Vec<u64>,
     /// Published messages waiting for room in a subscriber's queue
     blocked: Vec<Blocked>,
     /// QoS 1 and 2 messages the client takes at a time (its Receive Maximum)
@@ -922,6 +925,7 @@ impl Mqtt {
             save_now: false,
             commit_now: false,
             committed_below: 0,
+            acknowledged: Vec::new(),
             blocked: Vec::new(),
             max_inflight: MAX_INFLIGHT,
             max_packet: usize::MAX,
@@ -1669,13 +1673,9 @@ impl Mqtt {
         loop {
             if waiting.is_none() && std::mem::take(&mut received) {
                 let before = wbuf.len();
-                let mut closed = None;
-                while let Some(packet) = codec::decode(&mut rbuf, self.max_packet, session.level)? {
-                    if let Some(how) = self.handle(packet, session, &mut wbuf)? {
-                        closed = Some(how);
-                        break;
-                    }
-                }
+                let handled = self.handle_all(&mut rbuf, session, &mut wbuf);
+                session.forget_acknowledged();
+                let closed = handled?;
                 answers += wbuf.len() - before;
                 if !session.blocked.is_empty() {
                     let blocked = std::mem::take(&mut session.blocked);
@@ -1871,6 +1871,21 @@ impl Mqtt {
                 }
             }
         }
+    }
+
+    /// Handles the packets that were received in full, up to a DISCONNECT
+    fn handle_all(
+        &self,
+        rbuf: &mut BytesMut,
+        session: &mut Session,
+        wbuf: &mut BytesMut,
+    ) -> Result<Option<Closed>, MqttError> {
+        while let Some(packet) = codec::decode(rbuf, self.max_packet, session.level)? {
+            if let Some(how) = self.handle(packet, session, wbuf)? {
+                return Ok(Some(how));
+            }
+        }
+        Ok(None)
     }
 
     /// Handles one packet from the client; returns how the connection
@@ -2678,8 +2693,18 @@ impl Session {
     fn complete(&mut self, pid: u16) {
         if let Some(m) = self.inflight.remove(&pid) {
             self.resending.retain(|p| *p != pid);
-            self.forget(m.seq());
+            if m.seq() > 0 {
+                self.acknowledged.push(m.seq());
+            }
         }
+    }
+
+    /// Deletes the messages that the client acknowledged
+    fn forget_acknowledged(&mut self) {
+        if let (Some(journal), false) = (&self.journal, self.acknowledged.is_empty()) {
+            journal.remove_all(self.acknowledged.drain(..));
+        }
+        // Without a journal, no message has a sequence
     }
 
     /// The client has a QoS 2 message: it only has to be released
