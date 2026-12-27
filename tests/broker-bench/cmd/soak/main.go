@@ -102,6 +102,8 @@ type broker struct {
 	mqttURL  string
 	natsURL  string
 	storeDir string
+	// Messages that wait for their next sync, in RAM (tedge-broker)
+	runDir string
 	// tedge-broker writes its live heap size here
 	heapFile string
 }
@@ -120,7 +122,17 @@ func startBroker(o options, dir string) (*broker, error) {
 	switch o.kind {
 	case "tedge-broker":
 		conf := filepath.Join(dir, "broker.conf")
-		text := fmt.Sprintf("server_name: soak\nlisten: 127.0.0.1:%d\njetstream {\n  store_dir: %q\n}\nmqtt {\n  listen: 127.0.0.1:%d\n}\n", natsPort, store, mqttPort)
+		extra := ""
+		if runtime.GOOS == "linux" {
+			// As on a device, where it is in /run
+			run, err := os.MkdirTemp("/dev/shm", "soak.")
+			if err != nil {
+				return nil, err
+			}
+			b.runDir = run
+			extra = fmt.Sprintf("  runtime_dir: %q\n", run)
+		}
+		text := fmt.Sprintf("server_name: soak\nlisten: 127.0.0.1:%d\njetstream {\n  store_dir: %q\n%s}\nmqtt {\n  listen: 127.0.0.1:%d\n}\n", natsPort, store, extra, mqttPort)
 		if err := os.WriteFile(conf, []byte(text), 0o644); err != nil {
 			return nil, err
 		}
@@ -221,7 +233,7 @@ type sample struct {
 	at                         time.Duration
 	rssKiB, anonKiB            int64
 	fds, threads               int
-	storeBytes                 int64
+	storeBytes, ramBytes       int64
 	heapKiB                    int64
 	mqttSent, jsRead, retained int64
 }
@@ -238,7 +250,13 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	defer b.cmd.Process.Kill()
+	defer func() {
+		b.cmd.Process.Kill()
+		b.cmd.Wait()
+		if b.runDir != "" {
+			os.RemoveAll(b.runDir)
+		}
+	}()
 	pid := b.cmd.Process.Pid
 	fmt.Printf("broker %s pid %d, work directory %s\n", o.kind, pid, dir)
 
@@ -414,6 +432,9 @@ func run(o options) error {
 			s.rssKiB, s.anonKiB, s.threads = procStatus(pid)
 			s.fds = openFiles(pid)
 			s.storeBytes = dirSize(b.storeDir)
+			if b.runDir != "" {
+				s.ramBytes = dirSize(b.runDir)
+			}
 			s.retained = countRetained(b.mqttURL)
 			s.heapKiB = -1
 			if b.heapFile != "" {
@@ -424,8 +445,8 @@ func run(o options) error {
 				}
 			}
 			samples = append(samples, s)
-			fmt.Printf("%6s rss %6d KiB anon %6d KiB fds %4d threads %3d store %6d KiB sent %d js read %d retained %d\n",
-				s.at.Truncate(time.Second), s.rssKiB, s.anonKiB, s.fds, s.threads, s.storeBytes>>10, s.mqttSent, s.jsRead, s.retained)
+			fmt.Printf("%6s rss %6d KiB anon %6d KiB fds %4d threads %3d store %6d KiB ram %5d KiB sent %d js read %d retained %d\n",
+				s.at.Truncate(time.Second), s.rssKiB, s.anonKiB, s.fds, s.threads, s.storeBytes>>10, s.ramBytes>>10, s.mqttSent, s.jsRead, s.retained)
 			if b.cmd.ProcessState != nil {
 				return errors.New("the broker exited; see broker.log")
 			}
@@ -538,12 +559,13 @@ func writeResults(o options, samples []sample, sent, missing int, problems []str
 		return err
 	}
 	w := csv.NewWriter(f)
-	w.Write([]string{"seconds", "rss_kib", "anon_kib", "heap_kib", "fds", "threads", "store_bytes", "mqtt_sent", "js_read", "retained"})
+	w.Write([]string{"seconds", "rss_kib", "anon_kib", "heap_kib", "fds", "threads", "store_bytes", "mqtt_sent", "js_read", "retained", "ram_bytes"})
 	for _, s := range samples {
 		w.Write([]string{
 			strconv.Itoa(int(s.at.Seconds())), strconv.FormatInt(s.rssKiB, 10), strconv.FormatInt(s.anonKiB, 10), strconv.FormatInt(s.heapKiB, 10),
 			strconv.Itoa(s.fds), strconv.Itoa(s.threads), strconv.FormatInt(s.storeBytes, 10),
 			strconv.FormatInt(s.mqttSent, 10), strconv.FormatInt(s.jsRead, 10), strconv.FormatInt(s.retained, 10),
+			strconv.FormatInt(s.ramBytes, 10),
 		})
 	}
 	w.Flush()
@@ -575,6 +597,13 @@ func writeResults(o options, samples []sample, sent, missing int, problems []str
 		fmt.Fprintf(&md, "| Open files | %d | %d | |\n", first.fds, last.fds)
 		fmt.Fprintf(&md, "| Threads | %d | %d | |\n", first.threads, last.threads)
 		fmt.Fprintf(&md, "| Store (KiB) | %d | %d | |\n", first.storeBytes>>10, last.storeBytes>>10)
+		if last.ramBytes > 0 {
+			var peakRAM int64
+			for _, s := range samples {
+				peakRAM = max(peakRAM, s.ramBytes)
+			}
+			fmt.Fprintf(&md, "| Files in RAM (KiB) | %d | %d | %d |\n", first.ramBytes>>10, last.ramBytes>>10, peakRAM>>10)
+		}
 		fmt.Fprintf(&md, "| Retained messages | %d | %d | |\n", first.retained, last.retained)
 		fmt.Fprintf(&md, "\nMQTT messages published: %d; read from the stream: %d\n", last.mqttSent, last.jsRead)
 	}
