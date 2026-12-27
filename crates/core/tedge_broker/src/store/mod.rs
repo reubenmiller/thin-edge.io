@@ -551,6 +551,21 @@ impl StreamStore {
         self.segments.iter().map(|s| s.len).sum()
     }
 
+    /// The part of that in the segments that hold this sequence and later ones
+    pub fn file_bytes_from(&self, seq: u64) -> u64 {
+        let later = self.segments.iter().filter(|s| s.next_seq > seq);
+        later.map(|s| s.len).sum()
+    }
+
+    /// Syncs what is in the files, which a broker that crashed may not have done
+    pub fn sync_files(&self) -> Result<(), StoreError> {
+        for segment in &self.segments {
+            let file = OpenOptions::new().write(true).open(&segment.path);
+            file.and_then(|f| f.sync_all()).ctx("sync", &segment.path)?;
+        }
+        Ok(())
+    }
+
     /// Changes limits and sync policy, removing messages the new limits exclude
     pub fn reconfigure(&mut self, config: StoreConfig) -> Result<(), StoreError> {
         self.record_limited()?;

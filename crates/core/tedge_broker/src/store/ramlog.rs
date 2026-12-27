@@ -23,6 +23,7 @@ use super::IoContext;
 use super::StoreError;
 use super::WRITE_BUFFER;
 use crate::files::create_private_dir;
+use crate::files::is_unreadable;
 use crate::files::private;
 use bytes::Bytes;
 use camino::Utf8Path;
@@ -35,6 +36,7 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use tracing::debug;
+use tracing::error;
 use tracing::warn;
 
 const SUFFIX: &str = ".log";
@@ -82,8 +84,8 @@ pub(crate) struct RamLog {
     segments: VecDeque<Segment>,
     /// The number of the next segment
     next: u64,
-    /// The last segment, if this process started it
-    writer: Option<File>,
+    /// The last segment, which this process started
+    writer: File,
     /// The end of the last segment, not written yet
     wbuf: Vec<u8>,
     /// A write failed halfway: the next one has to go back to where it started
@@ -104,6 +106,18 @@ struct Segment {
 
 fn file_name(number: u64) -> String {
     format!("{number:020}{SUFFIX}")
+}
+
+fn create_segment(dir: &Utf8Path, number: u64) -> Result<(File, Segment), StoreError> {
+    let path = dir.join(file_name(number));
+    let file = private(OpenOptions::new().create(true).write(true).truncate(true)).open(&path);
+    let segment = Segment {
+        number,
+        len: 0,
+        ids: Vec::new(),
+        live: 0,
+    };
+    Ok((file.ctx("create", &path)?, segment))
 }
 
 /// Encodes a record, for [`RamLog::append`]
@@ -134,30 +148,44 @@ impl RamLog {
             numbers.extend(number.filter(ours));
         }
         numbers.sort_unstable();
-        let mut log = RamLog {
-            dir: dir.to_owned(),
-            segments: VecDeque::new(),
-            next: numbers.last().map_or(1, |n| n + 1),
-            writer: None,
-            wbuf: Vec::new(),
-            torn: false,
-            size: 0,
-            live: 0,
-        };
+        let number = numbers.last().map_or(1, |n| n + 1);
+        let mut segments = VecDeque::with_capacity(numbers.len() + 1);
         let mut found: HashMap<u64, (At, Entry)> = HashMap::new();
         let mut next_id = 1;
         for number in numbers {
-            let path = log.path(number);
-            let data = Bytes::from(std::fs::read(&path).ctx("read", &path)?);
+            let path = dir.join(file_name(number));
+            let data = match std::fs::read(&path) {
+                Err(e) if is_unreadable(&e) => {
+                    error!("Stored messages are lost: {path} cannot be read ({e})");
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                data => Bytes::from(data.ctx("read", &path)?),
+            };
             let mut ids = Vec::new();
             let mut offset = 0;
             while offset < data.len() {
                 let (record, len) = match record::decode(&data[offset..]) {
                     Decoded::Record(record, len) => (record, len),
-                    // Cut short by a crash, most likely
                     _ => {
-                        debug!("{path} ends at {offset}, of {} bytes", data.len());
-                        break;
+                        let next = record::damaged_message(&data[offset..])
+                            .map(|(_, len)| offset + len)
+                            .filter(|n| matches!(record::decode(&data[*n..]), Decoded::Record(..)));
+                        match next {
+                            Some(next) => {
+                                error!("A stored message is lost: {path} is damaged at offset {offset}");
+                                offset = next;
+                                continue;
+                            }
+                            // Cut short by a crash, most likely
+                            None => {
+                                let rest = data.len() - offset;
+                                warn!(
+                                    "Ignoring the last {rest} bytes of {path}: an incomplete write"
+                                );
+                                break;
+                            }
+                        }
                     }
                 };
                 let id = match record {
@@ -192,20 +220,33 @@ impl RamLog {
                 next_id = next_id.max(id.saturating_add(1));
                 offset += len;
             }
-            log.size += data.len() as u64;
-            log.segments.push_back(Segment {
+            segments.push_back(Segment {
                 number,
                 len: data.len() as u64,
                 ids,
                 live: 0,
             });
         }
+        // Now, so that deletes can always be written
+        let (writer, last) = create_segment(dir, number)?;
+        segments.push_back(last);
+        let mut log = RamLog {
+            dir: dir.to_owned(),
+            size: segments.iter().map(|s| s.len).sum(),
+            segments,
+            next: number + 1,
+            writer,
+            wbuf: Vec::new(),
+            torn: false,
+            live: 0,
+        };
         for (at, _) in found.values() {
             log.live += u64::from(at.len);
             if let Some(segment) = log.segment(at.segment) {
                 segment.live += 1;
             }
         }
+        log.drop_oldest();
         Ok(Opened {
             log,
             records: found.into_values().collect(),
@@ -245,10 +286,8 @@ impl RamLog {
             segment.live = segment.live.saturating_sub(1);
         }
         if let Err(e) = self.make_room() {
+            // It is collected all the same
             debug!("Failed to write the log in {}: {e}", self.dir);
-            if self.writer.is_none() {
-                return;
-            }
         }
         let start = self.wbuf.len();
         record::encode(&mut self.wbuf, &Record::Delete { seq: id });
@@ -273,6 +312,7 @@ impl RamLog {
         let number = self.segments[0].number;
         let ids = std::mem::take(&mut self.segments[0].ids);
         let mut cache = Cache::default();
+        let mut lost = 0;
         let mut result = Ok(());
         for id in &ids {
             let Some(at) = place(*id, None).filter(|at| at.segment == number) else {
@@ -287,6 +327,8 @@ impl RamLog {
                     self.segments[0].live = self.segments[0].live.saturating_sub(1);
                     place(*id, Some(to));
                 }
+                // Lost, as the owner finds out when it reads it
+                Err(StoreError::Corrupt { .. }) => lost += 1,
                 Err(e) => {
                     result = Err(e);
                     break;
@@ -294,11 +336,14 @@ impl RamLog {
             }
         }
         self.segments[0].ids = ids;
+        if result.is_ok() {
+            self.segments[0].live = self.segments[0].live.saturating_sub(lost);
+        }
         self.drop_oldest();
         result
     }
 
-    /// Reads a record
+    /// Reads a record. Fails with [`StoreError::Corrupt`] if it is lost for good.
     pub fn read(&self, id: u64, at: At, cache: &mut Cache) -> Result<Entry, StoreError> {
         let data = self.bytes(at, cache)?;
         match record::decode(&data) {
@@ -319,19 +364,16 @@ impl RamLog {
     /// Hands what was added and deleted to the operating system, so that it
     /// survives the broker. If that fails, it is still in memory.
     pub fn flush(&mut self) -> Result<(), StoreError> {
-        let (Some(segment), Some(writer)) = (self.segments.back(), self.writer.as_mut()) else {
+        let Some(segment) = self.segments.back().filter(|_| !self.wbuf.is_empty()) else {
             return Ok(());
         };
-        if self.wbuf.is_empty() {
-            return Ok(());
-        }
         let written = segment.len - self.wbuf.len() as u64;
         let number = segment.number;
         let mut write = || {
             if self.torn {
-                writer.seek(SeekFrom::Start(written))?;
+                self.writer.seek(SeekFrom::Start(written))?;
             }
-            writer.write_all(&self.wbuf)
+            self.writer.write_all(&self.wbuf)
         };
         let result = write();
         self.torn = result.is_err();
@@ -348,16 +390,22 @@ impl RamLog {
     /// Removes the log, and what is in it
     pub fn discard(mut self) {
         self.wbuf.clear();
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            warn!("Failed to remove {}: {e}", self.dir);
+        // The oldest first: later ones have the deletes of what is in it
+        for segment in &self.segments {
+            let path = self.path(segment.number);
+            if let Err(e) = std::fs::remove_file(&path) {
+                warn!("Failed to remove {path}: {e}");
+                return;
+            }
         }
+        let _ = std::fs::remove_dir(&self.dir);
     }
 
     /// Makes writes fail from now on, as on a full tmpfs
     #[cfg(test)]
     pub fn fail_writes(&mut self) {
         let path = self.path(self.segments.back().unwrap().number);
-        self.writer = Some(File::open(path).unwrap());
+        self.writer = File::open(path).unwrap();
     }
 
     fn path(&self, number: u64) -> Utf8PathBuf {
@@ -396,7 +444,13 @@ impl RamLog {
             }
         }
         let path = self.path(at.segment);
-        let data = std::fs::read(&path).ctx("read", &path)?;
+        let data = match std::fs::read(&path) {
+            Err(e) if is_unreadable(&e) || e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("Failed to read {path}: {e}");
+                return Err(self.corrupt(at));
+            }
+            data => data.ctx("read", &path)?,
+        };
         cache.0 = Some((at.segment, Bytes::from(data)));
         cached(cache).ok_or_else(|| self.corrupt(at))
     }
@@ -407,25 +461,13 @@ impl RamLog {
         if self.wbuf.len() >= WRITE_BUFFER {
             self.flush()?;
         }
-        let full = self.segments.back().is_none_or(|s| s.len >= SEGMENT);
-        if full || self.writer.is_none() {
-            self.start_segment()?;
+        if self.segments.back().is_some_and(|s| s.len >= SEGMENT) {
+            self.flush()?;
+            let (writer, segment) = create_segment(&self.dir, self.next)?;
+            self.writer = writer;
+            self.segments.push_back(segment);
+            self.next += 1;
         }
-        Ok(())
-    }
-
-    fn start_segment(&mut self) -> Result<(), StoreError> {
-        self.flush()?;
-        let path = self.path(self.next);
-        let file = private(OpenOptions::new().create(true).write(true).truncate(true)).open(&path);
-        self.writer = Some(file.ctx("create", &path)?);
-        self.segments.push_back(Segment {
-            number: self.next,
-            len: 0,
-            ids: Vec::new(),
-            live: 0,
-        });
-        self.next += 1;
         Ok(())
     }
 
@@ -540,6 +582,53 @@ mod tests {
     }
 
     #[test]
+    fn damage_costs_only_what_is_damaged() {
+        let (_guard, dir) = temp();
+        let (mut log, ..) = open(&dir);
+        let mut at = Vec::new();
+        for id in 1..=4 {
+            at.push(log.append(id, &encode(id, b"s", b"payload")).unwrap());
+        }
+        log.delete(4, at[3]);
+        drop(log);
+        // Another file, which cannot be read at all
+        std::fs::create_dir(dir.join(file_name(2))).unwrap();
+        let file = dir.join(file_name(1));
+        let mut data = std::fs::read(&file).unwrap();
+        data[(at[1].offset + at[1].len) as usize - 5] ^= 1;
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_not_in_the_way() {
+        let (_guard, dir) = temp();
+        let (mut log, ..) = open(&dir);
+        let mut places = HashMap::new();
+        let payload = vec![0; 1000];
+        let mut add = |log: &mut RamLog, id: u64| {
+            let at = log.append(id, &encode(id, b"s", &payload)).unwrap();
+            if id > 1 {
+                log.delete(id, at);
+            } else {
+                places.insert(id, at);
+            }
+            log.compact(|id, to| {
+                let at = places.get_mut(&id)?;
+                *at = to.unwrap_or(*at);
+                Some(*at)
+            })
+            .unwrap();
+        };
+        (1..200).for_each(|id| add(&mut log, id));
+        std::fs::remove_file(dir.join(file_name(1))).unwrap();
+        (200..2000).for_each(|id| add(&mut log, id));
+        assert!(files(&dir) < 8, "{} files", files(&dir));
+        let lost = log.read(1, places[&1], &mut Cache::default());
+        assert!(matches!(lost, Err(StoreError::Corrupt { .. })));
+    }
+
+    #[test]
     fn a_failed_write_is_done_again_from_its_start() {
         let (_guard, dir) = temp();
         let (mut log, ..) = open(&dir);
@@ -548,7 +637,7 @@ mod tests {
         log.append(2, &encode(2, b"s", b"two")).unwrap();
         // Half of it was written when the tmpfs was full
         let half = log.wbuf[..log.wbuf.len() / 2].to_vec();
-        log.writer.as_mut().unwrap().write_all(&half).unwrap();
+        log.writer.write_all(&half).unwrap();
         log.torn = true;
         log.append(3, &encode(3, b"s", b"three")).unwrap();
         log.flush().unwrap();
