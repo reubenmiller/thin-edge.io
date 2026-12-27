@@ -481,21 +481,22 @@ impl Journal {
 
     /// Keeps the stores small, after an append
     fn tidy(&self, inner: &mut Inner) -> Result<(), StoreError> {
-        inner.compact_disk()?;
+        let on_disk = inner.compact_disk();
         let Some(recent) = inner.recent.as_mut() else {
-            return Ok(());
+            return on_disk;
         };
         if recent.live() > RECENT_BYTES && inner.settle_after.is_none_or(|at| at <= Instant::now())
         {
-            return self.settle(inner, Duration::ZERO);
+            return on_disk.and(self.settle(inner, Duration::ZERO));
         }
-        recent.compact(|id, to| match inner.records.get_mut(&id) {
+        let in_ram = recent.compact(|id, to| match inner.records.get_mut(&id) {
             Some(Place::Recent { at, .. }) => {
                 *at = to.unwrap_or(*at);
                 Some(*at)
             }
             _ => None,
-        })
+        });
+        on_disk.and(in_ram)
     }
 
     /// Moves the records that have been in RAM for `age` to the disk
@@ -551,8 +552,8 @@ impl Journal {
         // Out of the broker's memory before they leave the other store
         if let Err(e) = inner.disk.flush() {
             // They stay where they are, and their copies are not needed
-            for (.., seq) in moved {
-                let _ = inner.disk.delete(seq);
+            for (id, .., seq) in moved {
+                let _ = inner.delete_on_disk(id, seq);
             }
             inner.settle_after = Some(Instant::now() + SETTLE_RETRY);
             return Err(e);
@@ -566,7 +567,7 @@ impl Journal {
             }
         }
         for id in lost {
-            result = result.and(inner.remove(id));
+            inner.lose_recent(id);
         }
         // Before any of them is deleted on disk, as it would come back
         if let Some(Err(e)) = inner.recent.as_mut().map(|recent| recent.flush()) {
@@ -638,13 +639,17 @@ impl Journal {
         let journal = self.clone();
         let settled = tokio::task::spawn_blocking(move || {
             let mut inner = journal.inner.lock().unwrap();
-            journal.settle(&mut inner, age)?;
+            let settled = journal.settle(&mut inner, age);
+            // Deletes in RAM go first: without them, what is deleted on disk
+            // would come back from there
+            let flushed = inner.recent.as_mut().map_or(Ok(()), |r| r.flush());
             inner.disk.flush()?;
-            Ok(inner.disk.sync_mark())
+            Ok((inner.disk.sync_mark(), settled.and(flushed)))
         })
         .await;
-        let mark = match settled {
-            Ok(Ok(mark)) => mark,
+        // Even if some records could not be moved, those that were are synced
+        let (mark, settled) = match settled {
+            Ok(Ok(done)) => done,
             Ok(Err(e)) => return self.report("write", Err(e)),
             Err(e) => {
                 error!("Failed to write the {}: {e}", self.name);
@@ -659,7 +664,7 @@ impl Journal {
                 if inner.disk.is_synced(mark) {
                     inner.delete_outdated();
                     drop(inner);
-                    return self.report("sync", Ok(()));
+                    return self.report("write", settled);
                 }
                 inner.disk.take_sync_work()
             };
@@ -754,6 +759,23 @@ impl Inner {
             }
         }
         result
+    }
+
+    /// Forgets a record in RAM that cannot be read. The one on disk that it
+    /// replaced stays in its place: an older value is better than none.
+    fn lose_recent(&mut self, id: u64) {
+        let Some(Place::Recent { at, replaces, .. }) = self.records.remove(&id) else {
+            return;
+        };
+        self.delete_recent(id, at);
+        if let Some(old) = replaces {
+            if let Some(place) = self.records.remove(&old) {
+                self.records.insert(id, place);
+            }
+            if let Some(copies) = self.outdated.remove(&old) {
+                self.outdated.insert(id, copies);
+            }
+        }
     }
 
     fn delete_on_disk(&mut self, id: u64, seq: u64) -> Result<(), StoreError> {
@@ -1336,6 +1358,47 @@ mod tests {
         std::fs::remove_file(dir.join("recent").join("00000000000000000001.log")).unwrap();
         assert!(journal.clone().sync(Duration::ZERO).await);
         assert_eq!(on_disk(&journal), [b"second"]);
+    }
+
+    #[tokio::test]
+    async fn a_value_lost_in_ram_leaves_the_older_one_on_disk() {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(guard.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        let v0 = journal.append_record(b"s", b"v0").unwrap();
+        assert!(journal.clone().sync(Duration::ZERO).await);
+        let v1 = journal.append_record(b"s", &vec![0; 200_000]).unwrap();
+        journal.supersede(v0, v1).unwrap();
+        assert!(journal.clone().commit().await);
+        std::fs::remove_file(dir.join("recent").join("00000000000000000001.log")).unwrap();
+        assert!(journal.clone().sync(Duration::ZERO).await);
+        assert_eq!(on_disk(&journal), [b"v0"]);
+        // It goes with the value that was lost
+        journal.remove(v1).unwrap();
+        assert!(on_disk(&journal).is_empty());
+    }
+
+    #[tokio::test]
+    async fn copies_that_a_full_disk_refused_do_not_come_back() {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(guard.path()).unwrap();
+        let (journal, _) = open_two(dir);
+        // The disk's segment is almost full, so that the copies fill it
+        let big = vec![0; 1_000_000];
+        let first = journal.append_record(b"s", &big).unwrap();
+        assert!(journal.clone().sync(Duration::ZERO).await);
+        let ids: Vec<u64> = (0..2)
+            .map(|_| journal.append_record(b"s", &vec![1; 60_000]).unwrap())
+            .collect();
+        journal.refuse_writes(true);
+        assert!(!journal.clone().sync(Duration::ZERO).await);
+        journal.refuse_writes(false);
+        for id in ids {
+            journal.remove(id).unwrap();
+        }
+        journal.remove(first).unwrap();
+        assert!(journal.clone().sync(Duration::ZERO).await);
+        assert!(on_disk(&journal).is_empty());
     }
 
     #[tokio::test]

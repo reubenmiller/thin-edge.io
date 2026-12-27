@@ -155,10 +155,9 @@ pub(crate) fn decode(buf: &[u8]) -> Decoded<'_> {
 /// The message in a record whose checksum is wrong, as far as it can be read,
 /// and the length of the record; for the place it takes in its segment
 pub(crate) fn damaged_message(buf: &[u8]) -> Option<(Option<i64>, usize)> {
-    let (len, prefix) = get_varint(buf)?;
-    let len = usize::try_from(len).ok().filter(|len| *len >= 5)?;
-    let total = prefix.checked_add(len)?;
-    let body = buf.get(prefix..total)?.get(..len - 4)?;
+    let (_, prefix) = get_varint(buf)?;
+    let total = damaged_len(buf)?;
+    let body = buf.get(prefix..total - 4)?;
     match body[0] {
         KIND_MESSAGE | KIND_MESSAGE_HEADERS => {
             let ts_delta = match parse_body(body) {
@@ -169,6 +168,15 @@ pub(crate) fn damaged_message(buf: &[u8]) -> Option<(Option<i64>, usize)> {
         }
         _ => None,
     }
+}
+
+/// The length of a damaged record at the start of `buf`, if all of it is there
+/// and the length itself is not what is damaged
+pub(crate) fn damaged_len(buf: &[u8]) -> Option<usize> {
+    let (len, prefix) = get_varint(buf)?;
+    let len = usize::try_from(len).ok().filter(|len| *len >= 5)?;
+    let total = prefix.checked_add(len)?;
+    (total <= buf.len()).then_some(total)
 }
 
 fn parse_body(body: &[u8]) -> Option<Record<'_>> {

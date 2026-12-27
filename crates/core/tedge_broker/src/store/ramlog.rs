@@ -152,6 +152,7 @@ impl RamLog {
         let mut segments = VecDeque::with_capacity(numbers.len() + 1);
         let mut found: HashMap<u64, (At, Entry)> = HashMap::new();
         let mut next_id = 1;
+        let mut intact = 0;
         for number in numbers {
             let path = dir.join(file_name(number));
             let data = match std::fs::read(&path) {
@@ -168,8 +169,8 @@ impl RamLog {
                 let (record, len) = match record::decode(&data[offset..]) {
                     Decoded::Record(record, len) => (record, len),
                     _ => {
-                        let next = record::damaged_message(&data[offset..])
-                            .map(|(_, len)| offset + len)
+                        let next = record::damaged_len(&data[offset..])
+                            .map(|len| offset + len)
                             .filter(|n| matches!(record::decode(&data[*n..]), Decoded::Record(..)));
                         match next {
                             Some(next) => {
@@ -226,10 +227,24 @@ impl RamLog {
                 ids,
                 live: 0,
             });
+            intact = offset as u64;
         }
         // Now, so that deletes can always be written
-        let (writer, last) = create_segment(dir, number)?;
-        segments.push_back(last);
+        let (writer, reused) = match (create_segment(dir, number), segments.back_mut()) {
+            (Ok((writer, segment)), _) => {
+                segments.push_back(segment);
+                (writer, false)
+            }
+            // No room for another file: go on in the last one
+            (Err(_), Some(last)) => {
+                let path = dir.join(file_name(last.number));
+                let file = OpenOptions::new().write(true).open(&path);
+                let file = file.and_then(|f| f.set_len(intact).map(|()| f));
+                last.len = intact;
+                (file.ctx("open", &path)?, true)
+            }
+            (Err(e), None) => return Err(e),
+        };
         let mut log = RamLog {
             dir: dir.to_owned(),
             size: segments.iter().map(|s| s.len).sum(),
@@ -237,7 +252,8 @@ impl RamLog {
             next: number + 1,
             writer,
             wbuf: Vec::new(),
-            torn: false,
+            // The next write has to find the end first
+            torn: reused,
             live: 0,
         };
         for (at, _) in found.values() {
@@ -393,9 +409,12 @@ impl RamLog {
         // The oldest first: later ones have the deletes of what is in it
         for segment in &self.segments {
             let path = self.path(segment.number);
-            if let Err(e) = std::fs::remove_file(&path) {
-                warn!("Failed to remove {path}: {e}");
-                return;
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    warn!("Failed to remove {path}: {e}");
+                    return;
+                }
+                _ => {}
             }
         }
         let _ = std::fs::remove_dir(&self.dir);
@@ -598,6 +617,46 @@ mod tests {
         data[(at[1].offset + at[1].len) as usize - 5] ^= 1;
         std::fs::write(&file, data).unwrap();
         assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn goes_on_in_the_last_file_if_there_is_no_room_for_another() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Utf8Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let (_guard, dir) = temp();
+        let (mut log, ..) = open(&dir);
+        log.append(1, &encode(1, b"s", b"one")).unwrap();
+        drop(log);
+        // Cut short, too
+        let file = OpenOptions::new().append(true).open(dir.join(file_name(1)));
+        file.unwrap()
+            .write_all(&encode(2, b"s", b"two")[..5])
+            .unwrap();
+        mode(&dir, 0o500);
+        let opened = RamLog::open(&dir);
+        mode(&dir, 0o700);
+        let mut opened = opened.unwrap();
+        assert_eq!(opened.records.len(), 1);
+        opened.log.append(3, &encode(3, b"s", b"three")).unwrap();
+        drop(opened);
+        assert_eq!(found(&dir).into_keys().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn discards_what_is_left_of_it() {
+        let (_guard, dir) = temp();
+        let (mut log, ..) = open(&dir);
+        for id in 1..=3 {
+            log.append(id, &encode(id, b"s", &vec![0; SEGMENT as usize]))
+                .unwrap();
+        }
+        log.flush().unwrap();
+        std::fs::remove_file(dir.join(file_name(1))).unwrap();
+        log.discard();
+        assert!(!dir.exists());
     }
 
     #[test]
