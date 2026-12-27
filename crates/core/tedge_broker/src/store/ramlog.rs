@@ -611,6 +611,7 @@ mod tests {
         log.delete(4, at[3]);
         drop(log);
         // Another file, which cannot be read at all
+        #[cfg(unix)]
         std::fs::create_dir(dir.join(file_name(2))).unwrap();
         let file = dir.join(file_name(1));
         let mut data = std::fs::read(&file).unwrap();
