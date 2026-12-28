@@ -44,7 +44,7 @@ and the operations of the child devices, without changing any workflow.
 ### Configuration
 
 ```sh
-tedge config set c8y.operations.checks command-guard-signature,command-guard-score
+tedge config set c8y.operations.checks command-guard-signature,suspicious-command
 ```
 
 - `c8y.operations.checks` lists the checks to run, in this order. It is empty by default.
@@ -114,13 +114,16 @@ so that another one of its fragments would be handled.
   as an attacker who controls the tenant can delete the operation, its event and its alarm.
 - `c8y-firmware-plugin` does not start when checks are configured, see "Limits".
 
-## The command-guard plugin
+## The plugins
 
-`contrib/command-guard` is a prototype of a plugin, with two independent checks:
+There are two prototypes, which can be installed separately:
 
-- `command-guard-signature` accepts the signed shell commands, and the other operations once approved.
-- `command-guard-score` scores the shell commands.
+- `contrib/suspicious-command` scores the shell commands.
   It raises an alarm and accepts the command, unless it is configured to refuse it.
+  It is easy to roll out, as it only runs on the device and nobody has to change how they send commands.
+  But it only detects what looks suspicious.
+- `contrib/command-guard` accepts the signed shell commands, and the other operations once approved.
+  This is the protection to rely on, but everybody who sends operations needs a key.
 
 The signature stays in the shell command, where it is a comment.
 An approval covers the device and the operation as Cumulocity sends it,
@@ -247,7 +250,7 @@ This adds 92 KB to a release build of `tedge` for aarch64, which takes 17 MB,
 as all the libraries it needs are already used.
 `ssh-keygen` is still needed on a device which verifies signatures.
 
-`command-guard-score` stays a separate plugin, see "Alternatives".
+`suspicious-command` stays a separate plugin, see "Alternatives".
 
 ### What a signature does not tell
 
@@ -264,8 +267,8 @@ There are two ways, depending on how different the model is:
 
 | Need | What to do |
 |--|--|
-| Learn what is normal on your devices, or add rules | Train the model of command-guard with `train.py --baseline`, and install the new `model.bin` and `thresholds.json` |
-| Use another kind of model, or ask a remote service | Write a check, and list it instead of `command-guard-score`, or along with it |
+| Learn what is normal on your devices, or add rules | Train the model of suspicious-command with `train.py`, and install the new `model.bin` |
+| Use another kind of model, or ask a remote service | Write a check, and list it instead of `suspicious-command`, or along with it |
 
 A check can be as small as this one, where `my-model` stands for any program:
 
@@ -283,30 +286,40 @@ printf '%s' "$text" | my-model || { echo "Refused by my-model" >&2; exit 1; }
 It refuses a command it cannot read, such as one received as SmartREST or whose text is not a string,
 as the device might still run it.
 
-As the signature check is a separate one, it is kept when the scoring is replaced.
+A model of suspicious-command is a single file, which holds its version, rules, weights and thresholds.
+It replaces the one built into the program, from the next command on.
+If it cannot be used, the built-in one is used and an alarm is raised.
+So the model can be updated often, without updating the program and without a time when nothing is detected.
 
 ### Why not LightGBM or a random forest
 
-They were trained on the same character and token features as the current logistic regression,
-with `train.py --compare`, for three seeds.
-The thresholds allow 1% of false positives on commands which were not used for the training.
+They were trained on the same data and features as the current logistic regression, with `train.py --compare`.
+The thresholds allow the same rate of false positives on the training data, for commands and for scripts.
 
 | Commands reported | Logistic regression | LightGBM | Random forest |
 |--|--|--|--|
-| Attacks using a technique not seen in training | 74–80% | 65–73% | 67–74% |
-| 44 handwritten attacks | 82% | 77–82% | 68–70% |
-| 698 commands of the documentation (false positives) | 1.3% | 2.6–4.0% | 1.7–2.3% |
-| 20 long harmless commands (false positives) | 5–30% | 100% | 100% |
+| Linux attacks using a technique not seen in training | 64% | 56% | 52% |
+| macOS attacks using a technique not seen in training | 58% | 44% | 45% |
+| Windows attacks using a technique not seen in training | 82% | 79% | 66% |
+| GTFOBins (Linux) | 58% | 61% | 52% |
+| LOLBAS (Windows) | 45% | 45% | 18% |
+| LOOBins (macOS) | 26% | 23% | 14% |
+| 702 commands of the documentation (false positives) | 1.6% | 3.1% | 1.7% |
+| 309 scripts of Debian (false positives) | 20% | 13% | 13% |
+| 405 scripts of macOS (false positives) | 21% | 11% | 8% |
 
-As they report every long command, the trees seem to learn how the synthetic examples differ,
-such as by their length, rather than what makes a command dangerous.
-Better training data is therefore more useful than another kind of model.
+The logistic regression finds more attacks, and the trees make fewer mistakes on scripts.
+The training data matters more than the kind of model.
+With only synthetic attacks, the same logistic regression reported 41% of GTFOBins, 3% of LOOBins and 2% of LOLBAS.
+It is kept as it is a table of weights, which needs no library on the device.
 The comparison is worth repeating once there are enough commands from real devices.
 
 ## Updating the model
 
-This is a plan, and nothing of it is implemented.
-For now, a new model is installed by hand, or as a configuration file once approved.
+A new model is installed by hand, or sent as a configuration file.
+As it is not signed yet, an attacker who controls the tenant can send one which reports nothing,
+unless configuration updates have to be approved with command-guard.
+The rest of this section is a plan.
 
 A model has to follow what is normal on the devices, but learning automatically has two risks.
 An attacker who can send commands can teach the model that they are normal.
@@ -319,12 +332,13 @@ The models will therefore not be trained on the devices, and each new model will
    Secrets are removed first, and this is disabled by default.
    Only the commands with a valid signature are used as harmless examples.
    The other ones are reviewed by a person before being used.
-2. **Train.** A scheduled job outside of Cumulocity trains a model with `train.py --baseline`.
+2. **Train.** A scheduled job outside of Cumulocity trains a model with `train.py --baseline`,
+   after fetching the latest attacks of the open source projects with `sources.py --latest`.
    The model is rejected if it is worse than the current one on commands never used for training,
    which include the handwritten attacks.
 3. **Sign.** The job signs the model and its version, with a key which is not stored in Cumulocity.
 4. **Deploy.** Cumulocity sends the model as a configuration file, first to a few devices.
-   No approval will be needed for this file, as `command-guard-score` will verify its signature.
+   No approval will be needed for this file, as `suspicious-command` will verify its signature.
    It will keep the current model if the signature is invalid or if the version is older.
 5. **Compare.** The new model first runs next to the current one, without raising alarms.
    It replaces it if it does not report many more commands.
@@ -332,18 +346,17 @@ The models will therefore not be trained on the devices, and each new model will
 Even with these precautions, a model only detects what looks suspicious.
 Blocking is the role of the signature.
 
-command-guard does not load models of other formats, such as ONNX.
+suspicious-command does not load models of other formats, such as ONNX.
 This would add a large dependency to run models which a check can run with the runtime of its choice.
 
 ## Alternatives
 
 - **The scoring built in.** The size is not a problem:
-  it adds 98 KB of code and a model of 139 KB to a binary of 17 MB.
+  it adds about 100 KB of code and a model of 79 KB to a binary of 17 MB.
   But a model needs tuning for each fleet, and changes more often than thin-edge.io.
 - **A generic command to find suspicious files.** The model only knows shell commands.
-  It reports the 37 JavaScript files of this repository, its 22 service files
-  and its 78 shell scripts, which are all harmless.
-  It does not report a flow leaking the data of the device, nor a `sudoers` file giving all the rights.
+  It reports few of the other files of this repository, but does not find what is harmful in them either:
+  a `sudoers` file giving all the rights is not reported.
 - **A file with the signature next to each file**, such as `jq.deb.sig`.
   A file stored in Cumulocity has a URL made of an id, so the URL of its signature cannot be derived from it.
 - **A digest in the URL, without any signature.** It would be enough along with an approval,
