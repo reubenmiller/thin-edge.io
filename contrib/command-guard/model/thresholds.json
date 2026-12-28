@@ -1,0 +1,7 @@
+{
+  "suspicious": 0.4738,
+  "high": 0.9794,
+  "novel": 0.97,
+  "suspicious_if_novel": 0.2236,
+  "allow": []
+}
