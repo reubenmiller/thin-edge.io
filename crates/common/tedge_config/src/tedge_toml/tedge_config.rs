@@ -860,6 +860,16 @@ define_tedge_config! {
             /// Auto-upload the operation log once it finishes.
             #[tedge_config(example = "always", example = "never", example = "on-failure", default(variable = "AutoLogUpload::OnFailure"))]
             auto_log_upload: AutoLogUpload,
+
+            /// The programs asked to accept each operation before the mapper acts on it, or none if empty.
+            /// These are the names of executables in /usr/share/tedge/operation-checks.
+            /// An operation is refused as soon as one of them refuses it, fails or is missing.
+            #[tedge_config(example = "check1,check2", default(function = "TemplatesSet::default"))]
+            checks: TemplatesSet,
+
+            /// How long each operation check is given to answer, before the operation is refused
+            #[tedge_config(example = "30s", default(from_str = "30s"))]
+            check_timeout: SecondsOrHumanTime,
         },
 
         availability: {

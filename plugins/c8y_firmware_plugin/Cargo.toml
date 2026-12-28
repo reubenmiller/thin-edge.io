@@ -22,5 +22,9 @@ tedge_mqtt_ext = { workspace = true }
 tedge_signal_ext = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+tedge_test_utils = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
 [lints]
 workspace = true

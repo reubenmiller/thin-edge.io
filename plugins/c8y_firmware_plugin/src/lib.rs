@@ -14,6 +14,7 @@ use tedge_downloader_ext::DownloaderActor;
 use tedge_health_ext::HealthMonitorBuilder;
 use tedge_mqtt_ext::MqttActorBuilder;
 use tedge_signal_ext::SignalActor;
+use tracing::error;
 use tracing::warn;
 
 const PLUGIN_NAME: &str = "c8y-firmware-plugin";
@@ -62,9 +63,23 @@ pub async fn run(firmware_plugin_opt: FirmwarePluginOpt) -> Result<(), anyhow::E
     if firmware_plugin_opt.init {
         warn!("This --init option has been deprecated and will be removed in a future release");
         Ok(())
+    } else if has_operation_checks(&c8y_config) {
+        // Not an error for systemd, which would restart this service again and again
+        error!(
+            "Not started: this service does not run the checks of `c8y.operations.checks`, \
+             and would handle firmware operations which they refuse. \
+             Use a firmware_update workflow of tedge-agent on the child devices instead"
+        );
+        Ok(())
     } else {
         run_with(&tedge_config, &c8y_config).await
     }
+}
+
+fn has_operation_checks(c8y_config: &C8yMapperConfig) -> bool {
+    let checks = &c8y_config.cloud_specific.operations.checks;
+    // `tedge config set` stores an empty value as a list of one empty name
+    checks.0.iter().any(|check| !check.trim().is_empty())
 }
 
 async fn run_with(
@@ -126,4 +141,28 @@ async fn run_with(
     runtime.run_to_completion().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::time::Duration;
+    use tedge_test_utils::fs::TempTedgeDir;
+
+    #[tokio::test]
+    async fn stops_without_handling_any_operation_when_operations_have_to_be_checked() {
+        let dir = TempTedgeDir::new();
+        dir.file("tedge.toml")
+            .with_raw_content("[c8y.operations]\nchecks = [\"signature\"]\n");
+        let config_dir = dir.path().as_str();
+        let options =
+            FirmwarePluginOpt::parse_from(["c8y-firmware-plugin", "--config-dir", config_dir]);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), run(options)).await;
+
+        result
+            .expect("the plugin stops by itself")
+            .expect("it stops without an error, so it is not restarted");
+    }
 }

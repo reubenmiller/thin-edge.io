@@ -165,6 +165,9 @@ async fn cloud_keys_have_the_same_defaults_as_tedge_config(
 #[case::software_management("[software_management]\napi = \"advanced\"\nwith_types = true")]
 #[case::software_management_capitalised("[software_management]\napi = \"Advanced\"")]
 #[case::auto_log_upload("[operations]\nauto_log_upload = \"always\"")]
+#[case::operation_checks(
+    "[operations]\nchecks = [\"signature\", \"score\"]\ncheck_timeout = \"5s\""
+)]
 #[case::availability("[availability]\nenable = false\ninterval = \"5m\"")]
 #[case::mqtt_service("[mqtt_service]\nenabled = true\ntopics = [\"incoming/topic\"]")]
 #[case::device_paths("[device]\nkey_path = \"/tmp/key.pem\"\ncert_path = \"/tmp/cert.pem\"\ncsr_path = \"/tmp/x.csr\"")]

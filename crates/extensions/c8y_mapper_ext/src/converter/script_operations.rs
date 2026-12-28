@@ -5,6 +5,7 @@
 use super::CumulocityConverter;
 use crate::error::ConversionError;
 use crate::error::CumulocityMapperError;
+use crate::operation_checks::ReceivedOperation;
 use crate::supported_operations::operation::Operation;
 use crate::supported_operations::operation::ResultFormat;
 use c8y_api::smartrest::message::collect_smartrest_messages;
@@ -39,13 +40,13 @@ impl CumulocityConverter {
     ) -> Result<Vec<MqttMessage>, ConversionError> {
         let mut output: Vec<MqttMessage> = Vec::new();
         for smartrest_message in collect_smartrest_messages(message.payload_str()?) {
-            let result = self.process_smartrest(smartrest_message.as_str()).await;
-            let mut msgs = self.operation_result_messages(
-                result,
-                self.entity_cache.main_device_external_id().as_ref(),
-                None,
-            );
-            output.append(&mut msgs)
+            let messages = self
+                .check_or_convert_operation(ReceivedOperation::SmartRest {
+                    device_xid: self.config.device_id.clone(),
+                    line: smartrest_message,
+                })
+                .await;
+            output.extend(messages);
         }
         Ok(output)
     }
@@ -76,37 +77,34 @@ impl CumulocityConverter {
             .await
     }
 
-    /// Runs the command of the operation file matching a SmartREST template, for
-    /// the main device only
-    async fn process_smartrest(
-        &mut self,
+    /// The operation file with a command matching a SmartREST line sent to the main device,
+    /// as child devices are not supported yet
+    pub(super) fn smartrest_operation(&self, payload: &str) -> Option<&Operation> {
+        if get_smartrest_device_id(payload) != Some(&self.config.device_id) {
+            debug!("Ignored. Message not yet supported: {payload}");
+            return None;
+        }
+        self.supported_operations
+            .matching_smartrest_template(&get_smartrest_template_id(payload))
+            .filter(|operation| operation.command().is_some())
+    }
+
+    /// Runs the command of the operation file matching a SmartREST line
+    pub(super) async fn process_smartrest(
+        &self,
         payload: &str,
     ) -> Result<Vec<MqttMessage>, CumulocityMapperError> {
-        match get_smartrest_device_id(payload) {
-            Some(device_id) if device_id == self.config.device_id => {
-                let template = get_smartrest_template_id(payload);
-                let Some(operation) = self
-                    .supported_operations
-                    .matching_smartrest_template(&template)
-                else {
-                    return Ok(vec![]);
+        if let Some(operation) = self.smartrest_operation(payload) {
+            if let Some(command) = operation.command() {
+                let script = ShellScript {
+                    command,
+                    args: vec![payload.to_owned()],
                 };
-                if let Some(command) = operation.command() {
-                    let script = ShellScript {
-                        command,
-                        args: vec![payload.to_owned()],
-                    };
-                    self.execute_operation(script, operation, None).await?;
-                }
-                // The statuses are published by the task that execute_operation spawns
-                Ok(vec![])
-            }
-            // Child devices are not supported yet
-            _ => {
-                debug!("Ignored. Message not yet supported: {payload}");
-                Ok(vec![])
+                self.execute_operation(script, operation, None).await?;
             }
         }
+        // The statuses are published by the task that execute_operation spawns
+        Ok(vec![])
     }
 
     /// Spawns the operation's command and returns once it is running. Unless the

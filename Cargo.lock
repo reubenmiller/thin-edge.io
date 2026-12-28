@@ -885,6 +885,8 @@ dependencies = [
  "tedge_health_ext",
  "tedge_mqtt_ext",
  "tedge_signal_ext",
+ "tedge_test_utils",
+ "tokio",
  "tracing",
 ]
 

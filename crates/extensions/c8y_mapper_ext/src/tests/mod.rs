@@ -85,6 +85,7 @@ mod alarms_and_events;
 mod builtin_operations;
 mod custom_script_operations;
 mod custom_workflow_operations;
+mod operation_checks;
 mod registration;
 mod supported_operations;
 

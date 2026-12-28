@@ -391,6 +391,12 @@ pub struct SoftwareManagementConfig {
 pub struct OperationsConfig {
     /// Auto-upload the operation log once it finishes
     pub auto_log_upload: AutoLogUpload,
+
+    /// The programs asked to accept each operation before the mapper acts on it
+    pub checks: TemplatesSet,
+
+    /// How long each operation check is given to answer
+    pub check_timeout: SecondsOrHumanTime,
 }
 
 /// Availability/heartbeat configuration for Cumulocity
