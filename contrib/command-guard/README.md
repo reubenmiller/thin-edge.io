@@ -1,61 +1,32 @@
 # command-guard (prototype)
 
-Protects a device from the operations sent by somebody who gained access to the Cumulocity tenant:
+Protects a device from the operations sent by somebody who gained access to the Cumulocity tenant.
+It only accepts the shell commands signed with an SSH key or certificate,
+and the other operations once approved with a signed command.
+Access to Cumulocity is not enough to sign a command.
 
-- `command-guard-signature` only accepts the shell commands signed with an SSH key or certificate,
-  and the other operations once approved with a signed command.
-  This is the protection to rely on: access to Cumulocity is not enough to sign a command.
-- `command-guard-score` scores the shell commands, to detect obfuscated or attacker-driven ones.
-  This is a detector: harmful commands which look like ordinary administration are missed.
+It is an [operation check](../../design/decisions/0014-operation-checks.md):
+the Cumulocity mapper runs it before it acts on an operation, and no workflow has to be modified.
+It only works with a version of thin-edge.io which has the `c8y.operations.checks` setting.
 
-Both are [operation checks](../../design/decisions/0014-operation-checks.md):
-the Cumulocity mapper runs them before it acts on an operation, and no workflow has to be modified.
-They only work with a version of thin-edge.io which has the `c8y.operations.checks` setting.
+To detect harmful commands without having to sign anything, see [suspicious-command](../suspicious-command).
+Both can be used together.
 
 See "Limits" below.
 
 ## How it works
 
-| Program | Sees | Can block |
-|--|--|--|
-| `command-guard-signature` | every operation the mapper acts on, before it does | yes |
-| `command-guard-score` | the shell commands, before they run | yes, if configured to |
-| `command-guard watch`, fed with audit records of execve | what the commands start, e.g. a decoded payload | no |
-
-The two checks are links to `/usr/bin/command-guard`, which looks at the name it is run with.
+The check, `command-guard-signature`, is a link to `/usr/bin/command-guard`,
+which looks at the name it is run with.
 The mapper of the main device also checks the operations of the child devices and of the services.
-
-Scoring is done before the command runs,
-as by the time of an execve the shell has already expanded `$IFS`, quotes and variables,
-and shell built-ins such as `echo x > /dev/tcp/...` never cause one.
-
-Each command is normalized (`<IP_PUB>`, `<TMP>`, `<UUID>`...), then scored by a logistic regression
-over hashed character n-grams and structural indicators, with INT8 weights.
-The verdict is the highest of the model, of a short list of indicators which are always reported,
-and of a lower threshold used for a command whose words have never been seen.
 
 | Path | Content |
 |--|--|
-| `train/rules.py` | normalization rules, indicators and policy, exported into the model |
-| `train/normalize.py` | normalization and features |
-| `train/synth.py` | synthetic attacks and benign commands |
-| `train/train.py` | training, evaluation, comparison and export |
-| `device/` | the checks running on the device, in Rust |
-| `device/install.sh` | installs the checks on a device, or stops using them |
+| `device/` | the check running on the device, in Rust |
+| `device/install.sh` | installs the check on a device, or stops using it |
 | `config/roles.example.json` | an example of what each role can run |
 | `client/sign-command.sh` | signs a command, on the computer of the user |
 | `client/signing-page/` | signs a command in a browser, with a passkey or a security key |
-
-## Train
-
-```sh
-cd train
-uv venv && uv pip install -r requirements.txt
-.venv/bin/python train.py --baseline my-device-commands.log
-```
-
-`--baseline` takes commands which are normal on your devices, one per line.
-Without it, the model only knows synthetic commands and those of the thin-edge.io system tests.
 
 ## Install
 
@@ -66,7 +37,6 @@ Without it, the model only knows synthetic commands and those of the thin-edge.i
 Copy these files to one directory of the device:
 
 - `command-guard`, the binary built above
-- `model/model.bin` and `model/thresholds.json`
 - `allowed_signers` and `roles.json`, as described below
 - optionally `config.json`, see "Settings"
 - `device/install.sh`
@@ -79,14 +49,14 @@ Then run this command as root on the main device, which restarts the Cumulocity 
 
 The device now refuses the shell commands which are not signed,
 including those of the *Shell* tab of Cumulocity.
-A signed command with a high score only raises an alarm.
 Every other operation is refused until it is approved.
 
 Installing over the first version of command-guard, which modified the workflows, restores them.
+Installing over a version which also scored the commands stops the scoring, now done by suspicious-command.
 Each cloud profile has its own list of checks.
 To protect a profile, run the script again with `TEDGE_CLOUD_PROFILE` set to its name.
 
-To stop using the checks:
+To stop using the check:
 
 ```sh
 ./install.sh --uninstall
@@ -102,16 +72,8 @@ The optional file `/etc/command-guard/config.json` changes the default settings:
 |--|--|--|
 | `accept` | `[]` | The operations accepted without a signature nor an approval, e.g. `["c8y_LogfileRequest"]` |
 | `max_validity` | `3600` | The longest validity accepted for a signature, in seconds |
-| `block` | `"never"` | The commands refused by `command-guard-score`: `"never"`, `"high"` or `"suspicious"` |
 
-To only try the scoring, without any signature,
-set `c8y.operations.checks` to `command-guard-score` alone, and restart the mapper.
-
-A command whose text cannot be read raises an alarm, and is refused unless `block` is `"never"`.
-This is the case of a command received as SmartREST.
-If the model cannot be read, the commands are still accepted with `block` set to `"never"`,
-and an alarm is raised.
-Any other error of a check refuses the operation.
+Any error of the check refuses the operation.
 
 ## Sign commands
 
@@ -256,44 +218,16 @@ with a rule such as `command-guard approve c8y_SoftwareUpdate *`.
 
 ## Alarms
 
-An event is raised for each refused operation, and for each suspicious command with a valid signature.
-An alarm is raised along with it:
-
-| Event | Alarm | Raised by |
-|--|--|--|
-| `operation_refused` | `operation_refused_<operation>` | the mapper, on the target of the operation |
-| `suspicious_command` | `suspicious_command_major` or `suspicious_command_critical` | `command-guard-score`, on the main device |
-| `command_not_scored` | `command_not_scored_major` | `command-guard-score`, on the main device, when the model cannot be read |
-
-A command refused by `command-guard-signature` is not scored, as the first refusal stops the other checks.
+The mapper raises an event of type `operation_refused` for each refused operation,
+and an alarm of type `operation_refused_<operation>`, on the target of the operation.
 
 Use the events to know what happened, and how many times.
 Cumulocity keeps the text of the first alarm of a type until it is cleared,
 and its count also increases when the mapper is restarted.
 
-## Revoke and watch
+## Revoke
 
 To revoke certificates, install a key revocation list as `/etc/command-guard/revoked_keys`.
-
-To also watch what the commands start, record execve with audit
-and feed the records to the guard, for instance as an auditd plugin:
-
-```sh
-sudo auditctl -a always,exit -F arch=b64 -S execve,execveat
-command-guard watch --format audit --publish
-```
-
-## Tune
-
-Start with alerts only, for a few weeks.
-Then propose thresholds from the commands which were run:
-
-```sh
-command-guard tune --fpr 0.01 < commands.log > thresholds.json
-```
-
-Review the commands it lists first: an attack in that log would raise the threshold.
-A known command which keeps being reported can be added as is to `allow` in `thresholds.json`.
 
 ## Limits
 
@@ -301,9 +235,6 @@ A known command which keeps being reported can be added as is to `allow` in `thr
   Use short-lived certificates, or keys held by a hardware token.
 - The device checks that a security key was touched, but not that its PIN or a fingerprint was given.
   Revoke a security key which is lost.
-- The attacks used for training and evaluation are synthetic or written by the author of the rules.
-  Evaluate with real ones before relying on the figures.
-- Only the first 32768 characters are scored. A longer command is always reported.
 - Alarms go to the tenant which the attacker may control, and can be cleared there.
   Forward the log, written to the journal, to another system.
 - Signed commands run as a user who can become root with `sudo tedge`.
@@ -331,9 +262,4 @@ Taken in a container on an Apple Silicon Mac, so expect a slower device to take 
 
 | | Median | Max |
 |--|--|--|
-| `command-guard-score`, for each command | 9 ms | 15 ms |
 | `command-guard-signature`, for each signed command | 27 ms | 51 ms |
-| Scoring only, for 1384 commands | 0.02 ms | 2.8 ms |
-| Scoring only, for a command of 32 KiB | 26 ms | |
-
-`watch` uses 3.3 MB of memory when idle, and 6.8 MB at most.

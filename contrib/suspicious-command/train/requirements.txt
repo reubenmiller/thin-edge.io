@@ -1,4 +1,5 @@
 numpy
 scipy
 scikit-learn>=1.10
+pyyaml
 lightgbm  # only used by `train.py --compare`

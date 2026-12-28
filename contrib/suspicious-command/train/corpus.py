@@ -1,6 +1,7 @@
-"""Benign commands written by people: the system tests and the docs of this repository."""
+"""Benign commands and scripts written by people: those of this repository."""
 
 import re
+import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -37,9 +38,22 @@ def doc_commands() -> list[str]:
     return sorted(out)
 
 
+def scripts() -> dict[str, str]:
+    """The shell scripts, by their path."""
+    patterns = ["*.sh", "*/preinst", "*/postinst", "*/prerm", "*/postrm", ":!contrib"]
+    paths = subprocess.run(["git", "ls-files", *patterns], cwd=REPO, check=True, capture_output=True, text=True).stdout
+    return {p: text for p in paths.splitlines() if (text := (REPO / p).read_text()).strip()}
+
+
+def read_scripts(directory) -> dict[str, str]:
+    """All the files of a directory which start as a shell script."""
+    texts = {str(p): p.read_text(errors="replace") for p in sorted(Path(directory).rglob("*")) if p.is_file()}
+    return {p: t for p, t in texts.items() if re.match(r"#! ?/(usr/)?bin/(env )?(ba|da)?sh\b", t)}
+
+
 def read_lines(path) -> list[str]:
     return [l for l in Path(path).read_text().splitlines() if l.strip() and not l.startswith("#")]
 
 
 if __name__ == "__main__":
-    print(len(robot_commands()), "robot commands,", len(doc_commands()), "doc commands")
+    print(len(robot_commands()), "robot commands,", len(doc_commands()), "doc commands,", len(scripts()), "scripts")

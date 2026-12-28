@@ -22,6 +22,6 @@ extend-exclude = [
     "**test_root_cert*.txt",
     "**.crl",
     "**.min.js",
-    "**/command-guard/model/parity.jsonl"
+    "**/suspicious-command/model/parity.jsonl"
 ]
 

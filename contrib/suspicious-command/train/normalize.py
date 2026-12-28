@@ -20,7 +20,7 @@ MAX_CHARS = 32_768
 _NORMALIZE = [(token, re.compile(p), pred) for token, p, pred in rules.NORMALIZE]
 _INDICATORS = [(name, re.compile(p)) for name, p in rules.INDICATORS]
 _SPLIT = re.compile(rules.STATEMENT_SPLIT)
-_WORD = re.compile(rules.WORD)
+_COMMENT = re.compile(rules.COMMENT)
 _DIGITS = re.compile("[0-9]+")
 
 INDICATOR_NAMES = [name for name, _ in rules.INDICATORS]
@@ -97,14 +97,19 @@ def segments(text: str) -> list[str]:
     Otherwise an attack could be hidden by padding it with harmless commands,
     which dilutes the features of the command as a whole.
     """
-    text = text[:MAX_CHARS]
-    parts = [text]
+    text = _COMMENT.sub("", text[:MAX_CHARS])
+    # A short text is a single window. A longer one is not scored as a whole,
+    # as the only long texts among the attacks are those with an encoded payload.
+    parts = [text[i : i + WINDOW] for i in range(0, max(len(text) - STRIDE, 1), STRIDE)]
     statements = [s for s in _SPLIT.split(text) if s.strip(" \t\r\n")]
     if len(statements) > 1:
         parts += statements
-    if len(text) > WINDOW:
-        parts += [text[i : i + WINDOW] for i in range(0, len(text) - STRIDE, STRIDE)]
     return parts
+
+
+def is_long(text: str) -> bool:
+    """Whether a text is scored in several windows, so has more chances to get a high score."""
+    return len(_COMMENT.sub("", text[:MAX_CHARS])) > WINDOW
 
 
 def ngram_buckets(normalized: str) -> list[int]:
@@ -134,19 +139,13 @@ def policy_hit(raw: str) -> bool:
     return any(p.search(raw[:MAX_CHARS]) for name, p in _INDICATORS if name in rules.POLICY)
 
 
-def word_buckets(normalized: str) -> list[int]:
-    words = _WORD.findall(_DIGITS.sub("0", normalized))
-    keys = words + [f"{a}\0{b}" for a, b in zip(["^"] + words, words)]
-    return sorted({zlib.crc32(k.encode()) % N_BUCKETS for k in keys})
-
-
 def export_rules() -> dict:
     return {
         "normalize": [{"token": t, "pattern": p, "predicate": q} for t, p, q in rules.NORMALIZE],
         "indicators": [{"name": n, "pattern": p} for n, p in rules.INDICATORS],
         "policy": rules.POLICY,
         "statement_split": rules.STATEMENT_SPLIT,
-        "word": rules.WORD,
+        "comment": rules.COMMENT,
         "ngrams": list(NGRAMS),
         "window": WINDOW,
         "stride": STRIDE,

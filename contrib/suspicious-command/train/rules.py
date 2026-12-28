@@ -28,6 +28,9 @@ NORMALIZE = [
     ("<URL_EXT>", r"(?:https?|ftp)://" + _END, None),
     ("<TMP_HIDDEN>", r"(?:/var)?/tmp/(?:[A-Za-z0-9_.-]+/)*\.[A-Za-z0-9_-]" + _END, None),
     ("<TMP>", r"(?:/var)?/tmp/" + _END, None),
+    ("<TMP>", r"(?i)(?:%te?mp%|\$env:te?mp|[a-z]:\\windows\\temp|(?:[a-z]:\\users\\[^\\ '\"]+|%userprofile%|\$env:userprofile)\\appdata\\local\\temp)(?:\\" + _END + ")?", None),
+    ("C:\\Users\\<USER>", r"(?i)\b[a-z]:\\users\\[^\\ \t\r\n'\"|;&<>()]+", None),
+    ("/Users/<USER>", r"/Users/[A-Za-z0-9_.-]+", None),
     ("<SHM>", r"/dev/shm/" + _END, None),
     # Only plain characters are taken as a secret, so `token=$(curl ...)` stays visible
     ("<SECRET>", r"(?i)(?P<pre>(?:password|passwd|secret|token|api[_-]?key)[=:] ?)[A-Za-z0-9._~+/-]{6,}=*", None),
@@ -55,7 +58,8 @@ _CMD = r"(?:^|[|;&(`{\n]|\$\()[ \t]*(?:sudo (?:-[A-Za-z]+ )*|exec |nohup |setsid
 # Structural indicators, matched on the *raw* text: normalization removes some of this evidence.
 # Their names are reported as the reasons of an alert.
 INDICATORS = [
-    ("ifs_abuse", r"\$\{?IFS|IFS="),
+    # Glued to a word, unlike `old=$IFS` or `IFS= read` which are common in scripts
+    ("ifs_abuse", r"[A-Za-z0-9/-]\$\{?IFS|\$IFS[$%/<-]|\$\{IFS[^}]*\}[$%/<A-Za-z0-9-]"),
     ("decode", r"base(?:64|32)[ \t]+(?:-[A-Za-z]*[dD]|--decode)|openssl +(?:enc +)?-?(?:base64|aes)[^|;]* -d|xxd +-[a-z]*r|b64decode|uudecode"),
     ("pipe_to_interpreter", r"\|[ \t&]*(?:sudo (?:-[A-Za-z]+ )*|env )*" + _INTERP + r"(?:[ \t;|&)\n]|$)"),
     ("exec_substitution", r"(?:\beval|" + _SH + r"[ \t]+-c)[ \t]+[\"']?(?:\$\(|`)|<\((?:curl|wget|echo|base64)|<<<"),
@@ -78,12 +82,31 @@ INDICATORS = [
     ("persistence", r"authorized_keys|ld\.so\.preload|(?:>|tee|cp|mv|install)[^|;]*/etc/cron|crontab +-(?: |$)|\| *crontab|/etc/rc\.local|/etc/profile|\.bashrc|(?:>|tee)[^|;]*/etc/systemd/system|useradd|adduser"),
     ("credentials", r"/etc/shadow|/etc/sudoers|\.ssh/id_|device-certs/[^ ]*private|\.pem\b.*private|/proc/[^ ]+/environ|\.aws/cred"),
     ("anti_forensics", r"history +-[cw]|HISTFILE|HISTSIZE=0|/var/log/[^ ]*[^|;]*(?:truncate|shred)|(?:truncate|shred)[^|;]*/var/log|(?:^|[^>])> *[\"']?/var/log|--vacuum-time=[0-9]+s|rm +-[a-z]+ +/var/log"),
-    ("disable_security", r"(?:stop|disable|mask|kill)[^|;]*(?:auditd|command-guard|apparmor|ufw|firewalld|rsyslog|syslog)|setenforce +0|iptables +(?:-F|--flush)|auditctl +-[eD]|(?:>|tee|cp|mv|rm|sed|touch|ln)[^|;]*(?:/etc/tedge/operations/|command-guard)"),
+    ("disable_security", r"(?:stop|disable|mask|kill)[^|;]*(?:auditd|command-guard|suspicious-command|apparmor|ufw|firewalld|rsyslog|syslog)|setenforce +0|iptables +(?:-F|--flush)|auditctl +-[eD]|(?:>|tee|cp|mv|rm|sed|touch|ln)[^|;]*(?:/etc/tedge/operations/|command-guard|suspicious-command)"),
     ("destructive", r"rm +-[a-zA-Z]*[rf][a-zA-Z]* +(?:--no-preserve-root +)?(?:/|/\*|/(?:etc|usr|var|boot|bin|lib)/?\*?)(?:[ ;&|]|$)|dd +[^|;]*of=/dev/|mkfs|:\(\) *\{"),
     ("tunnel", r"\bssh\b[^|;\n]* -[A-Za-z]*[RD]\b|\b(?:chisel|ngrok|frpc|cloudflared)\b"),
     ("staged_payload", r"\b(?:echo|printf)\b[^|;\n]*[A-Za-z0-9+/]{200,}={0,2}['\"]? *(?:>|\|)"),
     ("offensive_tool", r"(?i)\b(?:impacket|ntlmrelayx|secretsdump|mitm6|mimikatz|linpeas|pspy(?:32|64)?|meterpreter|msfvenom|sqlmap|crackmapexec|netexec|certipy|bloodhound|masscan|xmrig)"),
     ("raw_ip_url", r"(?:https?|ftp)://(?:[^ /@]*@)?[0-9]{1,3}(?:\.[0-9]{1,3}){3}"),
+    # Windows, whose commands and options are not case-sensitive
+    ("encoded_powershell", r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b[^|;\n]* [-/]e(?:c|n[a-z]*)?[ \t]+[\"']?[a-z0-9+/=]{16,}|frombase64string"),
+    ("powershell_evasion", r"(?i)[ \t][-/]w[a-z]*[ \t]+(?:hidden|1)\b|[-/]ex?e?c?[a-z]*[ \t]+(?:bypass|unrestricted)\b|\bset-executionpolicy\b"),
+    ("powershell_download", r"(?i)\bdownload(?:string|file|data)\b|\bnet\.webclient\b|\binvoke-webrequest\b|\biwr\b|\binvoke-restmethod\b|\birm\b|\bstart-bitstransfer\b"),
+    ("invoke_expression", r"(?i)\binvoke-expression\b|(?:^|[|;&({ \t])iex(?:[ \t(]|$)|\[scriptblock\]::create"),
+    ("windows_download", r"(?i)\bcertutil(?:\.exe)?\b[^|\n]*[-/](?:urlcache|verifyctl|decode)|\bbitsadmin\b[^|\n]*/(?:transfer|addfile)|\bdesktopimgdownldr\b"),
+    ("windows_proxy_exec", r"(?i)\b(?:mshta|regsvr32|rundll32|msiexec|wmic|cmstp|installutil|odbcconf)(?:\.exe)?\b[^|\n]*(?:https?:|javascript:|vbscript:|scrobj|comsvcs|process[ \t]+call[ \t]+create)"),
+    ("caret_obfuscation", r"[A-Za-z]\^[A-Za-z]+\^?[A-Za-z]*\^[A-Za-z]|(?:'[^'+\n]{1,8}'[ \t]*\+[ \t]*){3,}|\[char\][ \t]*(?:0x)?[0-9a-fA-F]+"),
+    ("windows_persistence", r"(?i)\bschtasks(?:\.exe)?\b[^|\n]*/create|\b(?:reg(?:\.exe)?[ \t]+add|set-itemproperty|new-itemproperty)\b[^|\n]*\\(?:run(?:once)?|winlogon|image file execution options)\b|\bregister-scheduledtask\b|\\start menu\\programs\\startup"),
+    ("windows_account", r"(?i)\bnet1?(?:\.exe)?[ \t]+(?:user|localgroup)\b[^|\n]*[ \t]/add\b|\bnew-localuser\b|\badd-localgroupmember\b"),
+    ("windows_credentials", r"(?i)\breg(?:\.exe)?[ \t]+save[ \t]+[\"']?hk(?:lm|ey_local_machine)\\(?:sam|system|security)|\blsass\b|\bminidump\b|\bntds\.dit\b|\bvaultcmd\b|\bcmdkey\b[^|\n]*/list"),
+    ("windows_recovery", r"(?i)\bvssadmin\b[^|\n]*\b(?:delete|resize)\b|\bwmic\b[^|\n]*shadowcopy[^|\n]*delete|\bwbadmin\b[^|\n]*\bdelete\b|\bbcdedit\b[^|\n]*(?:recoveryenabled|ignoreallfailures|safeboot)"),
+    ("windows_security_off", r"(?i)\b(?:set|add)-mppreference\b[^|\n]*-(?:disable|exclusion)|\bnetsh\b[^|\n]*firewall[^|\n]*\b(?:off|disable)\b|\bwevtutil\b[^|\n]*[ \t](?:cl|clear-log)\b|\bclear-eventlog\b|\bamsi(?:utils|initfailed|scanbuffer)|\b(?:sc|net)(?:\.exe)?[ \t]+(?:stop|delete|config)[ \t]+\"?(?:windefend|sense|mpssvc|eventlog)|\bfltmc\b[^|\n]*unload"),
+    # macOS
+    ("macos_persistence", r"/Library/Launch(?:Agents|Daemons)/|\blaunchctl[ \t]+(?:load|bootstrap|submit)\b|\bloginhook\b"),
+    ("macos_credentials", r"\bsecurity[ \t]+(?:dump-keychain|find-(?:generic|internet)-password|unlock-keychain|export)\b|login\.keychain|\bosascript\b[^\n]*(?:password|hidden answer)"),
+    ("macos_security_off", r"\bspctl\b[^|;\n]*--(?:global|master)-disable|\bcsrutil[ \t]+disable|\bxattr\b[^|;\n]*com\.apple\.quarantine|\bTCC\.db\b|\btccutil[ \t]+reset"),
+    ("macos_account", r"\bdscl\b[^|;\n]*[ \t]-?(?:create|append)\b|\bsysadminctl\b[^|;\n]*-addUser"),
+    ("osascript", r"\bosascript[ \t]+-|\bdo shell script\b"),
     ("background_detach", r"\b(?:nohup|setsid|disown)\b"),
 ]
 
@@ -94,9 +117,11 @@ POLICY = [
     "ifs_abuse", "dev_tcp", "netcat_exec", "setuid", "persistence", "credentials",
     "anti_forensics", "disable_security", "destructive", "tunnel",
     "staged_payload", "offensive_tool",
+    "windows_account", "windows_credentials", "windows_recovery", "windows_security_off",
+    "macos_credentials", "macos_security_off", "macos_account",
 ]
 
 # Separators between statements. Pipelines are kept whole, as `curl | sh` is only bad as a pair
 STATEMENT_SPLIT = r"&&|\|\||;|\n"
-# Words of the novelty model, digits being masked beforehand
-WORD = r"[^ |;&()]+|[|;&()]+"
+# The lines of a script which are only a comment. Their prose is unlike any command.
+COMMENT = r"(?m)^[ \t]*#[^\n]*"

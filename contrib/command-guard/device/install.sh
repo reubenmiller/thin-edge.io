@@ -1,8 +1,8 @@
 #!/bin/sh
-# Install the command-guard operation checks on this device, or stop using them.
+# Install the command-guard operation check on this device, or stop using it.
 #
-#   install.sh DIR          DIR holds: command-guard, model.bin, thresholds.json,
-#                           roles.json, allowed_signers and, optionally, config.json
+#   install.sh DIR          DIR holds: command-guard, roles.json, allowed_signers
+#                           and, optionally, config.json
 #   install.sh --uninstall
 #
 # Run it on the main device: its mapper also checks the operations of the child devices.
@@ -13,14 +13,15 @@ set -eu
 CONFIG=/etc/command-guard
 CHECKS_DIR=/usr/share/tedge/operation-checks
 KEY=c8y.operations.checks
-# The signature comes first, so a command which is refused is not reported as suspicious too
-CHECKS="command-guard-signature command-guard-score"
+CHECK=command-guard-signature
+# The scoring of the commands was part of command-guard, before suspicious-command replaced it
+OLD_CHECK=command-guard-score
 MAPPER=tedge-mapper-c8y${TEDGE_CLOUD_PROFILE:+@$TEDGE_CLOUD_PROFILE}
 
 # The checks which do not belong to command-guard, separated by spaces
 other_checks() {
     for check in $(tedge config get $KEY | tr -d '"[]' | tr ',' ' '); do
-        case " $CHECKS " in *" $check "*) ;; *) printf '%s ' "$check" ;; esac
+        case $check in "$CHECK" | "$OLD_CHECK") ;; *) printf '%s ' "$check" ;; esac
     done
 }
 
@@ -49,14 +50,13 @@ restore_workflows() {
 }
 
 if [ "${1:-}" = --uninstall ]; then
-    # shellcheck disable=SC2046,SC2086 # one argument for each check
+    # shellcheck disable=SC2046 # one argument for each check
     configure $(other_checks)
     restore_workflows
     systemctl restart "$MAPPER"
     if [ -n "${restored:-}" ]; then systemctl restart tedge-agent; fi
     echo "The operations are no longer checked by command-guard. These files are no longer used:"
-    for check in $CHECKS; do echo "  $CHECKS_DIR/$check"; done
-    echo "  /usr/bin/command-guard $CONFIG /var/tedge/command-guard"
+    echo "  $CHECKS_DIR/$CHECK /usr/bin/command-guard $CONFIG /var/tedge/command-guard"
     exit 0
 fi
 
@@ -73,21 +73,25 @@ if systemctl is-enabled c8y-firmware-plugin >/dev/null 2>&1 ||
     exit 1
 fi
 [ -x /usr/bin/ssh-keygen ] || { echo "Error: /usr/bin/ssh-keygen is required" >&2; exit 1; }
-for name in command-guard model.bin thresholds.json roles.json allowed_signers; do
+for name in command-guard roles.json allowed_signers; do
     [ -r "$src/$name" ] || { echo "Error: $src/$name is missing" >&2; exit 1; }
 done
 
 install -d -m 755 "$CONFIG" "$CHECKS_DIR"
-for name in model.bin thresholds.json roles.json allowed_signers config.json; do
+for name in roles.json allowed_signers config.json; do
     if [ -e "$src/$name" ]; then install -m 644 "$src/$name" "$CONFIG/$name"; fi
 done
 # Replaced at once, as it can be running
 install -m 755 "$src/command-guard" /usr/bin/command-guard.new
 mv /usr/bin/command-guard.new /usr/bin/command-guard
-for check in $CHECKS; do ln -sf /usr/bin/command-guard "$CHECKS_DIR/$check"; done
-# The operations are checked before the workflows stop doing it
-# shellcheck disable=SC2046,SC2086 # one argument for each check
-configure $CHECKS $(other_checks)
+ln -sf /usr/bin/command-guard "$CHECKS_DIR/$CHECK"
+case $(tedge config get $KEY) in
+    *$OLD_CHECK*) echo "command-guard no longer detects suspicious commands. Install suspicious-command to do so" ;;
+esac
+# The operations are checked before the workflows stop doing it.
+# The signature comes first, so a command which is refused is not reported as suspicious too
+# shellcheck disable=SC2046 # one argument for each check
+configure $CHECK $(other_checks)
 systemctl restart "$MAPPER"
 restore_workflows
 if [ -n "${restored:-}" ]; then systemctl restart tedge-agent; fi

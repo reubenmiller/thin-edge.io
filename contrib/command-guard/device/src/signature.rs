@@ -284,16 +284,6 @@ pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("Failed to sync '{}'", dir.display()))
 }
 
-/// Removes the signature of a command, whether it is valid or not
-///
-/// Anything else than a well-formed signature is kept, as it could be run too.
-pub fn without_signature(text: &str) -> &str {
-    match text.rsplit_once(MARKER) {
-        Some((command, token)) if Token::parse(token.trim_end()).is_some() => command,
-        _ => text,
-    }
-}
-
 impl<'a> Token<'a> {
     fn parse(token: &'a str) -> Option<Self> {
         match token.split_once(':')? {
@@ -642,22 +632,6 @@ mod tests {
         let text = t.sign("admin", "dev01", NOW + 160, "fedcba9876543210", "uptime");
         t.verifier.verify(&text, NOW + 100).unwrap();
         assert!(!left.exists());
-    }
-
-    #[test]
-    fn only_a_well_formed_signature_is_removed() {
-        let token = "1800000060.0123456789abcdef.AAAA";
-        let text = format!("uptime{MARKER}v1:{token}");
-        assert_eq!(without_signature(&text), "uptime");
-        let short = format!("uptime{MARKER}v2:{}", "A".repeat(104));
-        assert_eq!(without_signature(&short), "uptime");
-        for text in [
-            "uptime".to_string(),
-            format!("uptime{MARKER}v1:{token}\nreboot"),
-            format!("uptime{MARKER}v1:{token}; reboot"),
-        ] {
-            assert_eq!(without_signature(&text), text);
-        }
     }
 
     #[test]

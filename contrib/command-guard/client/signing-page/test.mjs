@@ -28,7 +28,6 @@ let dir, server, chrome, url, browser;
 before(async () => {
   assert(CHROME, "Chrome was not found");
   dir = mkdtempSync(join(tmpdir(), "signing-page-"));
-  for (const file of ["model.bin", "thresholds.json"]) copyFileSync(join(HERE, "../../model", file), join(dir, file));
   writeFileSync(join(dir, "roles.json"), '{"cmd-admin": ["*"]}');
   server = createServer((request, response) => {
     if (request.url === "/framed") {
@@ -170,7 +169,7 @@ function trust(line) {
 /** Returns the reason why the device refuses a command, or `accepted` */
 function check(text, device = "dev01") {
   const operation = { version: 1, device, name: "c8y_Command", operation: { c8y_Command: { text } } };
-  const { status, stderr } = spawnSync(GUARD, ["--model", dir, "--state", join(dir, "state"), "signature"], {
+  const { status, stderr } = spawnSync(GUARD, ["--config", dir, "--state", join(dir, "state"), "signature"], {
     input: JSON.stringify(operation),
     encoding: "utf8",
   });

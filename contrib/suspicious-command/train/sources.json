@@ -1,0 +1,77 @@
+{
+  "atomic-red-team": {
+    "repo": "redcanaryco/atomic-red-team",
+    "commit": "a0e3f9bc69fed2fd711bd1f1aa87a40c33482fe6",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/atomics/**/*.yaml"
+    ]
+  },
+  "stockpile": {
+    "repo": "mitre/stockpile",
+    "commit": "3f35dc9ad93eeb48fcdcbd8d18d69ab4f6a3f64b",
+    "license": "Apache-2.0",
+    "use": "train",
+    "paths": [
+      "/data/abilities/**"
+    ]
+  },
+  "runner-images": {
+    "repo": "actions/runner-images",
+    "commit": "21e90020d532b119cd1785586e036ba5e1e6f539",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/images/**/*.sh",
+      "/images/**/*.ps1"
+    ]
+  },
+  "tldr": {
+    "repo": "tldr-pages/tldr",
+    "commit": "223a07083169fdf6f259b92f67f946c2988681ee",
+    "license": "CC-BY-4.0",
+    "use": "train",
+    "paths": [
+      "/pages/**"
+    ]
+  },
+  "powershell": {
+    "repo": "PowerShell/PowerShell",
+    "commit": "6460b241f9291c850a0df92000b3544191739748",
+    "license": "MIT",
+    "use": "test",
+    "paths": [
+      "/tools/**/*.ps1",
+      "/docker/**/*.ps1",
+      "/test/tools/**/*.ps1"
+    ]
+  },
+  "gtfobins": {
+    "repo": "GTFOBins/GTFOBins.github.io",
+    "commit": "acd524623f9c406acedd2754ebd9c2431f3675ad",
+    "license": "GPL-3.0",
+    "use": "test",
+    "paths": [
+      "/_gtfobins/**"
+    ]
+  },
+  "lolbas": {
+    "repo": "LOLBAS-Project/LOLBAS",
+    "commit": "8790d516dfad22aff5329b51d37527302dba50f5",
+    "license": "GPL-3.0",
+    "use": "test",
+    "paths": [
+      "/yml/**"
+    ]
+  },
+  "loobins": {
+    "repo": "infosecB/LOOBins",
+    "commit": "d4363e191d00649a5115157e4358cca8b909e4ac",
+    "license": "GPL-3.0",
+    "use": "test",
+    "paths": [
+      "/LOOBins/**"
+    ]
+  }
+}
