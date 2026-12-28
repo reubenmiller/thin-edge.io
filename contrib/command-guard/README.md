@@ -44,6 +44,7 @@ and of a lower threshold used for a command whose words have never been seen.
 | `device/install.sh` | installs the checks on a device, or stops using them |
 | `config/roles.example.json` | an example of what each role can run |
 | `client/sign-command.sh` | signs a command, on the computer of the user |
+| `client/signing-page/` | signs a command in a browser, with a passkey or a security key |
 
 ## Train
 
@@ -181,9 +182,47 @@ The signature is a comment at the end of the command.
 The device runs the command along with this comment, which is thus found in its logs.
 The comment has 116 characters for an Ed25519 key which is listed in `allowed_signers`.
 It is longer for another type of key, and for a certificate, as it holds the whole of it: about 660 characters with `-O clear`.
+It has about 340 characters for an `ed25519-sk` key, and 800 when signed in a browser.
 It is valid for one execution, of this command, on this device, for 10 minutes unless told otherwise.
 The device accepts at most one hour, see `max_validity`,
 and needs a correct clock to check it.
+
+### With a passkey or a security key
+
+The private key then never leaves the computer, the phone or the security key (such as a YubiKey),
+and each signature has to be confirmed by its user.
+The device refuses the signature of a security key which was not touched.
+
+In a browser, serve the signing page on your computer, and open <http://localhost:8765>:
+
+```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory client/signing-page
+```
+
+1. Create a key. The browser asks where to keep it.
+2. Add the line which is shown to `/etc/command-guard/allowed_signers` on the device.
+3. Sign a command, and paste the result in the *Shell* tab of the device.
+
+A key only works for the domain of the page it was created with, here `localhost`.
+Any other page served on your computer can thus ask for a signature with this key.
+To use the page for real, publish it with HTTPS on a domain which serves nothing else.
+Never publish it on the Cumulocity tenant:
+an attacker controlling the tenant could show a command and have another one signed.
+
+Without a browser, `sign-command.sh` can use a key made by OpenSSH on a FIDO2 security key:
+
+```sh
+ssh-keygen -t ed25519-sk -f ~/.ssh/id_ed25519_sk
+```
+
+The `ssh-keygen` of macOS does not support security keys, so install the one of Homebrew (`brew install openssh`).
+Such a key cannot be used by the signing page, nor the other way round.
+
+The signing page has a test, which needs Node.js and Chrome:
+
+```sh
+(cd device && cargo build) && node --test client/signing-page/test.mjs
+```
 
 ## Approve the other operations
 
@@ -260,6 +299,8 @@ A known command which keeps being reported can be added as is to `allow` in `thr
 
 - A stolen signing key defeats the signature.
   Use short-lived certificates, or keys held by a hardware token.
+- The device checks that a security key was touched, but not that its PIN or a fingerprint was given.
+  Revoke a security key which is lost.
 - The attacks used for training and evaluation are synthetic or written by the author of the rules.
   Evaluate with real ones before relying on the figures.
 - Only the first 32768 characters are scored. A longer command is always reported.

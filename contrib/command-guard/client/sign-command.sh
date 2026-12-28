@@ -67,6 +67,9 @@ if [ -n "$send" ]; then
         { echo "Error: Failed to find the device '$device' in Cumulocity" >&2; exit 1; }
 fi
 
+# ssh-keygen only asks for it when not quiet
+if grep -qs '^sk-' "$key"; then echo "Touch the security key when it blinks" >&2; fi
+
 expires=$(($(date +%s) + validity))
 nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 

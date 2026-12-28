@@ -126,6 +126,12 @@ impl Verifier {
             !signed_as.is_empty(),
             "The signature is not valid for this command and device"
         );
+        if let Signature::OpenSsh(signature) = token.signature {
+            ensure!(
+                !is_security_key_untouched(signature)?,
+                "The security key was not touched to sign this command"
+            );
+        }
         let role = signed_as
             .iter()
             .find(|role| roles[**role].iter().any(|rule| allows(rule, command)))
@@ -354,6 +360,38 @@ fn openssh_signature(public_key: &[u8], signature: &[u8; 64]) -> String {
     BASE64_STANDARD.encode(blob.concat())
 }
 
+/// Tells if a signature comes from a security key or a passkey, without its user having touched it
+///
+/// `ssh-keygen -Y verify` accepts it, although a program can get one without the user noticing.
+/// The formats are described in the files `PROTOCOL.sshsig` and `PROTOCOL.u2f` of OpenSSH.
+fn is_security_key_untouched(signature: &str) -> anyhow::Result<bool> {
+    const USER_PRESENT: u8 = 1;
+    let blob = BASE64_STANDARD
+        .decode(signature)
+        .context("The signature is malformed")?;
+    // "SSHSIG" and the version, then the public key, the namespace, a reserved field and the hash
+    let mut rest = blob.get(10..).context("The signature is malformed")?;
+    for _ in 0..4 {
+        (_, rest) = split_string(rest)?;
+    }
+    let (signature, _) = split_string(rest)?;
+    let (algorithm, rest) = split_string(signature)?;
+    if !algorithm.starts_with(b"sk-") && !algorithm.starts_with(b"webauthn-sk-") {
+        return Ok(false);
+    }
+    let (_, rest) = split_string(rest)?;
+    let flags = rest.first().context("The signature is malformed")?;
+    Ok(flags & USER_PRESENT == 0)
+}
+
+/// Takes a string of the SSH protocol, which starts with its length, from the start of `bytes`
+fn split_string(bytes: &[u8]) -> anyhow::Result<(&[u8], &[u8])> {
+    bytes
+        .split_first_chunk()
+        .and_then(|(len, rest)| rest.split_at_checked(u32::from_be_bytes(*len) as usize))
+        .context("The signature is malformed")
+}
+
 /// The name of the file given to `ssh-keygen`, which starts with the expiry as for a nonce
 fn signature_file(expiry: u64, nonce: &str) -> String {
     format!("{expiry}.{nonce}.sig")
@@ -448,6 +486,26 @@ mod tests {
         assert_eq!(t.refusal(&text, NOW + 60), "The signature has expired");
         assert!(t.verifier.verify(&text, NOW).is_ok());
         assert_eq!(t.refusal(&text, NOW), "The signature has already been used");
+    }
+
+    #[test]
+    fn accepts_a_security_key_or_a_passkey_once_touched() {
+        for name in ["ed25519_sk", "passkey"] {
+            let (t, text) = signed_by_security_key(name);
+            assert_eq!(t.verifier.verify(&text, NOW).unwrap().command, "uptime");
+            assert_eq!(t.refusal(&text, NOW), "The signature has already been used");
+        }
+    }
+
+    #[test]
+    fn refuses_a_security_key_which_was_not_touched() {
+        for name in ["ed25519_sk_not_touched", "passkey_not_touched"] {
+            let (t, text) = signed_by_security_key(name);
+            assert_eq!(
+                t.refusal(&text, NOW),
+                "The security key was not touched to sign this command"
+            );
+        }
     }
 
     #[test]
@@ -628,6 +686,15 @@ mod tests {
         let key = &blob[14 + 19..][..4];
         let short = [&expiry, &nonce[2..], key, &blob[blob.len() - 64..]].concat();
         format!("{command}{MARKER}v2:{}", BASE64_STANDARD.encode(short))
+    }
+
+    /// The command `uptime`, signed with a simulated security key which is trusted
+    fn signed_by_security_key(name: &str) -> (Setup, String) {
+        let keys: BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../tests/security-keys.json")).unwrap();
+        let t = Setup::new();
+        t.write("allowed_signers", &keys["allowed_signers"]);
+        (t, keys[name].clone())
     }
 
     /// A CA, with the certified keys `admin` and `reader`, the uncertified key `rogue`,
