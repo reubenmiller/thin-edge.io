@@ -28,6 +28,7 @@ use super::models::HostPort;
 use super::models::MqttPayloadLimit;
 use super::models::PositiveU16;
 use super::models::SecondsOrHumanTime;
+use super::models::SignedFiles;
 use super::models::SoftwareManagementApiFlag;
 use super::models::TemplatesSet;
 use super::models::TopicPrefix;
@@ -78,6 +79,8 @@ pub use tedge_config_macros::ConfigNotSet;
 pub use tedge_config_macros::MultiError;
 pub use tedge_config_macros::ProfileName;
 use tedge_config_macros::*;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::TrustedKeys;
 use tracing::error;
 
 mod mqtt_config;
@@ -332,6 +335,11 @@ impl TEdgeConfig {
             Some(Cloud::Az(profile)) => self.az_mapper_config(&profile)?.device.csr_path.clone(),
             Some(Cloud::Aws(profile)) => self.aws_mapper_config(&profile)?.device.csr_path.clone(),
         })
+    }
+
+    /// The files for which this device requires a signature
+    pub fn required_signatures(&self) -> RequiredSignatures {
+        RequiredSignatures::new(self.signature.required.purposes(), TrustedKeys::default())
     }
 
     pub async fn cloud_root_certs(&self) -> anyhow::Result<CloudHttpConfig> {
@@ -1418,6 +1426,13 @@ define_tedge_config! {
                 timeout: SecondsOrHumanTime,
             }
         }
+    },
+
+    signature: {
+        /// The kinds of files which are refused unless they are signed by a key of /etc/tedge-trust/allowed_signers.
+        /// No signature is required if empty.
+        #[tedge_config(example = "software,config,firmware", default(function = "SignedFiles::default"))]
+        required: SignedFiles,
     },
 
     service: {

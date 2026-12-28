@@ -38,6 +38,7 @@ mod reconnect;
 mod refresh_bridges;
 mod service;
 mod upload;
+mod verify;
 
 #[derive(clap::Parser, Debug)]
 #[clap(
@@ -177,6 +178,8 @@ pub enum TEdgeOpt {
     /// Run a control action on a service
     Service(service::TEdgeServiceOpt),
 
+    Verify(verify::TEdgeVerifyOpt),
+
     /// Run thin-edge services and plugins
     Run(ComponentOpt),
 
@@ -260,6 +263,7 @@ impl BuildCommand for TEdgeOpt {
             TEdgeOpt::Mapper(opt) => opt.build_command(config).await,
             TEdgeOpt::Service(opt) => opt.build_command(config).await,
             TEdgeOpt::Bridge(opt) => opt.build_command(config).await,
+            TEdgeOpt::Verify(opt) => opt.build_command(config).await,
             TEdgeOpt::Run(_) => {
                 // This method has to be kept in sync with tedge::redirect_if_multicall()
                 panic!("tedge mapper|agent|write commands are launched as multicall")

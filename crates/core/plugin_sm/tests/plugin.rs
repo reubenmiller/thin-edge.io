@@ -5,13 +5,20 @@ mod tests {
     use plugin_sm::plugin::deserialize_module_info;
     use plugin_sm::plugin::sm_path;
     use plugin_sm::plugin::ExternalPluginCommand;
+    use plugin_sm::plugin::Plugin;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
     use tedge_api::SoftwareError;
     use tedge_api::SoftwareModule;
+    use tedge_api::SoftwareModuleUpdate;
     use tedge_config::SudoCommandBuilder;
     use tedge_config::TEdgeConfig;
+    use tedge_signature::Purpose;
+    use tedge_signature::RequiredSignatures;
+    use tedge_signature::TrustedKeys;
+    use tedge_test_utils::fs::TempTedgeDir;
     use test_case::test_case;
 
     #[test_case("abc", Some("1.0")  ; "with version")]
@@ -186,6 +193,83 @@ mod tests {
         let res = sm_path(name, version, target_dir_path.into());
 
         assert_eq!(res, expected_path);
+    }
+
+    #[tokio::test]
+    async fn does_not_install_an_unsigned_module_when_a_signature_is_required() {
+        let mut server = mockito::Server::new_async().await;
+        let _package = server.mock("GET", "/a.deb").with_body("content").create();
+        let dir = TempTedgeDir::new();
+        let plugin = recording_plugin(&dir).with_required_signatures(RequiredSignatures::new(
+            vec![Purpose::SOFTWARE],
+            TrustedKeys::new(dir.path()),
+        ));
+
+        let url = format!("{}/a.deb", server.url());
+        let errors = plugin
+            .apply_all(vec![install(&url)], None, dir.path())
+            .await;
+
+        assert_eq!(
+            errors[0].to_string(),
+            "Refused the file of the software module \"a\": The file is not signed, \
+             and a signature is required for the purpose 'software'"
+        );
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls, "prepare\nfinalize\n");
+        assert!(!sm_path("a", &None, dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn installs_an_unsigned_module_when_no_signature_is_required() {
+        let mut server = mockito::Server::new_async().await;
+        let _package = server.mock("GET", "/a.deb").with_body("content").create();
+        let dir = TempTedgeDir::new();
+        let plugin = recording_plugin(&dir);
+
+        let url = format!("{}/a.deb", server.url());
+        let errors = plugin
+            .apply_all(vec![install(&url)], None, dir.path())
+            .await;
+
+        assert_eq!(errors, []);
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("install a --file"), "{calls}");
+    }
+
+    fn install(url: &str) -> SoftwareModuleUpdate {
+        SoftwareModuleUpdate::install(SoftwareModule {
+            module_type: Some("test".into()),
+            name: "a".into(),
+            version: None,
+            url: Some(url.into()),
+            file_path: None,
+        })
+    }
+
+    /// A plugin which writes its arguments to the file `calls`
+    fn recording_plugin(dir: &TempTedgeDir) -> ExternalPluginCommand {
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = update-list ] && exit 1\necho \"$@\" >> '{}/calls'\n",
+            dir.path()
+        );
+        let path = dir
+            .file("plugin")
+            .with_raw_content(&script)
+            .path()
+            .to_owned();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ExternalPluginCommand::new(
+            "test",
+            path,
+            SudoCommandBuilder::enabled(false),
+            1000,
+            None,
+            None,
+            None,
+            CloudHttpConfig::test_value(),
+            Arc::from(dir.path()),
+        )
     }
 
     fn get_dummy_plugin_path() -> PathBuf {

@@ -132,19 +132,16 @@ It is given by a signed shell command sent to the main device.
 
 ## Verifying signatures with `tedge`
 
-This is a plan, and nothing of it is implemented.
-For now, signatures are only verified by `command-guard-signature`, which is installed separately.
-
 An approval covers the URL of a file, but not its content.
 An attacker who controls the tenant can thus replace a package after its approval.
-The code which verifies the signature of a command can also verify the one of a file.
-So this code moves into `tedge`, where it has two uses:
+So `tedge` verifies who signed a file, for two uses:
 
-- `tedge verify` tells whether a file was signed by somebody trusted for this kind of file.
-- The operation check named `signature` does what `command-guard-signature` does.
+- The agent and `c8y-firmware-plugin` refuse the files which are not signed, if they are configured to.
+- `tedge verify` does the same for any other file, in a workflow or a plugin.
 
-Each answers the question "who approved this?".
-Neither tells whether a file or a command looks harmful, which is the role of the scoring.
+No signature is required by default.
+A signature answers the question "who approved this?".
+It does not tell whether a file or a command looks harmful, which is the role of the scoring.
 
 ### The command
 
@@ -160,6 +157,12 @@ tedge verify --purpose software --signature jq.deb.sig jq.deb
 
 The command fails if the signature or the trusted keys cannot be read, or if `ssh-keygen` is missing.
 The file is read as a stream, so its size does not matter for the memory.
+
+The signature is in a file, in the URL of the file with `--url`, or at the end of the file itself with `--attached`.
+The latter suits a file which is sent alone, such as the model of `suspicious-command`.
+
+With `--if-required`, any file is accepted unless the device requires a signature for this purpose.
+So the same workflow can be used by all the devices.
 
 A file is signed with OpenSSH alone, for instance by the job which builds a package:
 
@@ -211,46 +214,46 @@ https://example.com/jq.deb#sshsig=U1NIU0lH...
 The script which publishes a file signs it, uploads it, and registers this URL in Cumulocity.
 A file uploaded from the user interface of Cumulocity has no signature.
 
-The setting `signature.required` lists the purposes for which a signature is needed.
+The setting `signature.required` lists the kinds of files for which a signature is needed.
 It is empty by default, and each device running an agent has its own.
 
 ```sh
-tedge config set signature.required software,config
+tedge config set signature.required software,config,firmware
 ```
 
 | Purpose | Verified by | When |
 |--|--|--|
-| `software` | the agent | after the download of a module, before its plugin is run |
-| `config` | the agent | after the download of a configuration, before its plugin is run |
+| `software` | the agent | after the download of a module, before its plugin installs it |
+| `config` | the agent | after the download of a configuration, and before its plugin is run |
+| `firmware` | the agent | after the `download` action of a `firmware_update` workflow |
+| `firmware` | `c8y-firmware-plugin` | before a child device is given the URL of the file, even if it was already downloaded |
 | any other one | a workflow or a plugin, which runs `tedge verify` | before the file is used |
 
-The agent refuses a file whose signature is missing or invalid, and the operation fails with this reason.
-A purpose the agent does not know is an error in `signature.required`, as nothing would be verified for it.
+A file whose signature is missing or invalid is removed, and the operation fails with this reason.
+Any other value is an error in `signature.required`, as nothing would be verified for it.
 
-For a configuration, the signature is read from `remoteUrl`.
+For a configuration and a firmware, the signature is read from `remoteUrl`.
 The agent of a child device downloads the file from the main device, whose URL has no signature.
 
 A software module without a URL is accepted, as the agent has no file to verify.
 Its plugin gets it from elsewhere, such as a package repository, and is the one which has to verify it.
+So is the file downloaded by the script of a workflow, instead of the `download` action.
 
 ### Where the code goes
 
-- A library crate holds what is common: reading `allowed_signers`, running `ssh-keygen`,
-  and checking that a security key was touched.
-- `tedge verify` and the agent use this library.
-- `tedge run tedge-operation-guard` is a new component of the multi-call binary, for the operation check.
-  It adds what a file does not need: the expiry, the single use, the roles and the approvals.
-  The check is the script `/usr/share/tedge/operation-checks/signature`, which runs this component.
+The crate `tedge_signature` holds what is common: reading `allowed_signers`, running `ssh-keygen`,
+and checking that a security key was touched.
+It is used by `tedge verify`, the agent and `c8y-firmware-plugin`.
+`ssh-keygen` is only needed on a device which verifies signatures.
 
-The operation check is not a subcommand of `tedge-shell-plugin`.
-This plugin is run by the agent, once a shell command has been accepted.
+`command-guard-signature` stays a separate plugin.
+It adds what a file does not need: the expiry, the single use, the roles and the approvals.
+It could become a component of the multi-call binary, as `tedge run tedge-operation-guard`.
+This component would not be a subcommand of `tedge-shell-plugin`,
+which is run by the agent once a shell command has been accepted.
 The check is run by the mapper, before that, and for all the operations including those of child devices.
 
-This adds 92 KB to a release build of `tedge` for aarch64, which takes 17 MB,
-as all the libraries it needs are already used.
-`ssh-keygen` is still needed on a device which verifies signatures.
-
-`suspicious-command` stays a separate plugin, see "Alternatives".
+`suspicious-command` stays a separate plugin too, see "Alternatives".
 
 ### What a signature does not tell
 
@@ -317,8 +320,11 @@ The comparison is worth repeating once there are enough commands from real devic
 ## Updating the model
 
 A new model is installed by hand, or sent as a configuration file.
-As it is not signed yet, an attacker who controls the tenant can send one which reports nothing,
-unless configuration updates have to be approved with command-guard.
+An attacker who controls the tenant could send one which reports nothing.
+So `suspicious-command` can be configured to only use a signed model, which it verifies with `tedge verify`.
+The signature is at the end of the file, as Cumulocity sends the model as a single file.
+Otherwise the built-in model is used, and an alarm is raised.
+
 The rest of this section is a plan.
 
 A model has to follow what is normal on the devices, but learning automatically has two risks.
@@ -326,7 +332,7 @@ An attacker who can send commands can teach the model that they are normal.
 And if the devices accept any model sent from Cumulocity,
 the attacker the model has to detect can replace it.
 
-The models will therefore not be trained on the devices, and each new model will be signed:
+The models will therefore not be trained on the devices, and each new model has to be signed:
 
 1. **Collect.** A device reports the commands it was asked to run, with their score.
    Secrets are removed first, and this is disabled by default.
@@ -338,8 +344,8 @@ The models will therefore not be trained on the devices, and each new model will
    which include the handwritten attacks.
 3. **Sign.** The job signs the model and its version, with a key which is not stored in Cumulocity.
 4. **Deploy.** Cumulocity sends the model as a configuration file, first to a few devices.
-   No approval will be needed for this file, as `suspicious-command` will verify its signature.
-   It will keep the current model if the signature is invalid or if the version is older.
+   `suspicious-command` verifies its signature.
+   It does not refuse an older signed model yet, which an attacker could send again.
 5. **Compare.** The new model first runs next to the current one, without raising alarms.
    It replaces it if it does not report many more commands.
 

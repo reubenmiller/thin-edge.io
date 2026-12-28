@@ -44,6 +44,9 @@ pub enum ConfigManagementError {
     #[error("Config plugin '{plugin_name}' error: {reason}")]
     PluginError { plugin_name: String, reason: String },
 
+    #[error("Refused the configuration: {0}")]
+    Untrusted(#[from] tedge_signature::SignatureError),
+
     #[error("Invalid operation step: {0}")]
     InvalidOperationStep(String),
 

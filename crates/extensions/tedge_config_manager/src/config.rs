@@ -9,6 +9,7 @@ use tedge_api::mqtt_topics::OperationType;
 use tedge_config::tedge_toml::ReadError;
 use tedge_mqtt_ext::Topic;
 use tedge_mqtt_ext::TopicFilter;
+use tedge_signature::RequiredSignatures;
 use tedge_utils::paths::ManagedDir;
 use tedge_utils::paths::ManagedFile;
 use tedge_utils::paths::TedgePaths;
@@ -35,6 +36,7 @@ pub struct ConfigManagerConfig {
     pub config_snapshot_enabled: bool,
     pub config_update_enabled: bool,
     pub sudo_enabled: bool,
+    pub required_signatures: RequiredSignatures,
 }
 
 pub struct ConfigManagerOptions {
@@ -48,6 +50,7 @@ pub struct ConfigManagerOptions {
     pub config_snapshot_enabled: bool,
     pub config_update_enabled: bool,
     pub plugin_dirs: Vec<Utf8PathBuf>,
+    pub required_signatures: RequiredSignatures,
 }
 
 impl ConfigManagerConfig {
@@ -92,6 +95,7 @@ impl ConfigManagerConfig {
             config_snapshot_enabled: cliopts.config_snapshot_enabled,
             config_update_enabled: cliopts.config_update_enabled,
             sudo_enabled: cliopts.is_sudo_enabled,
+            required_signatures: cliopts.required_signatures,
         })
     }
 }

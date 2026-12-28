@@ -1015,6 +1015,7 @@ dependencies = [
  "tedge_config",
  "tedge_downloader_ext",
  "tedge_mqtt_ext",
+ "tedge_signature",
  "tedge_test_utils",
  "tedge_utils",
  "thiserror 2.0.21",
@@ -3904,11 +3905,13 @@ dependencies = [
  "certificate",
  "csv",
  "download",
+ "mockito",
  "regex",
  "reqwest",
  "serde",
  "tedge_api",
  "tedge_config",
+ "tedge_signature",
  "tedge_test_utils",
  "tempfile",
  "test-case",
@@ -5466,6 +5469,7 @@ dependencies = [
  "tedge_flows",
  "tedge_mapper_config",
  "tedge_mqtt_bridge",
+ "tedge_signature",
  "tedge_supervisor",
  "tedge_system_services",
  "tedge_test_utils",
@@ -5527,6 +5531,7 @@ dependencies = [
  "tedge_log_manager",
  "tedge_mqtt_ext",
  "tedge_script_ext",
+ "tedge_signature",
  "tedge_supervisor",
  "tedge_test_utils",
  "tedge_uploader_ext",
@@ -5848,6 +5853,7 @@ dependencies = [
  "tedge_api",
  "tedge_config",
  "tedge_config_macros",
+ "tedge_signature",
  "tedge_test_utils",
  "tedge_utils",
  "tempfile",
@@ -5989,10 +5995,12 @@ dependencies = [
  "tedge_downloader_ext",
  "tedge_file_system_ext",
  "tedge_mqtt_ext",
+ "tedge_signature",
  "tedge_test_utils",
  "tedge_uploader_ext",
  "tedge_utils",
  "tempfile",
+ "test-case",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -6222,6 +6230,20 @@ dependencies = [
  "async-trait",
  "tedge_actors",
  "tokio",
+]
+
+[[package]]
+name = "tedge_signature"
+version = "2.1.1"
+dependencies = [
+ "base64 0.22.1",
+ "camino",
+ "tedge_test_utils",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

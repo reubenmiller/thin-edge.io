@@ -1,0 +1,22 @@
+operation = "firmware_update"
+
+[init]
+action = "proceed"
+on_success = "download"
+
+[download]
+action = "download"
+input.url = "${.payload.remoteUrl}"
+on_success = "install"
+on_error = "failed"
+
+[install]
+script = "cp ${.payload.downloadedPath} /tmp/installed"
+on_success = "successful"
+on_error = "failed"
+
+[successful]
+action = "cleanup"
+
+[failed]
+action = "cleanup"

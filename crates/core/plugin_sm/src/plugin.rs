@@ -20,6 +20,8 @@ use tedge_api::SoftwareModuleUpdate;
 use tedge_api::SoftwareType;
 use tedge_api::DEFAULT;
 use tedge_config::SudoCommandBuilder;
+use tedge_signature::Purpose;
+use tedge_signature::RequiredSignatures;
 use tokio::io::AsyncWriteExt;
 use tracing::error;
 use tracing::info;
@@ -91,6 +93,7 @@ pub trait Plugin {
 
     fn identity(&self) -> Option<&Identity>;
     fn cloud_root_certs(&self) -> &CloudHttpConfig;
+    fn required_signatures(&self) -> &RequiredSignatures;
 
     async fn apply_all(
         &self,
@@ -115,15 +118,16 @@ pub trait Plugin {
             };
             let module_url = module.url.clone();
             if let Some(url) = module_url {
-                match Self::download_from_url(
-                    module,
-                    &url,
-                    command_log.as_deref_mut(),
-                    download_path,
-                    self.identity(),
-                    self.cloud_root_certs().clone(),
-                )
-                .await
+                match self
+                    .download_from_url(
+                        module,
+                        &url,
+                        command_log.as_deref_mut(),
+                        download_path,
+                        self.identity(),
+                        self.cloud_root_certs().clone(),
+                    )
+                    .await
                 {
                     Err(prepare_error) => {
                         failed_updates.push(prepare_error);
@@ -178,15 +182,16 @@ pub trait Plugin {
         identity: Option<&Identity>,
         cloud_root_certs: CloudHttpConfig,
     ) -> Result<(), SoftwareError> {
-        let downloader = Self::download_from_url(
-            module,
-            url,
-            command_log.as_deref_mut(),
-            download_path,
-            identity,
-            cloud_root_certs,
-        )
-        .await?;
+        let downloader = self
+            .download_from_url(
+                module,
+                url,
+                command_log.as_deref_mut(),
+                download_path,
+                identity,
+                cloud_root_certs,
+            )
+            .await?;
         let result = self.install(module, command_log.as_deref_mut()).await;
         Self::cleanup_downloaded_artefacts(downloader, command_log).await?;
 
@@ -194,6 +199,7 @@ pub trait Plugin {
     }
 
     async fn download_from_url(
+        &self,
         module: &mut SoftwareModule,
         url: &DownloadInfo,
         mut command_log: Option<&mut CommandLog>,
@@ -232,6 +238,23 @@ pub trait Plugin {
             if let Some(ref mut logger) = command_log {
                 logger.write(format!("error: {}\n", err).as_bytes()).await?;
             }
+            return Err(err);
+        }
+
+        let signed = self
+            .required_signatures()
+            .check(&Purpose::SOFTWARE, downloader.filename(), &[url.url()])
+            .await;
+        if let Err(err) = signed {
+            let err = SoftwareError::Untrusted {
+                name: module.name.clone(),
+                reason: err.to_string(),
+            };
+            error!(target: "SM plugins", "{err}");
+            if let Some(ref mut logger) = command_log {
+                logger.write(format!("error: {err}\n").as_bytes()).await?;
+            }
+            Self::cleanup_downloaded_artefacts(downloader, command_log).await?;
             return Err(err);
         }
 
@@ -278,6 +301,7 @@ pub struct ExternalPluginCommand {
     identity: Option<Identity>,
     cloud_root_certs: CloudHttpConfig,
     pub tmp_dir: Arc<Utf8Path>,
+    required_signatures: RequiredSignatures,
 }
 
 impl ExternalPluginCommand {
@@ -303,6 +327,15 @@ impl ExternalPluginCommand {
             identity,
             cloud_root_certs,
             tmp_dir,
+            required_signatures: RequiredSignatures::default(),
+        }
+    }
+
+    /// Refuses the files which are not signed as required
+    pub fn with_required_signatures(self, required_signatures: RequiredSignatures) -> Self {
+        ExternalPluginCommand {
+            required_signatures,
+            ..self
         }
     }
 
@@ -592,6 +625,10 @@ impl Plugin for ExternalPluginCommand {
 
     fn cloud_root_certs(&self) -> &CloudHttpConfig {
         &self.cloud_root_certs
+    }
+
+    fn required_signatures(&self) -> &RequiredSignatures {
+        &self.required_signatures
     }
 }
 
