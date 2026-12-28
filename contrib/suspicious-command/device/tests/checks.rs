@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -61,6 +62,51 @@ fn falls_back_to_the_built_in_model_when_an_update_is_broken() {
     assert!(output.status.success());
     assert!(stderr(&output).contains("model_not_used"));
     assert!(!t.check(&command(REVERSE_SHELL)).status.success());
+}
+
+#[test]
+fn uses_a_signed_model_when_signatures_are_not_required() {
+    let t = Setup::new();
+    t.write("model.bin", &signed(model("test-2", 0.0)));
+    assert_eq!(t.model_version(), "test-2");
+}
+
+#[test]
+fn only_uses_a_model_accepted_by_tedge_when_signatures_are_required() {
+    let t = Setup::new();
+    let signed = signed(model("test-2", 0.0));
+    t.write("expected", &signed);
+    let tedge = t.program(
+        "tedge",
+        "[ \"$*\" = 'verify --purpose suspicious-command-model --attached -' ] || exit 2
+        cmp -s - \"$(dirname \"$0\")/expected\" && exit
+        printf 'Error: failed\\n\\nCaused by:\\n    The file is not signed\\n' >&2
+        exit 1",
+    );
+    t.configure(json!({"require_signed_model": true, "tedge": tedge}));
+
+    t.write("model.bin", &signed);
+    assert_eq!(t.model_version(), "test-2");
+
+    t.write("model.bin", &model("test-2", 0.0));
+    let output = t.check(&command(REVERSE_SHELL));
+    let alerts = stderr(&output);
+    assert!(
+        alerts.contains("model.bin': The file is not signed"),
+        "{alerts}"
+    );
+    assert!(alerts.contains("suspicious_command"), "{alerts}");
+    assert!(!alerts.contains(r#""model":"test-2""#), "{alerts}");
+}
+
+#[test]
+fn does_not_use_an_unverified_model_when_tedge_is_missing() {
+    let t = Setup::new();
+    t.configure(json!({"require_signed_model": true, "tedge": "/missing/tedge"}));
+    t.write("model.bin", &signed(model("test-2", 0.0)));
+    let output = t.check(&command("uptime"));
+    assert!(output.status.success());
+    assert!(stderr(&output).contains("Failed to run '/missing/tedge'"));
 }
 
 #[test]
@@ -198,6 +244,12 @@ fn model(version: &str, suspicious: f64) -> Vec<u8> {
 }
 
 /// The configuration of a device, which is the default one until a file is written
+/// Adds the text of a signature, whose value is not checked here
+fn signed(mut model: Vec<u8>) -> Vec<u8> {
+    model.extend(b"-----BEGIN SSH SIGNATURE-----\nU1NIU0lH\n-----END SSH SIGNATURE-----\n");
+    model
+}
+
 struct Setup {
     dir: PathBuf,
 }
@@ -217,6 +269,13 @@ impl Setup {
         let new = self.dir.join("new");
         std::fs::write(&new, content).unwrap();
         std::fs::rename(new, self.dir.join(name)).unwrap();
+    }
+
+    fn program(&self, name: &str, script: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
     fn model(&self) -> Value {

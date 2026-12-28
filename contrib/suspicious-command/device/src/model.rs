@@ -7,10 +7,19 @@ use regex::Captures;
 use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
+use std::io::Write;
 use std::path::Path;
+use std::process::Command;
+use std::process::Stdio;
 
 /// The model used on a device which has none of its own
 const BUILT_IN_MODEL: &[u8] = include_bytes!("../../model/model.bin");
+
+/// What a signed model has after its weights
+const SIGNATURE_START: &[u8] = b"-----BEGIN SSH SIGNATURE-----";
+
+/// What the signature of a model is made for, so the one of another file is not valid for it
+const PURPOSE: &str = "suspicious-command-model";
 
 #[derive(Deserialize)]
 struct Header {
@@ -110,13 +119,18 @@ impl Model {
     /// The model of a device, or the built-in one if there is none or if it cannot be used
     ///
     /// So a failed update of the model never stops the detection, but is told as a problem.
-    pub fn load(dir: &Path) -> (Self, Option<anyhow::Error>) {
+    ///
+    /// The model of the device has to be signed if a program is given to verify it.
+    pub fn load(dir: &Path, verifier: Option<&Path>) -> (Self, Option<anyhow::Error>) {
         let path = dir.join("model.bin");
         let own = read_if_exists(&path).and_then(|bytes| {
-            let bytes = bytes.as_deref();
-            bytes
-                .map(Self::parse)
-                .transpose()
+            let Some(bytes) = bytes else { return Ok(None) };
+            if let Some(tedge) = verifier {
+                verify(tedge, &bytes)
+                    .with_context(|| format!("Untrusted model '{}'", path.display()))?;
+            }
+            Self::parse(&bytes)
+                .map(Some)
                 .with_context(|| format!("Invalid model '{}'", path.display()))
         });
         let (own, mut problem) = match own {
@@ -153,11 +167,16 @@ impl Model {
         let (len, rest) = rest.split_first_chunk::<4>().context("Truncated header")?;
         let len = u32::from_le_bytes(*len) as usize;
         ensure!(rest.len() >= len, "Truncated header");
-        let (header, weights) = rest.split_at(len);
+        let (header, rest) = rest.split_at(len);
         let mut header: Header = serde_json::from_slice(header)?;
         ensure!(header.format == 3, "Unsupported format {}", header.format);
         ensure!(
-            header.buckets > 0 && weights.len() == header.buckets,
+            header.buckets > 0 && rest.len() >= header.buckets,
+            "Unexpected table size"
+        );
+        let (weights, signature) = rest.split_at(header.buckets);
+        ensure!(
+            signature.is_empty() || signature.starts_with(SIGNATURE_START),
             "Unexpected table size"
         );
         ensure!(
@@ -324,6 +343,33 @@ impl Model {
     fn bucket(&self, bytes: &[u8]) -> usize {
         crc32fast::hash(bytes) as usize % self.header.buckets
     }
+}
+
+/// Checks with `tedge verify` that a model ends with the signature of somebody trusted for it
+///
+/// The content is given on stdin, as the file might be replaced in the meantime.
+fn verify(tedge: &Path, model: &[u8]) -> anyhow::Result<()> {
+    let failed = || format!("Failed to run '{}'", tedge.display());
+    let mut child = Command::new(tedge)
+        .args(["verify", "--purpose", PURPOSE, "--attached", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(failed)?;
+    // Its exit status tells whether the whole model was read and verified
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(model);
+    }
+    let output = child.wait_with_output().with_context(failed)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.lines().rfind(|line| !line.trim().is_empty());
+    ensure!(
+        output.status.success(),
+        "{}",
+        reason.unwrap_or("not verified").trim()
+    );
+    Ok(())
 }
 
 fn read_if_exists(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {

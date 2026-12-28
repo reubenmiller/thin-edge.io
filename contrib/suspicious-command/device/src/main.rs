@@ -61,13 +61,29 @@ Usage: suspicious-command [--config DIR] [check|model|watch|evaluate|tune] [opti
 const TEDGE: &str = "/usr/bin/tedge";
 
 /// The settings of the check, in `config.json`
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
     /// The commands which are refused, and not only reported
     block: Block,
     /// The commands never reported, compared as a whole
     allow: Vec<String>,
+    /// Only use a new model if it is signed, which is verified by `tedge verify`
+    require_signed_model: bool,
+    /// The path of the program `tedge`
+    tedge: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            block: Block::default(),
+            allow: Vec::new(),
+            require_signed_model: false,
+            // Given with its path, so the answer does not depend on the PATH of the service
+            tedge: "/usr/bin/tedge".into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq)]
@@ -98,6 +114,10 @@ impl Config {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err).with_context(|| format!("Failed to read '{}'", path.display())),
         }
+    }
+
+    fn load_model(&self, dir: &Path) -> (Model, Option<anyhow::Error>) {
+        Model::load(dir, self.require_signed_model.then_some(&self.tedge))
     }
 }
 
@@ -182,15 +202,20 @@ fn run() -> anyhow::Result<ExitCode> {
 
 /// The model the offline tools were asked to use, and no other one
 fn load_model(config_dir: &Path) -> anyhow::Result<Model> {
-    match Model::load(config_dir) {
+    match Config::load(config_dir)?.load_model(config_dir) {
         (model, None) => Ok(model),
         (_, Some(problem)) => Err(problem),
     }
 }
 
 /// The model of the device, or the built-in one along with an alert if it cannot be used
-fn load_model_or_built_in(args: &Args, config_dir: &Path, raise_alarm: bool) -> Model {
-    let (model, problem) = Model::load(config_dir);
+fn load_model_or_built_in(
+    args: &Args,
+    config: &Config,
+    config_dir: &Path,
+    raise_alarm: bool,
+) -> Model {
+    let (model, problem) = config.load_model(config_dir);
     if let Some(problem) = problem {
         let version = &model.version;
         let text = format!("Suspicious commands are detected with model {version}: {problem:#}");
@@ -204,7 +229,8 @@ fn load_model_or_built_in(args: &Args, config_dir: &Path, raise_alarm: bool) -> 
 
 /// Detects the suspicious shell commands, and accepts all the other operations
 fn check(args: &Args, config_dir: &Path) -> anyhow::Result<ExitCode> {
-    let Config { block, allow } = Config::load(config_dir)?;
+    let config = Config::load(config_dir)?;
+    let block = config.block;
     let operation = Operation::read(std::io::stdin())?;
     if !operation.is_shell() {
         return Ok(ExitCode::SUCCESS);
@@ -221,10 +247,10 @@ fn check(args: &Args, config_dir: &Path) -> anyhow::Result<ExitCode> {
     let Some(command) = command_to_score(text) else {
         return Ok(ExitCode::SUCCESS);
     };
-    if allow.iter().any(|allowed| allowed == command) {
+    if config.allow.iter().any(|allowed| allowed == command) {
         return Ok(ExitCode::SUCCESS);
     }
-    let model = load_model_or_built_in(args, config_dir, true);
+    let model = load_model_or_built_in(args, &config, config_dir, true);
     let verdict = model.evaluate(command);
     if verdict.level > Level::Normal {
         report(
@@ -250,11 +276,12 @@ fn watch(args: &Args, config_dir: &Path) -> anyhow::Result<ExitCode> {
         other => bail!("Unknown format: {other}"),
     };
     let scope = (!args.has("--all")).then(|| args.get("--scope", "tedge-agent"));
+    let config = Config::load(config_dir)?;
     let mut watcher = Watcher {
         args,
         config_dir,
-        allow: Config::load(config_dir)?.allow,
-        model: load_model_or_built_in(args, config_dir, args.has("--publish")),
+        model: load_model_or_built_in(args, &config, config_dir, args.has("--publish")),
+        config,
         model_files: model_files(config_dir),
         processes: Processes::new(scope),
         recent: VecDeque::new(),
@@ -279,7 +306,7 @@ fn watch(args: &Args, config_dir: &Path) -> anyhow::Result<ExitCode> {
 struct Watcher<'a> {
     args: &'a Args,
     config_dir: &'a Path,
-    allow: Vec<String>,
+    config: Config,
     model: Model,
     model_files: ModelFiles,
     processes: Processes<'a>,
@@ -295,15 +322,19 @@ impl Watcher<'_> {
         let Some(command) = command_to_score(&text) else {
             return;
         };
-        if self.allow.iter().any(|allowed| allowed == command) {
+        if self.config.allow.iter().any(|allowed| allowed == command) {
             return;
         }
         // A new model is used without any restart
         let files = model_files(self.config_dir);
         if files != self.model_files {
             self.model_files = files;
-            self.model =
-                load_model_or_built_in(self.args, self.config_dir, self.args.has("--publish"));
+            self.model = load_model_or_built_in(
+                self.args,
+                &self.config,
+                self.config_dir,
+                self.args.has("--publish"),
+            );
         }
         let verdict = self.model.evaluate(command);
         if verdict.level == Level::Normal {

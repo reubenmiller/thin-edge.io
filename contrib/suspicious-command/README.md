@@ -68,6 +68,8 @@ The optional file `/etc/suspicious-command/config.json` changes the default sett
 |--|--|--|
 | `block` | `"never"` | The commands which are refused: `"never"`, `"high"` or `"suspicious"` |
 | `allow` | `[]` | The commands which are never reported, compared as a whole |
+| `require_signed_model` | `false` | Only use a new model if it is signed, see "Only accept signed models" |
+| `tedge` | `"/usr/bin/tedge"` | The program which verifies the signature of a model |
 
 A command whose text cannot be read raises an alarm, and is refused unless `block` is `"never"`.
 This is the case of a command received as SmartREST.
@@ -78,7 +80,7 @@ An invalid `config.json` refuses all the operations, as the check cannot tell wh
 | Event | Alarm | Meaning |
 |--|--|--|
 | `suspicious_command` | `suspicious_command_major` or `suspicious_command_critical` | A suspicious command was received |
-| `model_not_used` | `model_not_used_major` | The model of the device is invalid, so the built-in one is used |
+| `model_not_used` | `model_not_used_major` | The model of the device is invalid or not signed as required, so the built-in one is used |
 
 Both are raised on the main device.
 Use the events to know what happened, and how many times.
@@ -108,8 +110,37 @@ path = "/etc/suspicious-command/model.bin"
 type = "suspicious-command-model"
 ```
 
-The model is not signed yet, so an attacker controlling the tenant can then send one which reports nothing.
-With command-guard, this update needs an approval, as any other operation.
+An attacker controlling the tenant can then send a model which reports nothing.
+To prevent this, only accept signed models.
+
+### Only accept signed models
+
+This is optional, and needs a version of thin-edge.io with the command `tedge verify`.
+
+Sign the model with an SSH key, and add the signature to the end of the file:
+
+```sh
+ssh-keygen -Y sign -n tedge-suspicious-command-model -f ~/.ssh/id_ed25519 model.bin
+cat model.bin model.bin.sig > signed/model.bin
+```
+
+On the device, trust this key in `/etc/tedge-trust/allowed_signers`, a file which only root can modify:
+
+```text
+model-ci namespaces="tedge-suspicious-command-model" ssh-ed25519 AAAA...
+```
+
+Then add this to `/etc/suspicious-command/config.json`:
+
+```json
+{ "require_signed_model": true }
+```
+
+Another model is no longer used: the built-in one is used instead, and an alarm is raised.
+The built-in model needs no signature.
+
+- Do not let Cumulocity update `config.json` nor `thresholds.json`, which are not signed and can disable the detection.
+- An older signed model is still accepted. Each alert gives the version of the model which was used.
 
 ### Train a model
 
