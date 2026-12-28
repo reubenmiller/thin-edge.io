@@ -34,6 +34,13 @@ The following steps describes the thin-edge.io release process:
 
 5. Publish the [Github release](https://github.com/thin-edge/thin-edge.io/releases) from the previous step.
 
+6. Update the community projects (container bundle, demo container, Yocto layer, Homebrew, website, etc.)
+   and run the [community-testing](https://github.com/thin-edge/community-testing/actions/workflows/test.yaml) suite.
+   The [tedge-release](/.agents/skills/tedge-release/SKILL.md) agent skill automates this
+   (and optionally steps 1 to 5),
+   recording each step in a tracking issue.
+   The projects and how each one is updated are listed in [projects.md](/.agents/skills/tedge-release/projects.md).
+
 
 The above process can be visualized by the following git process:
 
