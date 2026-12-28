@@ -127,6 +127,137 @@ An approval covers the device and the operation as Cumulocity sends it,
 except for the fields which differ each time, such as `id` and `creationTime`.
 It is given by a signed shell command sent to the main device.
 
+## Verifying signatures with `tedge`
+
+This is a plan, and nothing of it is implemented.
+For now, signatures are only verified by `command-guard-signature`, which is installed separately.
+
+An approval covers the URL of a file, but not its content.
+An attacker who controls the tenant can thus replace a package after its approval.
+The code which verifies the signature of a command can also verify the one of a file.
+So this code moves into `tedge`, where it has two uses:
+
+- `tedge verify` tells whether a file was signed by somebody trusted for this kind of file.
+- The operation check named `signature` does what `command-guard-signature` does.
+
+Each answers the question "who approved this?".
+Neither tells whether a file or a command looks harmful, which is the role of the scoring.
+
+### The command
+
+```sh
+tedge verify --purpose software --signature jq.deb.sig jq.deb
+```
+
+| Result | Meaning |
+|--|--|
+| Exit code 0 | The signature is valid. The name of the signer is written on stdout. |
+| Exit code 1 | The file is refused, for the reason written on stderr |
+| Exit code 2 | The command line is invalid |
+
+The command fails if the signature or the trusted keys cannot be read, or if `ssh-keygen` is missing.
+The file is read as a stream, so its size does not matter for the memory.
+
+A file is signed with OpenSSH alone, for instance by the job which builds a package:
+
+```sh
+ssh-keygen -Y sign -n tedge-software -f ~/.ssh/id_ed25519 jq.deb
+```
+
+**The purpose is part of the signature**, as it gives the namespace of OpenSSH: `tedge-software` here.
+A signature made for a configuration file is therefore not valid for a package.
+A purpose is made of lowercase letters, digits and dashes, and a plugin can define its own.
+The namespace of the commands is `c8y-command`.
+It does not start with `tedge-`, so the signature of a file is never valid for a command, nor the other way round.
+
+### Trusted keys
+
+The trusted keys are in `/etc/tedge-trust/allowed_signers`, in the format of OpenSSH.
+Each line tells what a key can sign:
+
+```text
+package-ci namespaces="tedge-software" ssh-ed25519 AAAA...
+alice namespaces="tedge-config,c8y-command" ssh-ed25519 AAAA...
+```
+
+- A line without `namespaces` is an error, as OpenSSH would trust its key for everything.
+- The optional file `revoked_keys` of the same directory lists the revoked keys.
+- The directory belongs to root. It is not in `/etc/tedge`, which belongs to the user `tedge`.
+  Its path is not a setting, as this user can modify the settings.
+- A signature made with a security key is refused if the key was not touched, as for a command.
+
+A certificate is only valid for a time, and OpenSSH checks it when the file is verified, not when it was signed.
+The short-lived certificates which suit the commands would make a package unusable after a few hours.
+So files are signed with a listed key, or with a certificate valid for as long as the file is used.
+
+### Files of an operation
+
+An operation only gives the URL of a file, so the signature is added to this URL, after a `#`:
+
+```text
+https://example.com/jq.deb#sshsig=U1NIU0lH...
+```
+
+- This part of a URL is never sent to the server, so any server can be used, including Cumulocity.
+- The mapper already keeps it when it replaces the address of Cumulocity by the one of its local proxy.
+- An approval covers the whole URL.
+  It then also covers the content of the file, provided that the device requires a signature.
+- The signature has about 250 characters for an Ed25519 key.
+  It is encoded in base64url, as a `+` can be read as a space in a URL.
+
+The script which publishes a file signs it, uploads it, and registers this URL in Cumulocity.
+A file uploaded from the user interface of Cumulocity has no signature.
+
+The setting `signature.required` lists the purposes for which a signature is needed.
+It is empty by default, and each device running an agent has its own.
+
+```sh
+tedge config set signature.required software,config
+```
+
+| Purpose | Verified by | When |
+|--|--|--|
+| `software` | the agent | after the download of a module, before its plugin is run |
+| `config` | the agent | after the download of a configuration, before its plugin is run |
+| any other one | a workflow or a plugin, which runs `tedge verify` | before the file is used |
+
+The agent refuses a file whose signature is missing or invalid, and the operation fails with this reason.
+A purpose the agent does not know is an error in `signature.required`, as nothing would be verified for it.
+
+For a configuration, the signature is read from `remoteUrl`.
+The agent of a child device downloads the file from the main device, whose URL has no signature.
+
+A software module without a URL is accepted, as the agent has no file to verify.
+Its plugin gets it from elsewhere, such as a package repository, and is the one which has to verify it.
+
+### Where the code goes
+
+- A library crate holds what is common: reading `allowed_signers`, running `ssh-keygen`,
+  and checking that a security key was touched.
+- `tedge verify` and the agent use this library.
+- `tedge run tedge-operation-guard` is a new component of the multi-call binary, for the operation check.
+  It adds what a file does not need: the expiry, the single use, the roles and the approvals.
+  The check is the script `/usr/share/tedge/operation-checks/signature`, which runs this component.
+
+The operation check is not a subcommand of `tedge-shell-plugin`.
+This plugin is run by the agent, once a shell command has been accepted.
+The check is run by the mapper, before that, and for all the operations including those of child devices.
+
+This adds 92 KB to a release build of `tedge` for aarch64, which takes 17 MB,
+as all the libraries it needs are already used.
+`ssh-keygen` is still needed on a device which verifies signatures.
+
+`command-guard-score` stays a separate plugin, see "Alternatives".
+
+### What a signature does not tell
+
+- **Whether the file is the right one now.** The signature of a file never expires,
+  and holds neither its version nor a device.
+  An attacker can have an older version installed, or another signed package.
+  The operation itself still has to be accepted by a check.
+- **Whether an operation without a file is legitimate**, such as the removal of a package.
+- **Whether the file is harmless.** Its author is trusted for that.
+
 ## Using another model
 
 There are two ways, depending on how different the model is:
@@ -206,9 +337,17 @@ This would add a large dependency to run models which a check can run with the r
 
 ## Alternatives
 
-- **Everything built in.** The size is not a problem: the code of the prototype takes about 50 KB.
-  But signatures need a CA, roles and `ssh-keygen`,
-  and a model needs tuning for each fleet and changes more often than thin-edge.io.
+- **The scoring built in.** The size is not a problem:
+  it adds 98 KB of code and a model of 139 KB to a binary of 17 MB.
+  But a model needs tuning for each fleet, and changes more often than thin-edge.io.
+- **A generic command to find suspicious files.** The model only knows shell commands.
+  It reports the 37 JavaScript files of this repository, its 22 service files
+  and its 78 shell scripts, which are all harmless.
+  It does not report a flow leaking the data of the device, nor a `sudoers` file giving all the rights.
+- **A file with the signature next to each file**, such as `jq.deb.sig`.
+  A file stored in Cumulocity has a URL made of an id, so the URL of its signature cannot be derived from it.
+- **A digest in the URL, without any signature.** It would be enough along with an approval,
+  but each installation would need one. With a signature, a device can accept all the packages of a build job.
 - **A hook in the agent.** It would work for any cloud, but would miss remote access,
   and would have to be configured on each child device.
 - **Only a plugin**, which modifies the workflows. It has the drawbacks listed in the background.
