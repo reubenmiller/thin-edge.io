@@ -109,18 +109,23 @@ async fn from_root_references_resolve_against_the_root_config() {
 
     let cert = fed.read("mappers.test.device.cert_path").unwrap();
     assert_eq!(
-        cert.as_deref(),
-        Some("/etc/tedge/device-certs/tedge-certificate.pem")
+        cert.unwrap(),
+        absolute_path("/etc/tedge/device-certs/tedge-certificate.pem")
     );
 
     let key = fed.read("mappers.test.device.key_path").unwrap();
     assert_eq!(
-        key.as_deref(),
-        Some("/etc/tedge/device-certs/tedge-private-key.pem")
+        key.unwrap(),
+        absolute_path("/etc/tedge/device-certs/tedge-private-key.pem")
     );
 
     let root = fed.read("mappers.test.device.root_cert_path").unwrap();
-    assert_eq!(root.as_deref(), Some("/etc/ssl/certs"));
+    let expected = if cfg!(windows) {
+        r"/etc/tedge\ca-certificates"
+    } else {
+        "/etc/ssl/certs"
+    };
+    assert_eq!(root.as_deref(), Some(expected));
 }
 
 #[tokio::test]
@@ -730,6 +735,11 @@ async fn single_value_keys_are_replaced_by_add_and_cleared_only_by_removing_thei
     let dir = config_dir_with_mapper(mapper, "");
     let mut fed = load_without_env(&dir).await;
     let key = format!("mappers.{mapper}.{key}");
+    let [value, other_value] = [value, other_value].map(|value| match value.starts_with('/') {
+        true => absolute_path(value),
+        false => value.to_string(),
+    });
+    let (value, other_value) = (value.as_str(), other_value.as_str());
 
     fed.mutate(&key, Action::Add(other_value.into()))
         .await
@@ -1351,4 +1361,11 @@ fn config_root(dir: &TempTedgeDir) -> TedgePaths {
 
 fn managed_file(dir: &TempTedgeDir, path: &str) -> ManagedFile {
     config_root(dir).file(path).unwrap()
+}
+
+/// How an absolute path is read back: on Windows, with the current drive and backslashes
+fn absolute_path(path: &str) -> String {
+    path.parse::<crate::absolute_path::AbsolutePath>()
+        .unwrap()
+        .to_string()
 }

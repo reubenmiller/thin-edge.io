@@ -4,6 +4,7 @@
 use tedge_config_engine::*;
 
 use crate::absolute_path::AbsolutePath;
+use crate::absolute_path::DEFAULT_ROOT_CERT_PATH;
 use crate::auto_flag::AutoFlag;
 use crate::auto_log_upload::AutoLogUpload;
 use crate::c8y_auth_method::C8yAuthMethod;
@@ -34,7 +35,7 @@ tedge_config_engine_macro::define_config! {
         /// The value can be a directory path as well as the path of the certificate file.
         #[tedge_config(
             example = "/etc/tedge/c8y-trusted-root-certificates.pem",
-            default(value = "/etc/ssl/certs")
+            default(from_config_dir_variable = "DEFAULT_ROOT_CERT_PATH")
         )]
         root_cert_path: AbsolutePath,
 

@@ -61,7 +61,9 @@ async fn root_device_values_set_in_tedge_toml_read_the_same_as_tedge_config(
     let dir = TempTedgeDir::new();
     let (group, name) = key.rsplit_once('.').unwrap();
     dir.file("tedge.toml")
-        .with_raw_content(&format!("[{group}]\n{name} = {toml_value}\n"));
+        .with_raw_content(&with_absolute_paths(&format!(
+            "[{group}]\n{name} = {toml_value}\n"
+        )));
 
     let keys = [key.to_owned()];
     assert_eq!(read_ours(&dir, &keys).await, read_legacy(&dir, &keys).await);
@@ -222,7 +224,7 @@ async fn az_profile_keys_read_their_own_mapper_file() {
         .map(|key| {
             let key = key.replacen("az.", "az.profiles.eu.", 1);
             let value = fed.read(&format!("mappers.{key}")).ok().flatten();
-            (key, value)
+            (key, value.map(with_slashes))
         })
         .collect();
     let legacy_keys: Vec<_> = ours.keys().cloned().collect();
@@ -673,7 +675,7 @@ fn normalise(doc: &str) -> String {
 async fn read_ours(dir: &TempTedgeDir, keys: &[String]) -> BTreeMap<String, Option<String>> {
     let fed = federated_config(dir).await;
     keys.iter()
-        .map(|key| (key.clone(), fed.read(key).ok().flatten()))
+        .map(|key| (key.clone(), fed.read(key).ok().flatten().map(with_slashes)))
         .collect()
 }
 
@@ -682,7 +684,8 @@ async fn read_legacy(dir: &TempTedgeDir, keys: &[String]) -> BTreeMap<String, Op
     keys.iter()
         .map(|key| {
             let readable = ReadableKey::from_str(key).unwrap();
-            (key.clone(), config.read_string(&readable).ok())
+            let value = config.read_string(&readable).ok();
+            (key.clone(), value.map(with_slashes))
         })
         .collect()
 }
@@ -777,7 +780,7 @@ async fn read_cloud(dir: &TempTedgeDir, cloud: &str) -> BTreeMap<String, Option<
         .into_iter()
         .map(|key| {
             let value = fed.read(&format!("mappers.{key}")).ok().flatten();
-            (key, value)
+            (key, value.map(with_slashes))
         })
         .collect()
 }
@@ -788,6 +791,24 @@ fn config_dir_with_mapper(name: &str, mapper_toml: &str) -> TempTedgeDir {
     dir.dir("mappers")
         .dir(name)
         .file("mapper.toml")
-        .with_raw_content(mapper_toml);
+        .with_raw_content(&with_absolute_paths(mapper_toml));
     dir
+}
+
+/// Makes the paths of a TOML text absolute on Windows, where an absolute path starts with a drive
+fn with_absolute_paths(toml: &str) -> String {
+    if cfg!(windows) {
+        toml.replace("\"/", "\"C:/")
+    } else {
+        toml.to_string()
+    }
+}
+
+/// On Windows, tedge_config reads a path as it is written, and the facet engine with backslashes
+fn with_slashes(value: String) -> String {
+    if cfg!(windows) {
+        value.replace('\\', "/")
+    } else {
+        value
+    }
 }

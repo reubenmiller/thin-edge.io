@@ -28,6 +28,7 @@ pub mod mapper {
     use camino::Utf8PathBuf;
     use tedge_config_engine::*;
 
+    use crate::absolute_path::DEFAULT_ROOT_CERT_PATH;
     use crate::auth_method::AuthMethod;
     use crate::cloud_type::CloudType;
     use crate::seconds::SecondsOrHumanTime;
@@ -54,7 +55,7 @@ pub mod mapper {
                 key_path: Utf8PathBuf,
 
                 /// Path to the root certificate
-                #[tedge_config(default(value = "/etc/ssl/certs"))]
+                #[tedge_config(default(from_config_dir_variable = "DEFAULT_ROOT_CERT_PATH"))]
                 root_cert_path: Utf8PathBuf,
             },
 

@@ -60,6 +60,9 @@ pub enum FieldDefault {
     FromKey(String),
     FromOptionalKey(String),
     FromConfigDir(String),
+    /// As `FromConfigDir`, with a path given by a constant, e.g. one that depends on the platform.
+    /// An absolute path is used as is.
+    FromConfigDirVariable(syn::Ident),
     FromRoot(String),
     FromRootExplicit(String),
     FromKeyVia(FromKeyVia),
@@ -75,6 +78,7 @@ impl FieldDefault {
                 | Self::Variable(_)
                 | Self::Function(_)
                 | Self::FromConfigDir(_)
+                | Self::FromConfigDirVariable(_)
                 | Self::FromKey(_)
         )
     }
@@ -87,6 +91,7 @@ impl FieldDefault {
             Self::FromKey(_) => "from_key",
             Self::FromOptionalKey(_) => "from_optional_key",
             Self::FromConfigDir(_) => "from_config_dir",
+            Self::FromConfigDirVariable(_) => "from_config_dir_variable",
             Self::FromRoot(_) => "from_root",
             Self::FromRootExplicit(_) => "from_root_explicit",
             Self::FromKeyVia(_) => "from_key_via",
