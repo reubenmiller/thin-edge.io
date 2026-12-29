@@ -908,7 +908,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
         let (cert, key) = write_cert(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -926,7 +926,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         let ttd = TempTedgeDir::new();
         let (cert, key) = write_cert(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         let mut config = make_config(Some("mqtt.example.com:1883"));
         config.bridge.max_payload_size = MqttPayloadLimit(16384);
@@ -944,7 +944,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         let ttd = TempTedgeDir::new();
         let (cert, key) = write_cert(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -966,7 +966,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
         let (cert, key) = write_cert(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         let mut config = make_config(Some("mqtt.example.com:1883"));
         config.device = Some(DeviceConfig {
@@ -990,7 +990,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
         let (cert, key) = write_cert_no_cn(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         let mut config = make_config(Some("mqtt.example.com:1883"));
         config.device = Some(DeviceConfig {
@@ -1102,16 +1102,12 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-    )]
     async fn cert_path_from_mapper_toml_is_sourced_correctly() {
         let ttd = TempTedgeDir::new();
         let mapper_dir = ttd.path().join("mappers/tb");
         tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
         let (cert, key) = write_cert(ttd.path()).await;
-        let toml = format!("[device]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n");
+        let toml = format!("[device]\ncert_path = '{cert}'\nkey_path = '{key}'\n");
         tokio::fs::write(mapper_dir.join("mapper.toml"), &toml)
             .await
             .unwrap();
@@ -1166,7 +1162,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
         let (cert, key) = write_cert(ttd.path()).await;
         let tedge_config = TEdgeConfig::load_toml_str(&format!(
-            "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+            "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
         ));
         // No cert_path in mapper.toml
         let config = make_config(Some("mqtt.example.com:1883"));
@@ -1284,7 +1280,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             let ttd = TempTedgeDir::new();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -1298,15 +1294,11 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         }
 
         #[tokio::test]
-        #[cfg_attr(
-            windows,
-            ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-        )]
         async fn schema_key_cert_path_from_tedge_toml_fallback() {
             let ttd = TempTedgeDir::new();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             // mapper.toml has no cert_path → falls back to tedge.toml
             let config = make_config(Some("mqtt.example.com:1883"));
@@ -1403,10 +1395,6 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         }
 
         #[tokio::test]
-        #[cfg_attr(
-            windows,
-            ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-        )]
         async fn schema_key_shadows_raw_table_value() {
             let ttd = TempTedgeDir::new();
             let mapper_dir = ttd.path().join("mappers/tb");
@@ -1428,7 +1416,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             let sourced = effective.get("device.cert_path").unwrap_value();
             // get() returns the resolved absolute path (schema value), not the raw relative string
             assert!(
-                sourced.value.starts_with('/'),
+                Utf8Path::new(&sourced.value).is_absolute(),
                 "expected absolute path, got: {}",
                 sourced.value
             );
@@ -1494,10 +1482,6 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         use super::*;
 
         #[tokio::test]
-        #[cfg_attr(
-            windows,
-            ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-        )]
         async fn absolute_cert_path_in_mapper_toml() {
             let ttd = TempTedgeDir::new();
             let mapper_dir = ttd.path().join("mappers/tb");
@@ -1505,7 +1489,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             let (cert, key) = write_cert(&mapper_dir).await;
             tokio::fs::write(
                 mapper_dir.join("mapper.toml"),
-                format!("[device]\ncert_path = \"{cert}\"\nkey_path = \"{key}\"\n"),
+                format!("[device]\ncert_path = '{cert}'\nkey_path = '{key}'\n"),
             )
             .await
             .unwrap();
@@ -1552,7 +1536,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             let ttd = TempTedgeDir::new();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -1567,15 +1551,11 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
         }
 
         #[tokio::test]
-        #[cfg_attr(
-            windows,
-            ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-        )]
         async fn device_id_inferred_from_cert_cn() {
             let ttd = TempTedgeDir::new();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -1635,7 +1615,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             let config = make_config(Some("mqtt.example.com:1883"));
 
@@ -1686,7 +1666,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
             let ttd = TempTedgeDir::new();
             let (cert, key) = write_cert(ttd.path()).await;
             let tedge_config = TEdgeConfig::load_toml_str(&format!(
-                "device.cert_path = \"{cert}\"\ndevice.key_path = \"{key}\"\n"
+                "device.cert_path = '{cert}'\ndevice.key_path = '{key}'\n"
             ));
             let config = make_config(Some("mqtt.example.com:1883"));
             let overlay: toml::Table = "[device]\nid = \"overlay-id\"\n".parse().unwrap();

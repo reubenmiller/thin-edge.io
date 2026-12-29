@@ -374,10 +374,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-    )]
     async fn parses_valid_toml() {
         let ttd = TempTedgeDir::new();
         let mapper_dir = ttd.path().join("mappers/thingsboard");
@@ -385,7 +381,8 @@ mod tests {
 
         tokio::fs::write(
             mapper_dir.join("mapper.toml"),
-            r#"
+            with_absolute_paths(
+                r#"
 url = "mqtt.thingsboard.io:8883"
 
 [device]
@@ -395,6 +392,7 @@ key_path = "/etc/tedge/device-certs/tedge-private-key.pem"
 [bridge]
 topic_prefix = "tb"
 "#,
+            ),
         )
         .await
         .unwrap();
@@ -408,7 +406,9 @@ topic_prefix = "tb"
         let device = config.device.unwrap();
         assert_eq!(
             device.cert_path.unwrap(),
-            Utf8PathBuf::from("/etc/tedge/device-certs/tedge-certificate.pem")
+            Utf8PathBuf::from(with_absolute_paths(
+                "/etc/tedge/device-certs/tedge-certificate.pem"
+            ))
         );
 
         // Template table should contain bridge section too
@@ -453,10 +453,6 @@ url = "mqtt.example.com"
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "test uses Linux-style absolute paths that resolve differently on Windows"
-    )]
     async fn parses_full_schema() {
         let ttd = TempTedgeDir::new();
         let mapper_dir = ttd.path().join("mappers/full");
@@ -464,7 +460,8 @@ url = "mqtt.example.com"
 
         tokio::fs::write(
             mapper_dir.join("mapper.toml"),
-            r#"
+            with_absolute_paths(
+                r#"
 url = "mqtt.example.com:8883"
 auth_method = "certificate"
 credentials_path = "/etc/tedge/mappers/full/credentials.toml"
@@ -479,6 +476,7 @@ root_cert_path = "/etc/ssl/certs"
 clean_session = true
 keepalive_interval = "60s"
 "#,
+            ),
         )
         .await
         .unwrap();
@@ -487,7 +485,7 @@ keepalive_interval = "60s"
         assert_eq!(config.auth_method, AuthMethodConfig::Certificate);
         assert_eq!(
             config.credentials_path.as_deref().map(|p| p.as_str()),
-            Some("/etc/tedge/mappers/full/credentials.toml")
+            Some(with_absolute_paths("/etc/tedge/mappers/full/credentials.toml").as_str())
         );
         let device = config.device.unwrap();
         assert_eq!(device.id.as_deref(), Some("my-device-id"));
@@ -643,14 +641,13 @@ credentials_path = "/etc/tedge/mappers/pw/creds.toml"
         }
 
         #[tokio::test]
-        #[cfg_attr(windows, ignore = "absolute path handling differs on Windows")]
         async fn absolute_cert_path_is_unchanged() {
             let ttd = TempTedgeDir::new();
             let mapper_dir = ttd.path().join("mappers/thingsboard");
             tokio::fs::create_dir_all(&mapper_dir).await.unwrap();
             tokio::fs::write(
                 mapper_dir.join("mapper.toml"),
-                "[device]\ncert_path = \"/etc/tedge/device-certs/tedge-certificate.pem\"\nkey_path = \"/etc/tedge/device-certs/tedge-private-key.pem\"\n",
+                with_absolute_paths("[device]\ncert_path = \"/etc/tedge/device-certs/tedge-certificate.pem\"\nkey_path = \"/etc/tedge/device-certs/tedge-private-key.pem\"\n"),
             )
             .await
             .unwrap();
@@ -659,7 +656,9 @@ credentials_path = "/etc/tedge/mappers/pw/creds.toml"
             let device = config.device.unwrap();
             assert_eq!(
                 device.cert_path.unwrap(),
-                Utf8PathBuf::from("/etc/tedge/device-certs/tedge-certificate.pem"),
+                Utf8PathBuf::from(with_absolute_paths(
+                    "/etc/tedge/device-certs/tedge-certificate.pem"
+                )),
                 "Absolute cert_path should be returned unchanged"
             );
         }
@@ -722,6 +721,15 @@ credentials_path = "/etc/tedge/mappers/pw/creds.toml"
                 config.credentials_path.unwrap(),
                 mapper_dir.join("credentials.toml")
             );
+        }
+    }
+
+    /// Makes the `/etc` paths of a text absolute on Windows, where an absolute path starts with a drive
+    fn with_absolute_paths(text: &str) -> String {
+        if cfg!(windows) {
+            text.replace("/etc/", "C:/etc/")
+        } else {
+            text.to_string()
         }
     }
 }

@@ -727,10 +727,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "path assertions use Linux-style paths that compare differently on Windows"
-    )]
     async fn old_toml_can_be_read_in_its_entirety() {
         let toml = r#"[device]
 key_path = "/tedge/device-key.pem"
@@ -863,10 +859,6 @@ type = "a-service-type""#;
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "path assertions use Linux-style paths that compare differently on Windows"
-    )]
     async fn environment_variables_are_read_with_migrated_mapper_config() {
         let (ttd, t) = create_temp_tedge_config("").unwrap();
         ttd.dir("mappers")
@@ -884,7 +876,10 @@ type = "a-service-type""#;
             "example.com",
             "Verify that c8y/mapper.toml file has actually been read"
         );
-        assert_eq!(c8y_config.root_cert_path.to_string(), "/root/cert/path");
+        assert_eq!(
+            c8y_config.root_cert_path,
+            "/root/cert/path".parse().unwrap()
+        );
     }
 
     #[tokio::test]

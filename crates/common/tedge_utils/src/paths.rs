@@ -664,28 +664,22 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "/etc/tedge is not recognised as absolute on Windows (no drive letter)"
-    )]
     fn accepts_absolute_paths_under_the_root() {
-        let root = TedgePaths::from_root_with_defaults("/etc/tedge", "tedge", "tedge");
+        let ttd = TempTedgeDir::new();
+        let root = TedgePaths::from_root_with_defaults(ttd.path(), "tedge", "tedge");
 
-        let dir = root.dir("/etc/tedge/operations/c8y").unwrap();
-        assert_eq!(dir.path(), Utf8Path::new("/etc/tedge/operations/c8y"));
+        let dir_path = ttd.path().join("operations/c8y");
+        assert_eq!(root.dir(&dir_path).unwrap().path(), dir_path);
 
-        let file = root.file("/etc/tedge/system.toml").unwrap();
-        assert_eq!(file.path(), Utf8Path::new("/etc/tedge/system.toml"));
+        let file_path = ttd.path().join("system.toml");
+        assert_eq!(root.file(&file_path).unwrap().path(), file_path);
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "/etc/tedge is not recognised as absolute on Windows (no drive letter)"
-    )]
     fn rejects_absolute_paths_outside_the_root() {
-        let root = TedgePaths::from_root_with_defaults("/etc/tedge", "tedge", "tedge");
-        let err = root.dir("/etc").unwrap_err();
+        let ttd = TempTedgeDir::new();
+        let root = TedgePaths::from_root_with_defaults(ttd.path(), "tedge", "tedge");
+        let err = root.dir(ttd.path().parent().unwrap()).unwrap_err();
         assert!(matches!(err, PathsError::PathOutsideRoot { .. }));
     }
 

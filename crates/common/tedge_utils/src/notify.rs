@@ -190,12 +190,16 @@ mod tests {
     ///
     /// This function listens for events from `NotifyStream`, and upon receiving one, if it's present in the `inputs`
     /// hashmap, it will take it out. It will keep doing this until there are no more inputs, at which point it will
-    /// return.
+    /// return. It panics if some of the inputs are not received in time.
     async fn assert_rx_stream(
         mut inputs: HashMap<String, Vec<FsEvent>>,
         fs_notify: &mut NotifyStream,
     ) {
-        while let Some((path, flag)) = fs_notify.rx.recv().await {
+        while !inputs.is_empty() {
+            let (path, flag) = tokio::time::timeout(Duration::from_secs(5), fs_notify.rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("Missing events: {inputs:?}"))
+                .expect("the stream sends events until it is dropped");
             let file_name = String::from(path.file_name().unwrap().to_str().unwrap());
 
             let Some(values) = inputs.get_mut(&file_name) else {
@@ -212,19 +216,10 @@ mod tests {
             if values.is_empty() {
                 inputs.remove(&file_name);
             }
-
-            if inputs.is_empty() {
-                break;
-            }
         }
     }
 
     #[cfg_attr(target_os = "macos", ignore)]
-    #[cfg_attr(
-        windows,
-        ignore = "ReadDirectoryChangesW emits different event sequences than inotify; \
-                  assert_rx_stream has no timeout and hangs indefinitely on Windows"
-    )]
     #[tokio::test]
     async fn test_multiple_known_files_watched() {
         let ttd = Arc::new(TempTedgeDir::new());
@@ -251,10 +246,6 @@ mod tests {
     }
 
     #[cfg_attr(target_os = "macos", ignore)]
-    #[cfg_attr(
-        windows,
-        ignore = "ReadDirectoryChangesW emits different event sequences than inotify"
-    )]
     #[tokio::test]
     async fn it_works() {
         let ttd = Arc::new(TempTedgeDir::new());
@@ -289,11 +280,6 @@ mod tests {
     }
 
     #[cfg_attr(target_os = "macos", ignore)]
-    #[cfg_attr(
-        windows,
-        ignore = "ReadDirectoryChangesW emits different event sequences than inotify; \
-                  assert_rx_stream has no timeout and hangs indefinitely on Windows"
-    )]
     #[tokio::test]
     async fn test_multiple_unknown_files_watched() {
         let ttd = Arc::new(TempTedgeDir::new());
@@ -323,11 +309,6 @@ mod tests {
     }
 
     #[cfg_attr(target_os = "macos", ignore)]
-    #[cfg_attr(
-        windows,
-        ignore = "ReadDirectoryChangesW emits different event sequences than inotify; \
-                  assert_rx_stream has no timeout and hangs indefinitely on Windows"
-    )]
     #[tokio::test]
     async fn test_multiple_directories_watched() {
         let ttd_a = Arc::new(TempTedgeDir::new());
@@ -378,11 +359,6 @@ mod tests {
     // well, so that the consumers can only subscribe to single type of event and properly respond every time a file
     // they're watching changes.
     #[cfg_attr(target_os = "macos", ignore)]
-    #[cfg_attr(
-        windows,
-        ignore = "ReadDirectoryChangesW emits different event sequences than inotify; \
-                  assert_rx_stream has no timeout and hangs indefinitely on Windows"
-    )]
     #[tokio::test]
     async fn modify_emitted_for_move_copy_create_delete() {
         // Arrange
