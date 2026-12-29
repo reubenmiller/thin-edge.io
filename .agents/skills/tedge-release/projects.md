@@ -18,7 +18,7 @@ never into the thin-edge.io checkout.
      and the `TEDGE_TAG` default in `justfile`.
      Open a PR titled `feat: update to tedge $VERSION`
      (previous example: thin-edge/tedge-container-bundle#111).
-  2. Wait for the PR checks; merge once green (ask first).
+  2. Wait for the PR checks; merge once green (see "Merging the rollout's own PRs" in `SKILL.md`).
   3. Release: on an up-to-date `main`, run `just release`
      (pushes a date-based tag such as `20261208.1015`, which triggers the `Publish` workflow).
 - Done when: the `Publish` run for the new tag succeeded.
@@ -75,12 +75,24 @@ never into the thin-edge.io checkout.
 
 - Repo: https://github.com/thin-edge/meta-tedge (default branch `scarthgap`)
 - Release: `gh workflow run -R thin-edge/meta-tedge check_updates.yaml`.
-  It dispatches the `update` workflow on each Yocto branch (`scarthgap`, `wrynose`, ...).
+  It dispatches the `update` workflow on each Yocto branch listed in its matrix
+  (currently `scarthgap` and `wrynose`; other branches such as `kirkstone` are not updated).
   It also runs nightly at 03:00 UTC, so it may already be done.
-  Each `update` run opens (or refreshes) a PR from `updater-<branch>` into `<branch>`,
-  titled like `chore(scarthgap): Update version/s $VERSION`.
-  These PRs need a maintainer to merge them (ask first).
-- Done when: every branch has `meta-tedge/recipes-tedge/tedge/tedge_$VERSION.bb`
+  Each `update` run opens (or refreshes) a PR from `updater-<branch>` into `<branch>`.
+  Find it by its branch, because the title does not contain the version:
+  `gh pr list -R thin-edge/meta-tedge --head updater-<branch> --state open`.
+  The same PR also carries routine lock file updates,
+  so check that it adds `tedge_$VERSION.bb` before treating it as the version bump.
+- Merge, for each PR:
+  1. Comment `/test` on the PR (needs write permission).
+     This builds the images for the commit that is the PR's head at that moment.
+     The checks that run without it do not build anything.
+  2. Wait until the PR's head commit has the commit status `build` with state `success`
+     (`gh api repos/thin-edge/meta-tedge/commits/<head sha>/status --jq '.statuses[] | select(.context == "build") | .state'`).
+     No output means that the build was not started for that commit.
+     If the updater has pushed a new commit since, comment `/test` again.
+  3. Merge it (see "Merging the rollout's own PRs" in `SKILL.md`).
+- Done when: every branch in the matrix has `meta-tedge/recipes-tedge/tedge/tedge_$VERSION.bb`
   (`gh api "repos/thin-edge/meta-tedge/contents/meta-tedge/recipes-tedge/tedge/tedge_$VERSION.bb?ref=<branch>"`),
   i.e. the `updater-<branch>` PR for every branch is merged
   (link each one; previous examples: thin-edge/meta-tedge#519, thin-edge/meta-tedge#520).

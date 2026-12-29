@@ -29,6 +29,11 @@ The process has four phases:
 - `--only` / `--skip`: limit phase 2 to some projects (names as headed in `projects.md`).
   Phase 3 still runs unless `--skip community-testing`.
 - `--issue N`: resume using an existing tracking issue.
+  The version comes from the issue title, not from the latest published release,
+  which is still the previous version while phase 1 is running.
+  If the title still says `X.Y.Z (pending)`, read it from the bump PR (see Phase 1).
+  Phase 1 resumes if the issue has a "Core release" section with unchecked items,
+  whether or not `--release` is given.
 
 If no arguments are given, ask whether the thin-edge.io release itself still needs to be triggered.
 
@@ -105,9 +110,13 @@ a failure needing a human, a PR waiting for review, or the final summary.
 
 ## Phase 1: core release (optional)
 
-Follows [`docs/internal/RELEASE.md`](../../../docs/internal/RELEASE.md). Run only with `--release`.
+Follows [`docs/internal/RELEASE.md`](../../../docs/internal/RELEASE.md).
+Run only with `--release`, or when resuming an issue whose "Core release" items are not all ticked.
 
-1. **Trigger**: `gh workflow run -R thin-edge/thin-edge.io release.yml -f bump=<bump>`.
+1. **Trigger**: skip this step if the issue already has "Release workflow triggered" ticked,
+   because a second run would open another version bump.
+   Otherwise run `gh workflow run -R thin-edge/thin-edge.io release.yml -f bump=<bump>`
+   and tick the item straight away.
    Watch the run; when it succeeds, find the PR it opened
    (`gh pr list -R thin-edge/thin-edge.io --search "<bump> version bump in:title" --state open`).
    Read `Cargo.toml`'s `workspace.package.version` on the PR branch to get `VERSION`;
@@ -167,6 +176,9 @@ merge each one as soon as its required checks pass, without waiting for a review
   then wait for the PR state to leave `OPEN`.
 - Other repos (e.g. thin-edge.io-website, which has no branch protection):
   background `gh pr checks <n> --watch`, then `gh pr merge <n> --merge`.
+- meta-tedge: its builds only start when a maintainer comments `/test`,
+  so passing checks alone do not mean that the PR was built.
+  Follow the steps in `projects.md`, then `gh pr merge <n> --merge`.
 - Never merge a PR whose checks failed; record the failure in the issue and leave it for a human.
 - Do not turn on repository settings (such as allow auto-merge) to make this easier.
 
