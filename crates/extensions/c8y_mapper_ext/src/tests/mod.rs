@@ -15,6 +15,7 @@ use crate::actor::IdUploadResult;
 use crate::availability::AvailabilityBuilder;
 use crate::config::BridgeConfig;
 use crate::operations::OperationHandler;
+use crate::supported_operations::device_dir::dir_name_from_xid;
 use crate::Capabilities;
 use c8y_api::json_c8y::C8yEventResponse;
 use c8y_api::json_c8y::InternalIdResponse;
@@ -101,7 +102,7 @@ fn create_thin_edge_operations(ttd: &TempTedgeDir, ops: Vec<&str>) {
 fn create_thin_edge_child_operations(ttd: &TempTedgeDir, child_id: &str, ops: Vec<&str>) {
     let p1 = ttd.dir("operations");
     let tedge_ops_dir = p1.dir("c8y");
-    let child_ops_dir = tedge_ops_dir.dir(child_id);
+    let child_ops_dir = tedge_ops_dir.dir(&dir_name_from_xid(child_id));
     for op in ops {
         child_ops_dir.file(op);
     }

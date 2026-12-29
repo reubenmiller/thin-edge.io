@@ -165,7 +165,32 @@ pub fn add_certs_from_directory(
 
 fn new_root_store(cert_path: &Path) -> Result<RootCertStore, CertificateError> {
     let mut root_store = RootCertStore::empty();
+
+    // On Windows the system CA bundle is in the OS certificate store, not a
+    // PEM file on disk.  Always load it so that:
+    //   - the default /etc/ssl/certs path (which doesn't exist on Windows) is
+    //     gracefully skipped, and
+    //   - corporate/IT-managed CAs added via Group Policy are trusted.
+    // Any explicitly configured file path is loaded in addition to the OS store.
+    #[cfg(windows)]
+    {
+        let native = rustls_native_certs::load_native_certs();
+        for e in &native.errors {
+            tracing::debug!("Skipping Windows certificate store entry: {e}");
+        }
+        for cert in native.certs {
+            if let Err(e) = root_store.add(cert) {
+                tracing::debug!("Skipping invalid Windows certificate store entry: {e}");
+            }
+        }
+        if cert_path.exists() {
+            rec_add_root_cert(&mut root_store, cert_path);
+        }
+    }
+
+    #[cfg(not(windows))]
     rec_add_root_cert(&mut root_store, cert_path);
+
     Ok(root_store)
 }
 
@@ -287,7 +312,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert!(root_certs.is_empty());
+        assert_eq!(root_certs.len(), system_certificates_count());
     }
 
     #[test]
@@ -309,7 +334,7 @@ mod tests {
         .unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert_eq!(root_certs.len(), 3);
+        assert_eq!(root_certs.len(), system_certificates_count() + 3);
     }
 
     #[test]
@@ -332,7 +357,7 @@ mod tests {
         .unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert_eq!(root_certs.len(), 3);
+        assert_eq!(root_certs.len(), system_certificates_count() + 3);
     }
 
     /// `tedge connect` relies on this to rule out an unpaired key when a handshake fails later, so
@@ -364,6 +389,12 @@ mod tests {
 
         create_tls_config(&cert_path, &key_path, &cert_path)
             .expect("a certificate and the key it was issued for can be used");
+    }
+
+    /// Counts the certificates that are trusted whatever the files on disk:
+    /// those of the certificate store on Windows, none elsewhere
+    fn system_certificates_count() -> usize {
+        new_root_store(Path::new("does-not-exist")).unwrap().len()
     }
 
     /// Writes a fresh self-signed certificate and its private key, returning their paths

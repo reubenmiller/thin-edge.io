@@ -11,12 +11,16 @@ repository = { workspace = true }
 
 [dependencies]
 async-trait = { workspace = true }
-nix = { workspace = true }
 shell-words = { workspace = true }
 tedge_actors = { workspace = true }
+tedge_utils = { workspace = true }
 tokio = { workspace = true, default_features = false, features = ["process"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true }
+
 [dev-dependencies]
+tedge_test_utils = { workspace = true }
 tokio = { workspace = true, default_features = false, features = [
     "macros",
     "rt-multi-thread",

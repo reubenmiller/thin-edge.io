@@ -2,6 +2,16 @@ use camino::Utf8PathBuf;
 use std::fmt;
 use std::str::FromStr;
 
+/// Where the trusted root certificates are by default, relative to the configuration directory
+///
+/// Windows has no directory of root certificates: they are in its certificate store, which is always trusted.
+/// The default is then a directory of thin-edge.io, where more certificates can be added.
+pub(crate) const DEFAULT_ROOT_CERT_PATH: &str = if cfg!(windows) {
+    "ca-certificates"
+} else {
+    "/etc/ssl/certs"
+};
+
 /// A path made absolute against the current directory and cleaned of `.` and
 /// `..` components
 #[derive(Clone, Debug, PartialEq, Eq, facet::Facet)]

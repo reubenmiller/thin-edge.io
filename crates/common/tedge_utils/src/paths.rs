@@ -631,19 +631,29 @@ pub fn ok_if_not_found(err: std::io::Error) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use nix::unistd::Uid;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tedge_test_utils::fs::TempTedgeDir;
 
     fn current_owner() -> Owner {
-        Owner::user_group(
-            tedge_test_utils::user::current_username(),
-            tedge_test_utils::user::current_groupname(),
-        )
+        #[cfg(unix)]
+        {
+            Owner::user_group(
+                tedge_test_utils::user::current_username(),
+                tedge_test_utils::user::current_groupname(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            // Ownership management is a no-op on Windows
+            Owner::user_group("", "")
+        }
     }
 
     fn root_group() -> &'static str {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         {
             "root"
         }
@@ -655,19 +665,21 @@ mod tests {
 
     #[test]
     fn accepts_absolute_paths_under_the_root() {
-        let root = TedgePaths::from_root_with_defaults("/etc/tedge", "tedge", "tedge");
+        let ttd = TempTedgeDir::new();
+        let root = TedgePaths::from_root_with_defaults(ttd.path(), "tedge", "tedge");
 
-        let dir = root.dir("/etc/tedge/operations/c8y").unwrap();
-        assert_eq!(dir.path(), Utf8Path::new("/etc/tedge/operations/c8y"));
+        let dir_path = ttd.path().join("operations/c8y");
+        assert_eq!(root.dir(&dir_path).unwrap().path(), dir_path);
 
-        let file = root.file("/etc/tedge/system.toml").unwrap();
-        assert_eq!(file.path(), Utf8Path::new("/etc/tedge/system.toml"));
+        let file_path = ttd.path().join("system.toml");
+        assert_eq!(root.file(&file_path).unwrap().path(), file_path);
     }
 
     #[test]
     fn rejects_absolute_paths_outside_the_root() {
-        let root = TedgePaths::from_root_with_defaults("/etc/tedge", "tedge", "tedge");
-        let err = root.dir("/etc").unwrap_err();
+        let ttd = TempTedgeDir::new();
+        let root = TedgePaths::from_root_with_defaults(ttd.path(), "tedge", "tedge");
+        let err = root.dir(ttd.path().parent().unwrap()).unwrap_err();
         assert!(matches!(err, PathsError::PathOutsideRoot { .. }));
     }
 
@@ -686,6 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix mode bits not applicable on Windows")]
     async fn ensure_creates_missing_managed_directories_with_default_mode() {
         let ttd = TempTedgeDir::new();
         let root = ttd.path();
@@ -702,10 +715,12 @@ mod tests {
 
         assert!(root.join("operations").is_dir());
         assert!(root.join("operations/c8y").is_dir());
+        #[cfg(unix)]
         assert_eq!(mode_bits(root.join("operations/c8y")).await, 0o755);
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix mode bits not applicable on Windows")]
     async fn group_writable_sets_group_write_bit() {
         let ttd = TempTedgeDir::new();
         let root = ttd.path();
@@ -721,6 +736,7 @@ mod tests {
             .await
             .unwrap();
 
+        #[cfg(unix)]
         assert_eq!(mode_bits(root.join("operations")).await, 0o775);
     }
 
@@ -747,6 +763,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix mode bits not applicable on Windows")]
     async fn respect_existing_leaves_existing_directory_mode_unchanged() {
         let ttd = TempTedgeDir::new();
         let existing = ttd.dir("operations");
@@ -767,6 +784,7 @@ mod tests {
             .await
             .unwrap();
 
+        #[cfg(unix)]
         assert_eq!(mode_bits(existing.path()).await, 0o700);
     }
 
@@ -853,6 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix mode bits not applicable on Windows")]
     async fn file_create_if_missing_sets_mode() {
         let ttd = TempTedgeDir::new();
         let root = ttd.path();
@@ -866,6 +885,7 @@ mod tests {
             .await
             .unwrap();
 
+        #[cfg(unix)]
         assert_eq!(mode_bits(root.join("system.toml")).await, 0o644);
     }
 
@@ -888,6 +908,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix user lookup not available on Windows")]
     async fn file_create_if_missing_with_wrong_user() {
         let ttd = TempTedgeDir::new();
         let owner = current_owner();
@@ -905,6 +926,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(unix), ignore = "Unix user lookup not available on Windows")]
     async fn ensure_with_wrong_user() {
         let ttd = TempTedgeDir::new();
         let owner = current_owner();
@@ -922,7 +944,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "Unix uid/ownership checks not applicable on Windows"
+    )]
     async fn ensure_reports_the_failing_ancestor_path() {
+        #[cfg(unix)]
         if Uid::current().is_root() {
             return;
         }
@@ -946,6 +973,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Ownership is not managed on Windows")]
     async fn ensure_creates_directories_above_the_root_but_does_not_take_ownership() {
         let ttd = TempTedgeDir::new();
         let root = ttd.path().join("missing-parent").join("managed-root");
@@ -998,6 +1026,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn subdirectories_lists_directories_and_symlinks_to_them_but_not_files() {
         let ttd = TempTedgeDir::new();
         let mappers = ttd.dir("mappers");
@@ -1034,6 +1063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn replace_atomic_preserves_symlink_following_behavior() {
         let ttd = TempTedgeDir::new();
         let root = ttd.path();
@@ -1042,7 +1072,10 @@ mod tests {
             .file("c8y-bridge.conf")
             .with_raw_content("before");
         let link = root.join("bridge-link.conf");
+        #[cfg(unix)]
         std::os::unix::fs::symlink(bridge_conf.path(), &link).unwrap();
+        #[cfg(not(unix))]
+        std::os::windows::fs::symlink_file(bridge_conf.path(), &link).unwrap();
 
         let owner = current_owner();
         let config_root =
@@ -1199,7 +1232,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(unix),
+        ignore = "Unix uid/ownership checks not applicable on Windows"
+    )]
     async fn template_persistence_can_warn_and_ignore_owner_or_mode_errors() {
+        #[cfg(unix)]
         if Uid::current().is_root() {
             return;
         }
@@ -1289,6 +1327,7 @@ mod tests {
         assert_eq!(c8y.owner(), &Owner::user_group("mosquitto", "mosquitto"));
     }
 
+    #[cfg(unix)]
     async fn mode_bits(path: impl AsRef<std::path::Path>) -> u32 {
         tokio::fs::metadata(path.as_ref())
             .await

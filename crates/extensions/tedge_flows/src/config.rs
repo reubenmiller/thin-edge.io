@@ -21,6 +21,8 @@ use std::fmt::Debug;
 use std::time::Duration;
 use tedge_mqtt_ext::Topic;
 use tedge_mqtt_ext::TopicFilter;
+use tedge_utils::plugins::join_command_line;
+use tedge_utils::plugins::split_command_line;
 use tokio::fs::read_to_string;
 use tracing::error;
 use tracing::info;
@@ -535,7 +537,7 @@ where
 }
 
 fn resolve_process_command(command: String, flow_dir: &Utf8Path) -> String {
-    let Ok(split) = shell_words::split(&command) else {
+    let Ok(split) = split_command_line(&command) else {
         return command;
     };
     let Some((process, args)) = split.split_first() else {
@@ -546,7 +548,7 @@ fn resolve_process_command(command: String, flow_dir: &Utf8Path) -> String {
             let resolved = path_clean::clean(flow_dir.join(process))
                 .to_string_lossy()
                 .into_owned();
-            shell_words::join(std::iter::once(resolved).chain(args.iter().cloned()))
+            join_command_line(std::iter::once(resolved).chain(args.iter().cloned()))
         }
         _ => command,
     }
@@ -1032,8 +1034,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             compiled.input,
             vec![FlowInput::PollCommand {
-                topic: "/flows/sub/monitor.sh".into(),
-                command: "/flows/sub/monitor.sh".into(),
+                topic: native_path("/flows/sub/monitor.sh"),
+                command: native_path("/flows/sub/monitor.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows/sub"),
             }]
@@ -1060,8 +1062,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             compiled.input,
             vec![FlowInput::PollCommand {
-                topic: "/flows/test.sh".into(),
-                command: "/flows/test.sh".into(),
+                topic: native_path("/flows/test.sh"),
+                command: native_path("/flows/test.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
@@ -1083,8 +1085,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             input,
             vec![FlowInput::StreamCommand {
-                topic: "/flows/monitor.sh".into(),
-                command: "/flows/monitor.sh".into(),
+                topic: native_path("/flows/monitor.sh"),
+                command: native_path("/flows/monitor.sh"),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
         )
@@ -1106,8 +1108,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             input,
             vec![FlowInput::PollCommand {
-                topic: "/flows/test.sh".into(),
-                command: "/flows/test.sh".into(),
+                topic: native_path("/flows/test.sh"),
+                command: native_path("/flows/test.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
@@ -1130,8 +1132,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             input,
             vec![FlowInput::PollCommand {
-                topic: "/flows/test.sh foo /../bar".into(),
-                command: "/flows/test.sh foo /../bar".into(),
+                topic: native_path("/flows/test.sh foo /../bar"),
+                command: native_path("/flows/test.sh foo /../bar"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
@@ -1202,8 +1204,8 @@ topic = "te/device/main///e/"
         assert_eq!(
             input,
             vec![FlowInput::PollCommand {
-                topic: "/test.sh".into(),
-                command: "/test.sh".into(),
+                topic: native_path("/test.sh"),
+                command: native_path("/test.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
@@ -1252,7 +1254,7 @@ topic = "te/device/main///e/"
             input,
             vec![FlowInput::PollCommand {
                 topic: "my/custom/topic".into(),
-                command: "/flows/test.sh".into(),
+                command: native_path("/flows/test.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
@@ -1283,13 +1285,13 @@ topic = "te/device/main///e/"
             vec![
                 FlowInput::PollCommand {
                     topic: "first".into(),
-                    command: "/flows/first.sh".into(),
+                    command: native_path("/flows/first.sh"),
                     interval: Duration::from_secs(1),
                     cwd: Utf8PathBuf::from("/flows"),
                 },
                 FlowInput::PollCommand {
                     topic: "second".into(),
-                    command: "/flows/second.sh".into(),
+                    command: native_path("/flows/second.sh"),
                     interval: Duration::from_secs(2),
                     cwd: Utf8PathBuf::from("/flows"),
                 },
@@ -1330,7 +1332,7 @@ topic = "te/device/main///e/"
                 },
                 FlowInput::PollCommand {
                     topic: "collect".into(),
-                    command: "/flows/collect.sh".into(),
+                    command: native_path("/flows/collect.sh"),
                     interval: Duration::from_secs(1),
                     cwd: Utf8PathBuf::from("/flows"),
                 },
@@ -1392,10 +1394,16 @@ topic = "te/device/main///e/"
             input,
             vec![FlowInput::PollCommand {
                 topic: "collect".into(),
-                command: "/flows/collect.sh".into(),
+                command: native_path("/flows/collect.sh"),
                 interval: Duration::from_secs(1),
                 cwd: Utf8PathBuf::from("/flows"),
             }]
         )
+    }
+
+    /// The given command, with the path separators of the platform in its first word
+    fn native_path(command: &str) -> String {
+        let (path, args) = command.split_at(command.find(' ').unwrap_or(command.len()));
+        format!("{}{args}", path.replace('/', std::path::MAIN_SEPARATOR_STR))
     }
 }

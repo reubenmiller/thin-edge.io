@@ -66,7 +66,7 @@ fn test_get_command_existing_file() {
 path = "{}"
 type = "test.conf"
 "#,
-        test_config_file.path()
+        test_config_file.path().as_str().replace('\\', "/")
     );
     ttd.dir("plugins")
         .file("tedge-configuration-plugin.toml")
@@ -102,7 +102,7 @@ fn test_set_command() {
 path = "{}"
 type = "dest.conf"
 "#,
-        dest_file.path()
+        dest_file.path().as_str().replace('\\', "/")
     );
     ttd.dir("plugins")
         .file("tedge-configuration-plugin.toml")
@@ -131,19 +131,32 @@ fn test_set_command_executes_service_restart_command() {
     let witness_file = ttd.file("restart-witness.txt");
 
     // system.toml for restart command
+    let (no_op, restart) = if cfg!(windows) {
+        (
+            "['cmd', '/c', 'exit 0']",
+            format!(
+                "['cmd', '/c', 'echo', '{{}}', '>>', '{}']",
+                witness_file.path()
+            ),
+        )
+    } else {
+        (
+            "['true']",
+            format!("['sh', '-c', 'echo $0 >> {}', '{{}}']", witness_file.path()),
+        )
+    };
     let system_toml_content = format!(
         r#"
 [init]
 name = "dummy"
-is_available = ["true"]
-restart = ["sh", "-c", "echo $0 >> {}", "{{}}"]
-start = ["true"]
-stop =  ["true"]
-enable =  ["true"]
-disable =  ["true"]
-is_active = ["true"]
-"#,
-        witness_file.path()
+is_available = {no_op}
+restart = {restart}
+start = {no_op}
+stop = {no_op}
+enable = {no_op}
+disable = {no_op}
+is_active = {no_op}
+"#
     );
     ttd.file("system.toml")
         .with_raw_content(&system_toml_content);
@@ -158,7 +171,7 @@ path = "{}"
 type = "test.conf"
 service = "dummy-service"
 "###,
-        dest_file.path()
+        dest_file.path().as_str().replace('\\', "/")
     );
     ttd.dir("plugins")
         .file("tedge-configuration-plugin.toml")
@@ -203,7 +216,7 @@ path = "{}"
 type = "tedge.conf"
 service = "tedge-agent"
 "###,
-        dest_file.path()
+        dest_file.path().as_str().replace('\\', "/")
     );
     ttd.dir("plugins")
         .file("tedge-configuration-plugin.toml")
@@ -257,7 +270,7 @@ fn test_verify_command_does_not_probe_the_tedge_agent_service() {
     let config_content = format!(
         r###"
 [[files]]
-path = "{}"
+path = '{}'
 type = "tedge.conf"
 service = "tedge-agent"
 "###,

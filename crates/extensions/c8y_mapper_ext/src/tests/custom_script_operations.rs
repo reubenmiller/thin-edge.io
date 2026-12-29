@@ -97,6 +97,7 @@ EOF
 "
 )]
 #[tokio::test]
+#[cfg_attr(windows, ignore = "uses Unix shell scripts, SIGTERM and SIGKILL")]
 async fn custom_operation_runs_its_script(
     #[case] timeouts: Option<(i64, i64)>,
     #[case] script: &str,
@@ -111,6 +112,7 @@ async fn custom_operation_runs_its_script(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "uses a Unix shell script and setsid")]
 async fn custom_operation_fails_when_its_command_output_stays_open_after_kill() {
     let (_mapper, mut mqtt) = run_smartrest_command(
         Some((1, 1)),
@@ -131,6 +133,7 @@ async fn custom_operation_fails_when_its_command_output_stays_open_after_kill() 
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "uses a Unix shell script and setsid")]
 async fn json_custom_operation_fails_by_id_when_its_command_output_stays_open_after_kill() {
     let dir = TempTedgeDir::new();
     create_operation_whose_output_outlives_it(&dir, r#"on_fragment = "c8y_Command""#);
@@ -157,6 +160,7 @@ async fn json_custom_operation_fails_by_id_when_its_command_output_stays_open_af
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "uses a Unix shell script and setsid")]
 async fn custom_operation_skipping_status_updates_is_not_failed_when_its_command_output_stays_open_after_kill(
 ) {
     let dir = TempTedgeDir::new();
@@ -261,6 +265,7 @@ async fn json_custom_operation_receives_cloud_profile_env() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "uses printf to produce escape sequences")]
 async fn custom_operation_csv_result_is_reported_without_escape_sequences() {
     let (_mapper, mut mqtt) = send_c8y_command(
         r#"[exec]

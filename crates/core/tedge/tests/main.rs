@@ -116,10 +116,11 @@ mod tests {
         remove_cmd.assert().success();
 
         // which can no more be displayed
+        // "No such file" (Linux) / "cannot find the file" (Windows) — check os error 2
         show_cmd
             .assert()
             .failure()
-            .stderr(predicate::str::contains("No such file"));
+            .stderr(predicate::str::contains("os error 2"));
 
         // The remove command also removed the device id from the config
         get_device_id_cmd
@@ -236,6 +237,11 @@ mod tests {
 
         let cert_path = temp_path(&temp_dir, "device-certs/tedge-certificate.pem");
         let key_path = temp_path(&temp_dir, "device-certs/tedge-private-key.pem");
+        let root_cert_path = if cfg!(windows) {
+            temp_path(&temp_dir, "ca-certificates")
+        } else {
+            "/etc/ssl/certs".to_string()
+        };
 
         let mut get_device_id_cmd = tedge_command_with_test_home([
             "--config-dir",
@@ -302,7 +308,7 @@ mod tests {
         get_c8y_root_cert_path_cmd
             .assert()
             .success()
-            .stdout(predicate::str::contains("/etc/ssl/cert"));
+            .stdout(predicate::str::contains(root_cert_path));
 
         Ok(())
     }
@@ -628,6 +634,7 @@ mod tests {
     }
 
     fn temp_path(dir: &tempfile::TempDir, filename: &str) -> String {
+        let filename = filename.replace('/', std::path::MAIN_SEPARATOR_STR);
         String::from(dir.path().join(filename).to_str().unwrap())
     }
 
@@ -649,6 +656,10 @@ mod tests {
     #[test_case("bash")]
     #[test_case("zsh")]
     #[test_case("fish")]
+    #[cfg_attr(
+        windows,
+        ignore = "bash/zsh/fish shell completions not applicable on Windows"
+    )]
     fn completions_produces_no_stderr_even_with_unknown_config_key(
         shell: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -915,7 +926,7 @@ mod mapper_config_tests {
         setup_mapper(&temp_dir, "c8y", "");
         std::fs::write(
             temp_dir.path().join("tedge.toml"),
-            tedge_toml.replace("{config_dir}", config_dir),
+            tedge_toml.replace("{config_dir}", &with_slashes(config_dir)),
         )?;
         std::fs::create_dir(temp_dir.path().join("device-certs"))?;
         tedge_command([
@@ -1040,6 +1051,10 @@ mod mapper_config_tests {
         let temp_dir = tempfile::tempdir()?;
         let config_dir = temp_dir.path().to_str().unwrap();
         setup_mapper(&temp_dir, "thingsboard", "");
+        let expected_path = temp_dir
+            .path()
+            .join("device-certs")
+            .join("tedge-certificate.pem");
 
         tedge_command([
             "--config-dir",
@@ -1050,9 +1065,7 @@ mod mapper_config_tests {
         ])?
         .assert()
         .success()
-        .stdout(predicate::str::contains(format!(
-            "{config_dir}/device-certs/tedge-certificate.pem"
-        )));
+        .stdout(predicate::str::contains(expected_path.to_str().unwrap()));
 
         Ok(())
     }
@@ -1586,7 +1599,16 @@ mod mapper_config_tests {
         let lines: Vec<_> = stderr.lines().collect();
         let count = expected.lines().count();
         let last_lines = lines[lines.len().saturating_sub(count)..].join("\n");
-        assert_eq!(last_lines, expected);
+        assert_eq!(with_slashes(&last_lines), with_slashes(expected));
+    }
+
+    /// Replaces the path separators of Windows, which are mixed in the messages: `C:\config/mappers`
+    fn with_slashes(text: &str) -> String {
+        if cfg!(windows) {
+            text.replace('\\', "/")
+        } else {
+            text.to_string()
+        }
     }
 
     fn setup_mapper(temp_dir: &tempfile::TempDir, name: &str, toml_content: &str) {

@@ -7,7 +7,7 @@ fn it_rejects_invalid_thin_edge_json() -> anyhow::Result<()> {
     let mut had_missing_test_fixtures = false;
 
     for fixture in fixtures("tests/fixtures/invalid")?.iter() {
-        let input = std::fs::read_to_string(fixture.path())?;
+        let input = read_with_unix_line_endings(fixture.path())?;
         println!("Fixture: {:?}", fixture.path());
 
         let res: anyhow::Result<_> = {
@@ -20,7 +20,7 @@ fn it_rejects_invalid_thin_edge_json() -> anyhow::Result<()> {
         let err_msg = res.unwrap_err().to_string();
 
         if let Ok(expected_error) =
-            std::fs::read_to_string(fixture.path().with_extension("expected_error"))
+            read_with_unix_line_endings(fixture.path().with_extension("expected_error"))
         {
             assert_eq!(expected_error, err_msg);
         } else {
@@ -76,4 +76,9 @@ fn fixtures(subdir: &str) -> anyhow::Result<Vec<DirEntry>> {
 
 fn is_fixture(e: &DirEntry) -> bool {
     matches!((e.file_type().is_file(), e.path().extension()), (true, Some(ext)) if ext == "json")
+}
+
+/// Git may check out the fixtures with CRLF line endings on Windows
+fn read_with_unix_line_endings(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(path)?.replace("\r\n", "\n"))
 }

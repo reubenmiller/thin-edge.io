@@ -4,7 +4,6 @@ use crate::WatchRequest;
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use std::collections::HashMap;
-use std::os::unix::prelude::ExitStatusExt;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use tedge_actors::Actor;
@@ -185,9 +184,11 @@ impl Watcher {
 }
 
 fn spawn(command: &str, cwd: &Utf8Path) -> Result<Child, WatchError> {
-    let args = shell_words::split(command).map_err(|err| WatchError::InvalidCommand {
-        command: command.to_string(),
-        error: err.to_string(),
+    let args = tedge_utils::plugins::split_command_line(command).map_err(|err| {
+        WatchError::InvalidCommand {
+            command: command.to_string(),
+            error: err.to_string(),
+        }
     })?;
     if args.is_empty() {
         return Err(WatchError::InvalidCommand {
@@ -195,7 +196,7 @@ fn spawn(command: &str, cwd: &Utf8Path) -> Result<Child, WatchError> {
             error: "Empty command".to_string(),
         });
     }
-    let child = Command::new(&args[0])
+    let child = Command::from(tedge_utils::plugins::script_command(&args[0]))
         .args(&args[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -220,7 +221,17 @@ fn check_status(command: &str, status: ExitStatus) -> Result<(), WatchError> {
             }),
             None => Err(WatchError::CommandKilled {
                 command: command.to_string(),
-                signal: status.signal().unwrap_or_default(),
+                signal: {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::prelude::ExitStatusExt;
+                        status.signal().unwrap_or_default()
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        0
+                    }
+                },
             }),
         }
     }
@@ -236,4 +247,34 @@ pub async fn command_output(command: &str, cwd: &Utf8Path) -> Result<String, Wat
         })?;
     let () = check_status(command, output.status)?;
     Ok(String::from_utf8_lossy(output.stdout.as_slice()).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tedge_test_utils::fs::TempTedgeDir;
+
+    #[tokio::test]
+    async fn a_script_is_run_with_its_arguments_in_the_given_directory() {
+        let ttd = TempTedgeDir::new();
+        let command = if cfg!(windows) {
+            ttd.file("greet.ps1")
+                .with_raw_content("param($name) Write-Output \"hello $name\"");
+            format!("{} world", ttd.path().join("greet.ps1"))
+        } else {
+            ttd.file("greet.sh").with_raw_content("echo \"hello $1\"");
+            "sh ./greet.sh world".to_string()
+        };
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            command_output(&command, ttd.path()),
+        )
+        .await
+        .expect("the script completes")
+        .unwrap();
+
+        assert_eq!(output.trim(), "hello world");
+    }
 }

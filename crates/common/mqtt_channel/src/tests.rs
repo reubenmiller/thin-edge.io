@@ -501,10 +501,9 @@ async fn test_max_packet_size_validation() -> Result<(), anyhow::Error> {
         MaybeMessage::Next(message(topic, "aa")),
         next_message(&mut con.received).await
     );
-    assert_eq!(
-        MaybeMessage::Next(message(topic, "aaa")),
-        next_message(&mut con.received).await
-    );
+    // The oversized message closes the connection, which is reopened after a pause as long as `TIMEOUT`
+    let next = tokio::time::timeout(5 * TIMEOUT, con.received.next()).await;
+    assert_eq!(Ok(Some(message(topic, "aaa"))), next);
 
     Ok(())
 }

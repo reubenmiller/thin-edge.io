@@ -87,6 +87,13 @@ fn default_spec(default: &FieldDefault, ty: &syn::Type) -> TokenStream {
                     .into_owned(),
             )
         },
+        FieldDefault::FromConfigDirVariable(path) => quote! {
+            DefaultSpec::Value(
+                config_dir.join(#path)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        },
         FieldDefault::FromRoot(root_key) => quote! { DefaultSpec::FromRoot(#root_key) },
         FieldDefault::FromRootExplicit(root_key) => {
             quote! { DefaultSpec::FromRootExplicit(#root_key) }

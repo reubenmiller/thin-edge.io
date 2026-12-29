@@ -447,15 +447,24 @@ async fn downloader_error_shows_certificate_required_error_when_appropriate() {
     let req_cert = reqwest::Certificate::from_der(&cert).unwrap();
     let url = DownloadInfo::new(&format!("http://localhost:{port}"));
 
+    let target_dir_path = TempDir::new().unwrap();
     let downloader = Downloader::new(
-        Utf8PathBuf::from("/tmp/should-never-exist"),
+        tempdir_utf8_path(&target_dir_path).join("should-never-exist"),
         None,
         CloudHttpConfig::new(Arc::from(vec![req_cert]), None),
     );
     let err = downloader.download(&url).await.unwrap_err();
     let err = anyhow::Error::new(err);
 
-    assert!(dbg!(format!("{err:#}")).contains("received fatal alert: CertificateRequired"));
+    let message = format!("{err:#}");
+    // Windows may discard the alert when the server closes the connection just after sending it,
+    // and then reports WSAECONNABORTED (10053) or WSAECONNRESET (10054)
+    let is_closed_on_windows =
+        cfg!(windows) && (message.contains("os error 10053") || message.contains("os error 10054"));
+    assert!(
+        message.contains("received fatal alert: CertificateRequired") || is_closed_on_windows,
+        "{message}"
+    );
 }
 
 #[tokio::test]

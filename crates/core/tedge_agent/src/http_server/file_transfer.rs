@@ -186,7 +186,10 @@ mod tests {
     use http_body_util::BodyExt as _;
     use hyper::Method;
     use hyper::StatusCode;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
     use tedge_test_utils::fs::TempTedgeDir;
     use tedge_utils::paths::TedgePaths;
     use test_case::test_case;
@@ -220,6 +223,20 @@ mod tests {
 
         let body = response.into_body().collect().await.unwrap().to_bytes();
 
+        assert_eq!(std::str::from_utf8(&body).unwrap(), "some content");
+    }
+
+    #[tokio::test]
+    async fn file_names_can_contain_characters_invalid_on_windows() {
+        // e.g. the log type of a log_upload command
+        let path = "device/log_upload/robot_log::robotlog-1234";
+        let (_ttd, mut app) = app();
+
+        let response = upload_file(&mut app, path, "some content").await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = download_file(&mut app, path).await;
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(std::str::from_utf8(&body).unwrap(), "some content");
     }
 
@@ -303,6 +320,7 @@ mod tests {
     // read, overwrite or delete files outside of it.
     #[test_matrix([Method::GET, Method::PUT, Method::DELETE])]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn access_is_denied_if_request_resolves_through_a_symlinked_directory(method: Method) {
         let (ttd, mut app) = app();
         let outside = ttd.dir("outside");
@@ -328,6 +346,7 @@ mod tests {
     // Same as above, but where the final component is itself the symlink
     #[test_matrix([Method::GET, Method::PUT], ["escape-file", "escape-dir"])]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn access_is_denied_if_the_target_itself_is_an_escaping_symlink(
         method: Method,
         link: &str,
@@ -344,6 +363,7 @@ mod tests {
     // An upload must not follow a dangling symlink and create a file outside the directory
     #[test_matrix([Method::GET, Method::PUT])]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn access_is_denied_if_the_target_is_a_dangling_escaping_symlink(method: Method) {
         let (ttd, mut app) = app();
         let links = EscapingLinks::new(&ttd);
@@ -357,6 +377,7 @@ mod tests {
     // A symlink loop is an invalid path, not an internal error
     #[test_matrix([Method::GET, Method::PUT])]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn access_is_denied_if_the_target_is_a_symlink_loop(method: Method) {
         let (ttd, mut app) = app();
         let _links = EscapingLinks::new(&ttd);
@@ -373,6 +394,7 @@ mod tests {
     #[test_case("dangling")]
     #[test_case("loop")]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn deleting_an_escaping_symlink_removes_only_the_link(link: &str) {
         let (ttd, mut app) = app();
         let links = EscapingLinks::new(&ttd);
@@ -395,6 +417,7 @@ mod tests {
     // that a downloaded config file can be served over this API. Containment must not
     // break `config_update`.
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn a_symlink_into_the_cache_directory_can_still_be_downloaded() {
         let (ttd, mut app) = app();
         link_cached_file(&ttd);
@@ -408,6 +431,7 @@ mod tests {
 
     // A client may delete the `config_update` symlink once it has downloaded the file
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn deleting_a_symlink_into_the_cache_directory_keeps_the_cached_file() {
         let (ttd, mut app) = app();
         let cached_file = link_cached_file(&ttd);
@@ -428,6 +452,7 @@ mod tests {
     #[test_case(Method::PUT, "cache-link/d3b07384d113edec49eaa6238ad5ff00")]
     #[test_case(Method::DELETE, "cache-link/d3b07384d113edec49eaa6238ad5ff00")]
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn files_in_the_cache_directory_cannot_be_modified(method: Method, path: &str) {
         let (ttd, mut app) = app();
         let cached_file = link_cached_file(&ttd);
@@ -451,6 +476,7 @@ mod tests {
     // If only the request path were resolved, every request would be rejected
     // whenever the data directory is reached through a symlink.
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Symlinks on Windows require elevated privileges")]
     async fn files_can_be_transferred_when_the_data_dir_is_behind_a_symlink() {
         let ttd = TempTedgeDir::new();
         let real_root = ttd.dir("real");

@@ -10,6 +10,9 @@
     ignore = "the expected output matches the errors of Rust 1.100 and later"
 )]
 #[test]
+// The compiler diagnostics do not depend on the platform; they are checked on Linux,
+// where the build of the test cases is cached
+#[cfg(not(windows))]
 fn compile_fail() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/compile_fail/*.rs");

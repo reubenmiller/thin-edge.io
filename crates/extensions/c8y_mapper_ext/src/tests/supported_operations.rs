@@ -135,7 +135,7 @@ async fn mapper_dynamically_updates_supported_operations_for_child_device() {
     fs.send(FsWatchEvent::FileCreated(
         ttd.dir("operations")
             .dir("c8y")
-            .dir("test-device:device:child1")
+            .dir(&dir_name_from_xid("test-device:device:child1"))
             .file("c8y_ChildTestOp3")
             .std_path()
             .to_path_buf(),
@@ -364,7 +364,9 @@ async fn mapper_converts_config_cmd_to_supported_op_and_types_for_child_device()
     // Validate if the supported operation file is created
     assert!(ttd
         .path()
-        .join("operations/c8y/test-device:device:child1/c8y_UploadConfigFile")
+        .join("operations/c8y")
+        .join(dir_name_from_xid("test-device:device:child1").as_ref())
+        .join("c8y_UploadConfigFile")
         .exists());
 
     // Sending an updated list of config types
@@ -412,7 +414,9 @@ async fn mapper_converts_config_cmd_to_supported_op_and_types_for_child_device()
     // Validate if the supported operation file is created
     assert!(ttd
         .path()
-        .join("operations/c8y/test-device:device:child1/c8y_DownloadConfigFile")
+        .join("operations/c8y")
+        .join(dir_name_from_xid("test-device:device:child1").as_ref())
+        .join("c8y_DownloadConfigFile")
         .exists());
 
     // Sending an updated list of config types
@@ -435,23 +439,26 @@ async fn mapper_converts_config_cmd_to_supported_op_and_types_for_child_device()
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "relies on Unix SIGUSR1 signal handling")]
 async fn mapper_publishes_all_supported_operations_on_signal() {
     let ttd = TempTedgeDir::new();
     ttd.dir("operations").dir("c8y").file("c8y_Restart");
     ttd.dir("operations")
         .dir("c8y")
-        .dir("test-device:device:child01");
+        .dir(&dir_name_from_xid("test-device:device:child01"));
     ttd.dir("operations")
         .dir("c8y")
-        .dir("test-device:device:child02")
+        .dir(&dir_name_from_xid("test-device:device:child02"))
         .file("c8y_Restart");
     ttd.dir("operations")
         .dir("c8y")
-        .dir("test-device:device:child02")
+        .dir(&dir_name_from_xid("test-device:device:child02"))
         .file("c8y_UploadConfigFile");
     ttd.dir("operations")
         .dir("c8y")
-        .dir("test-device:device:main:service:collectd")
+        .dir(&dir_name_from_xid(
+            "test-device:device:main:service:collectd",
+        ))
         .file("c8y_ServiceCommand");
 
     let config = test_mapper_config(&ttd);
