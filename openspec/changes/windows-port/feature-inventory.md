@@ -48,16 +48,17 @@ Effort: **S** up to a day, **M** a few days, **L** a week or more.
 | 29 | `sudo` for plugins and `tedge-write` | Not needed | N/A | — | Services run as `LocalSystem` (see #16). | |
 | 30 | OS image updates (Rugix, Mender) | Not available | N/A | — | Linux image-based update systems. | |
 
-## Test gaps on features that already work
+## Tests that do not run on Windows
 
-These features work on Windows, but some of their tests are ignored there.
+Every `cfg_attr(windows, ignore)` states its reason, which falls into one of these categories.
 
-| # | Area | Gap | Effort | Task |
-|---|---|---|---|---|
-| 31 | Tests with hard-coded `/etc/tedge` paths | Ignored on Windows | M | 7.1 |
-| 32 | TLS rejection tests | Windows reports `WSAECONNABORTED` | S | 7.2 |
-| 33 | File watching (`notify`, `ReadDirectoryChangesW`) | Events differ from inotify; tests ignored | M | 7.3 |
-| 34 | All other `cfg_attr(windows, ignore)` | Not audited | M | 7.4 |
+| # | Category | Tests | Gap on Windows |
+|---|---|---|---|
+| 31 | File ownership and modes, `sudo` | `tedge_utils::paths`, `tedge_config::{sudo, tedge_toml}`, `tedge_mqtt_bridge::persist`, `tedge::bridge`, `tedge_agent::operation_workflows` | None: Windows uses the ACL of `C:\ProgramData\tedge` (see #16 and #29). |
+| 32 | Unix signals and process sessions (`SIGTERM`, `SIGUSR1`, `setsid`) | `c8y_mapper_ext` custom operations, `tedge_api::workflow::handlers` | None: Windows has no equivalent. Timeouts are covered by the `shell_execute` tests. |
+| 33 | Linux-only tools (`apt`, `docker`, bash, zsh and fish completions) | `tedge_agent::software_manager`, `tedge` CLI | None: these tools are not used on Windows. |
+| 34 | Test fixture written as a Unix command (`echo`, `printf`, shell scripts) | `tedge_api::workflow::{handlers, log}`, `c8y_mapper_ext` custom operations, `tedge_flows` intervals | The feature works on Windows, and these tests need a Windows fixture to cover it. |
+| 35 | Symbolic links | `tedge_utils::{fs, file, paths}`, `tedge_agent::http_server::file_transfer` | Creating a symbolic link needs administrator rights or developer mode. The checks that keep the file transfer service inside its directory are not tested on Windows. |
 
 ## Already supported
 
