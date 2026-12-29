@@ -38,6 +38,7 @@ use tedge_actors::ServerActorBuilder;
 use tedge_actors::ServerConfig;
 use tedge_api::control::ControlCapability;
 use tedge_api::control::TEDGE_SERVICE_ACTIONS;
+use tedge_api::entity::TwinDefaultsConfig;
 use tedge_api::entity_store::EntityRegistrationMessage;
 use tedge_api::http_url::EntityStoreUrls;
 use tedge_api::http_url::FileTransferUrls;
@@ -57,7 +58,6 @@ use tedge_config_manager::ConfigManagerOptions;
 use tedge_downloader_ext::DownloaderActor;
 use tedge_file_system_ext::FsWatchActorBuilder;
 use tedge_health_ext::HealthMonitorBuilder;
-use tedge_http_ext::HttpActor;
 use tedge_log_manager::LogManagerBuilder;
 use tedge_log_manager::LogManagerConfig;
 use tedge_log_manager::LogManagerOptions;
@@ -92,7 +92,6 @@ pub(crate) struct AgentConfig {
     pub mqtt_topic_root: Arc<str>,
     pub file_transfer_urls: FileTransferUrls,
     pub entity_store_urls: EntityStoreUrls,
-    pub http_client_tls_config: rustls::ClientConfig,
     pub service: TEdgeConfigReaderService,
     pub identity: Option<Identity>,
     pub cloud_root_certs: CloudHttpConfig,
@@ -148,7 +147,6 @@ impl AgentConfig {
 
         let file_transfer_urls = tedge_config.http.file_transfer_urls();
         let entity_store_urls = tedge_config.http.entity_store_urls();
-        let http_client_tls_config = tedge_config.http.client_tls_config()?;
 
         // HTTP config
         let data_dir = tedge_config.data_root();
@@ -232,7 +230,6 @@ impl AgentConfig {
             service_topic_id,
             file_transfer_urls,
             entity_store_urls,
-            http_client_tls_config,
             identity,
             cloud_root_certs,
             is_sudo_enabled,
@@ -316,8 +313,11 @@ impl Agent {
             self.config.cloud_root_certs.clone(),
         )
         .builder();
-        let mut uploader_actor_builder =
-            UploaderActor::new(self.config.identity, self.config.cloud_root_certs).builder();
+        let mut uploader_actor_builder = UploaderActor::new(
+            self.config.identity.clone(),
+            self.config.cloud_root_certs.clone(),
+        )
+        .builder();
 
         let device_topic_id = self.config.mqtt_device_topic_id.clone();
         let mqtt_schema = MqttSchema::with_root(self.config.mqtt_topic_root.to_string());
@@ -340,8 +340,11 @@ impl Agent {
                 state_dir,
                 clean_start,
             )?;
-            let entity_store_server_config =
-                EntityStoreServerConfig::new(mqtt_schema.clone(), self.config.entity_auto_register);
+            let entity_store_server_config = EntityStoreServerConfig::new(
+                mqtt_schema.clone(),
+                self.config.entity_auto_register,
+                TwinDefaultsConfig::new(&self.config.service.ty),
+            );
             let entity_store_server = EntityStoreServer::new(
                 entity_store_server_config,
                 entity_store,
@@ -373,11 +376,12 @@ impl Agent {
             entity_store
         } else {
             info!("Running as a child device: File Transfer Service disabled");
-            let mut http_actor = HttpActor::new(self.config.http_client_tls_config).builder();
-            let entity_store =
-                EntityStoreClient::remote(self.config.entity_store_urls, &mut http_actor);
-            runtime.spawn(http_actor).await?;
-            entity_store
+            let http = self.config.cloud_root_certs.client_builder();
+            let http = match self.config.identity {
+                Some(identity) => http.identity(identity),
+                None => http,
+            };
+            EntityStoreClient::remote(self.config.entity_store_urls, http.build()?)
         };
 
         // Software update actor

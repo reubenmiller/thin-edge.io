@@ -21,7 +21,7 @@ Untagged rules apply to every change.
 - Run `just check` (clippy plus dependency checks) before pushing.
   `clippy.toml` forbids some types and methods; read the `reason` instead of suppressing the lint.
   For example, `reqwest::Client::new` and `reqwest::Client::builder` are banned
-  because they ignore the configured root certificates; use `certificate::CloudRootCerts`.
+  because they ignore the configured root certificates; use `certificate::CloudHttpConfig`.
 - Workspace crates take `version`, `edition`, `license` and dependency versions from the workspace
   (`{ workspace = true }`) and set `[lints] workspace = true`.
 - Use inline format arguments: `format!("{key}")`, not `format!("{}", key)`.
@@ -174,7 +174,8 @@ Documenting the hazard is not a substitute.
 ### Tools
 
 - `#[tokio::test]` for async tests.
-- `rstest` for parameterised tests (`test-case` is also used, but `rstest` is preferred for new tests).
+- `rstest` for parameterised tests.
+  In a file that already uses `test-case`, use `test-case` for new parameterised tests.
 - `pretty_assertions` for readable diffs, `assert_matches!` for matching on enum shapes. **(polish)**
 - `tedge_test_utils::fs::TempTedgeDir` for temporary config and data directories.
 - Actor tests inject messages through message boxes

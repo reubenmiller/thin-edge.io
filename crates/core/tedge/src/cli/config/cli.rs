@@ -16,6 +16,12 @@ pub enum ConfigCmd {
         #[arg(add = ArgValueCandidates::new(FederatedReadableKey::completions))]
         key: FederatedReadableKey,
 
+        /// Also print where the value comes from, on stderr. Only supported for
+        /// `mappers.*` keys
+        #[cfg(feature = "mapper-config")]
+        #[clap(short, long)]
+        verbose: bool,
+
         /// The cloud profile you wish to use, if accessing a cloud configuration
         /// (i.e. `c8y.*`, `az.*` or `aws.*`). If you don't wish to use cloud profiles,
         /// or want to access the default profile, don't supply this.
@@ -43,6 +49,12 @@ pub enum ConfigCmd {
         #[clap(long)]
         #[arg(add = ArgValueCandidates::new(profile_completions))]
         profile: Option<ProfileName>,
+
+        /// Allow changing a mapper's `cloud_type` even when that deletes keys
+        /// the new cloud's schema doesn't have
+        #[cfg(feature = "mapper-config")]
+        #[clap(long)]
+        force: bool,
     },
 
     /// Unset the provided configuration key
@@ -59,6 +71,12 @@ pub enum ConfigCmd {
         #[clap(long)]
         #[arg(add = ArgValueCandidates::new(profile_completions))]
         profile: Option<ProfileName>,
+
+        /// Allow changing a mapper's `cloud_type` even when that deletes keys
+        /// the new cloud's schema doesn't have
+        #[cfg(feature = "mapper-config")]
+        #[clap(long)]
+        force: bool,
     },
 
     /// Append or set the provided configuration key with the given value
@@ -78,6 +96,12 @@ pub enum ConfigCmd {
         #[clap(long)]
         #[arg(add = ArgValueCandidates::new(profile_completions))]
         profile: Option<ProfileName>,
+
+        /// Allow changing a mapper's `cloud_type` even when that deletes keys
+        /// the new cloud's schema doesn't have
+        #[cfg(feature = "mapper-config")]
+        #[clap(long)]
+        force: bool,
     },
 
     /// Remove value from the provided configuration key
@@ -97,6 +121,12 @@ pub enum ConfigCmd {
         #[clap(long)]
         #[arg(add = ArgValueCandidates::new(profile_completions))]
         profile: Option<ProfileName>,
+
+        /// Allow changing a mapper's `cloud_type` even when that deletes keys
+        /// the new cloud's schema doesn't have
+        #[cfg(feature = "mapper-config")]
+        #[clap(long)]
+        force: bool,
     },
 
     /// Print the configuration keys and their values
@@ -150,7 +180,17 @@ fn reject_profile_for_mapper_key(
 impl BuildCommand for ConfigCmd {
     async fn build_command(self, _: &TEdgeConfig) -> Result<Box<dyn Command>, ConfigError> {
         match self {
-            ConfigCmd::Get { key, profile } => match key {
+            ConfigCmd::Get {
+                key,
+                #[cfg(feature = "mapper-config")]
+                verbose,
+                profile,
+            } => match key {
+                #[cfg(feature = "mapper-config")]
+                FederatedReadableKey::Core(key) if verbose => Err(anyhow::anyhow!(
+                    "--verbose is only supported for `mappers.*` keys, not '{key}'"
+                )
+                .into()),
                 FederatedReadableKey::Core(key) => Ok(GetConfigCommand {
                     key: try_with_profile!(key, profile),
                 }
@@ -158,13 +198,15 @@ impl BuildCommand for ConfigCmd {
                 #[cfg(feature = "mapper-config")]
                 FederatedReadableKey::Mapper(key) => {
                     reject_profile_for_mapper_key(&key, &profile)?;
-                    Ok(MapperGetConfigCommand { key }.into_boxed())
+                    Ok(MapperGetConfigCommand { key, verbose }.into_boxed())
                 }
             },
             ConfigCmd::Set {
                 key,
                 value,
                 profile,
+                #[cfg(feature = "mapper-config")]
+                force,
             } => match key {
                 FederatedWritableKey::Core(key) => Ok(SetConfigCommand {
                     key: try_with_profile!(key, profile),
@@ -174,10 +216,17 @@ impl BuildCommand for ConfigCmd {
                 #[cfg(feature = "mapper-config")]
                 FederatedWritableKey::Mapper(key) => {
                     reject_profile_for_mapper_key(&key, &profile)?;
-                    Ok(MapperMutateConfigCommand::set(key, value).into_boxed())
+                    Ok(MapperMutateConfigCommand::set(key, value)
+                        .with_force(force)
+                        .into_boxed())
                 }
             },
-            ConfigCmd::Unset { key, profile } => match key {
+            ConfigCmd::Unset {
+                key,
+                profile,
+                #[cfg(feature = "mapper-config")]
+                force,
+            } => match key {
                 FederatedWritableKey::Core(key) => Ok(UnsetConfigCommand {
                     key: try_with_profile!(key, profile),
                 }
@@ -185,13 +234,17 @@ impl BuildCommand for ConfigCmd {
                 #[cfg(feature = "mapper-config")]
                 FederatedWritableKey::Mapper(key) => {
                     reject_profile_for_mapper_key(&key, &profile)?;
-                    Ok(MapperMutateConfigCommand::unset(key).into_boxed())
+                    Ok(MapperMutateConfigCommand::unset(key)
+                        .with_force(force)
+                        .into_boxed())
                 }
             },
             ConfigCmd::Add {
                 key,
                 value,
                 profile,
+                #[cfg(feature = "mapper-config")]
+                force,
             } => match key {
                 FederatedWritableKey::Core(key) => Ok(AddConfigCommand {
                     key: try_with_profile!(key, profile),
@@ -201,13 +254,17 @@ impl BuildCommand for ConfigCmd {
                 #[cfg(feature = "mapper-config")]
                 FederatedWritableKey::Mapper(key) => {
                     reject_profile_for_mapper_key(&key, &profile)?;
-                    Ok(MapperMutateConfigCommand::add(key, value).into_boxed())
+                    Ok(MapperMutateConfigCommand::add(key, value)
+                        .with_force(force)
+                        .into_boxed())
                 }
             },
             ConfigCmd::Remove {
                 key,
                 value,
                 profile,
+                #[cfg(feature = "mapper-config")]
+                force,
             } => match key {
                 FederatedWritableKey::Core(key) => Ok(RemoveConfigCommand {
                     key: try_with_profile!(key, profile),
@@ -217,7 +274,9 @@ impl BuildCommand for ConfigCmd {
                 #[cfg(feature = "mapper-config")]
                 FederatedWritableKey::Mapper(key) => {
                     reject_profile_for_mapper_key(&key, &profile)?;
-                    Ok(MapperMutateConfigCommand::remove(key, value).into_boxed())
+                    Ok(MapperMutateConfigCommand::remove(key, value)
+                        .with_force(force)
+                        .into_boxed())
                 }
             },
             ConfigCmd::List {

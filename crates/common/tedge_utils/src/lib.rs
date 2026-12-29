@@ -1,4 +1,5 @@
 pub mod atomic;
+pub mod control_chars;
 pub mod file;
 pub mod file_name;
 pub mod fs;

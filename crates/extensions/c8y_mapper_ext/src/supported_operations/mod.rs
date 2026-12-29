@@ -67,6 +67,29 @@ pub struct SupportedOperations {
 }
 
 impl SupportedOperations {
+    /// Loads the supported operations of the main device and of its child devices
+    ///
+    /// # Errors
+    /// Returns an error if an operations directory or an operation file cannot
+    /// be read or parsed
+    pub fn load_all_devices<C: Record + C8yPrefix>(
+        device_id: String,
+        base_ops_dir: Arc<ManagedDir>,
+        bridge_config: &C,
+    ) -> Result<Self, OperationsError> {
+        let ops_dir = base_ops_dir.path();
+        let mut operations_by_xid = operation::get_child_ops(ops_dir, bridge_config)?;
+        operations_by_xid.insert(
+            device_id.clone(),
+            Operations::try_new(ops_dir, bridge_config)?,
+        );
+        Ok(SupportedOperations {
+            device_id,
+            base_ops_dir,
+            operations_by_xid,
+        })
+    }
+
     /// Add an operation to the supported operation set for a given device.
     ///
     /// Creates and writes new operation file to the filesystem.
@@ -282,7 +305,7 @@ impl SupportedOperations {
         Ok(MqttMessage::new(&topic, payload.into_inner()))
     }
 
-    pub fn get_operation_handlers(
+    pub fn operation_handlers(
         &self,
         device_xid: &ExternalIdRef,
         topic: &str,
@@ -297,7 +320,7 @@ impl SupportedOperations {
         handlers
     }
 
-    pub fn get_json_custom_operation_topics(&self) -> Result<TopicFilter, OperationsError> {
+    pub fn json_custom_operation_topics(&self) -> Result<TopicFilter, OperationsError> {
         Ok(self
             .operations_by_xid
             .values()
@@ -308,7 +331,7 @@ impl SupportedOperations {
             .try_into()?)
     }
 
-    pub fn get_smartrest_custom_operation_topics(&self) -> Result<TopicFilter, OperationsError> {
+    pub fn smartrest_custom_operation_topics(&self) -> Result<TopicFilter, OperationsError> {
         Ok(self
             .operations_by_xid
             .values()
@@ -330,7 +353,7 @@ impl SupportedOperations {
     }
 
     /// Return operation name if `tedge_cmd` matches
-    pub fn get_operation_name_by_workflow_operation(&self, command_name: &str) -> Option<String> {
+    pub fn operation_name_for_workflow(&self, command_name: &str) -> Option<String> {
         let matching_templates: Vec<&Operation> = self
             .operations_by_xid
             .get(&self.device_id)

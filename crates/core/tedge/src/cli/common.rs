@@ -171,7 +171,6 @@ impl Cloud {
     }
 }
 
-/// Resolve a cloud name string to a known `Cloud`, or `None` for custom mappers.
 /// Whether mosquitto has to be restarted to apply the configuration written by `tedge connect` and `tedge disconnect`
 ///
 /// On Linux, `mosquitto.conf` includes the configuration written by thin-edge.io (`mosquitto-conf/`).
@@ -182,6 +181,7 @@ pub fn mosquitto_applies_tedge_config() -> bool {
     !cfg!(windows)
 }
 
+/// Resolve a cloud name string to a known `Cloud`, or `None` for custom mappers.
 pub fn resolve_cloud(name: &str, profile: Option<ProfileName>) -> Option<Cloud> {
     // If no explicit profile is given and the name looks like `<cloud>.<profile>`,
     // split and treat the second segment as the profile name.

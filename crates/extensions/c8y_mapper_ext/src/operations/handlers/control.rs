@@ -79,6 +79,7 @@ mod tests {
     use std::time::Duration;
     use tedge_actors::MessageReceiver;
     use tedge_actors::Sender;
+    use tedge_config::TEdgeConfig;
     use tedge_mqtt_ext::test_helpers::assert_messages_matching;
     use tedge_mqtt_ext::test_helpers::test_mqtt_box::assert_received_contains_str;
     use tedge_mqtt_ext::MqttMessage;
@@ -370,7 +371,7 @@ mod tests {
     #[test_case(
         json!({"@type": "service"}),
         json!({"command": "restart", "serviceName": "collectd"}),
-        "service";
+        "openrc";
         "default"
     )]
     #[tokio::test]
@@ -380,7 +381,11 @@ mod tests {
         expected_type: &str,
     ) {
         let tmp_dir = TempTedgeDir::new();
-        let (mut converter, _http_proxy) = create_c8y_converter(&tmp_dir);
+        let mut config = c8y_converter_config(&tmp_dir);
+        config.service = TEdgeConfig::load_toml_str("service.type = \"openrc\"")
+            .service
+            .clone();
+        let (mut converter, _http_proxy) = create_c8y_converter_from_config(config);
         converter
             .process_entity_metadata_message(&MqttMessage::new(
                 &Topic::new_unchecked("te/device/main/service/collectd"),
@@ -422,13 +427,87 @@ mod tests {
     }
 
     #[test_case(
+        json!({"@type": "service"}),
+        json!({"command": "restart", "serviceName": "collectd", "serviceType": "Systemd"});
+        "from the operation"
+    )]
+    #[test_case(
+        json!({"@type": "service", "type": "Systemd"}),
+        json!({"command": "restart", "serviceName": "collectd"});
+        "registered"
+    )]
+    #[tokio::test]
+    async fn a_service_type_equal_to_the_configured_service_type_is_not_checked_as_a_plugin_name(
+        registration: serde_json::Value,
+        request: serde_json::Value,
+    ) {
+        let tmp_dir = TempTedgeDir::new();
+        let mut config = c8y_converter_config(&tmp_dir);
+        config.service = TEdgeConfig::load_toml_str("service.type = \"Systemd\"")
+            .service
+            .clone();
+        let (mut converter, _http_proxy) = create_c8y_converter_from_config(config);
+        converter
+            .process_entity_metadata_message(&MqttMessage::new(
+                &Topic::new_unchecked("te/device/main/service/collectd"),
+                registration.to_string(),
+            ))
+            .await
+            .unwrap();
+        converter
+            .convert(&MqttMessage::new(
+                &Topic::new_unchecked(CONTROL_CAPABILITY_TOPIC),
+                r#"{"actions":["restart"]}"#,
+            ))
+            .await;
+
+        assert_messages_matching(
+            &converter
+                .convert(&MqttMessage::new(
+                    &Topic::new_unchecked("c8y/devicecontrol/notifications"),
+                    json!({
+                        "id": OPERATION_ID,
+                        "status": "PENDING",
+                        "c8y_ServiceCommand": request,
+                        "externalSource": {"externalId": SERVICE_XID, "type": "c8y_Serial"},
+                    })
+                    .to_string(),
+                ))
+                .await,
+            [(
+                CONTROL_CMD_TOPIC,
+                json!({
+                    "status": "init",
+                    "action": "restart",
+                    "serviceName": "collectd",
+                    "serviceType": "Systemd",
+                })
+                .into(),
+            )],
+        );
+    }
+
+    #[test_case(
+        json!({"@type": "service", "name": "collectd-daemon"}),
         json!({"command": "restart", "serviceName": "collectd"}),
         "collectd";
         "from the operation"
     )]
-    #[test_case(json!({"command": "restart"}), "collectd-daemon"; "registered")]
+    #[test_case(
+        json!({"@type": "service", "name": "collectd-daemon"}),
+        json!({"command": "restart"}),
+        "collectd-daemon";
+        "registered"
+    )]
+    #[test_case(
+        json!({"@type": "service"}),
+        json!({"command": "restart"}),
+        "collectd";
+        "default"
+    )]
     #[tokio::test]
-    async fn the_service_name_is_taken_from_the_operation_or_the_registration(
+    async fn the_service_name_is_taken_from_the_operation_the_registration_or_the_default(
+        registration: serde_json::Value,
         request: serde_json::Value,
         expected_name: &str,
     ) {
@@ -437,7 +516,7 @@ mod tests {
         converter
             .process_entity_metadata_message(&MqttMessage::new(
                 &Topic::new_unchecked("te/device/main/service/collectd"),
-                json!({"@type": "service", "name": "collectd-daemon"}).to_string(),
+                registration.to_string(),
             ))
             .await
             .unwrap();
@@ -570,12 +649,6 @@ mod tests {
     )]
     #[test_case(
         json!({"@type": "service"}),
-        json!({"command": "restart", "serviceType": "service"}),
-        "neither the operation nor the registration of the service gives a service name";
-        "no service name"
-    )]
-    #[test_case(
-        json!({"@type": "service"}),
         json!({"command": "restart", "serviceName": "--now", "serviceType": "service"}),
         "Invalid service name";
         "a service name looking like an option"
@@ -591,6 +664,12 @@ mod tests {
         json!({"command": "restart", "serviceName": "collectd", "serviceType": "../../bin/sh"}),
         "Invalid service type";
         "a service type naming no plugin file"
+    )]
+    #[test_case(
+        json!({"@type": "service"}),
+        json!({"command": "restart", "serviceName": "collectd", "serviceType": "Systemd"}),
+        "Invalid service type";
+        "an uppercase service type other than the configured service type"
     )]
     #[test_case(
         json!({"@type": "service", "type": "../../bin/sh"}),
@@ -634,6 +713,46 @@ mod tests {
             .await;
 
         assert_operation_failed(&messages, SMARTREST_TOPIC, reason);
+    }
+
+    #[tokio::test]
+    async fn an_operation_is_failed_when_neither_the_operation_nor_the_registration_gives_a_service_name(
+    ) {
+        let tmp_dir = TempTedgeDir::new();
+        let (mut converter, _http_proxy) = create_c8y_converter(&tmp_dir);
+        converter
+            .process_entity_metadata_message(&MqttMessage::new(
+                &Topic::new_unchecked("te/custom/collectd//"),
+                json!({"@type": "service", "@id": "custom-collectd", "@parent": "device/main//"})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        converter
+            .convert(&MqttMessage::new(
+                &Topic::new_unchecked("te/custom/collectd///cmd/control"),
+                r#"{"actions":["restart"]}"#,
+            ))
+            .await;
+
+        let messages = converter
+            .convert(&MqttMessage::new(
+                &Topic::new_unchecked("c8y/devicecontrol/notifications"),
+                json!({
+                    "id": OPERATION_ID,
+                    "status": "PENDING",
+                    "c8y_ServiceCommand": {"command": "restart", "serviceType": "service"},
+                    "externalSource": {"externalId": "custom-collectd", "type": "c8y_Serial"},
+                })
+                .to_string(),
+            ))
+            .await;
+
+        assert_operation_failed(
+            &messages,
+            "c8y/s/us/custom-collectd",
+            "neither the operation nor the registration of the service gives a service name",
+        );
     }
 
     #[tokio::test]

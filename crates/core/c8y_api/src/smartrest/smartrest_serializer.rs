@@ -2,13 +2,13 @@ use super::payload::SmartrestPayload;
 use super::payload::SmartrestPayloadError;
 use crate::smartrest::csv::fields_to_csv_string;
 use crate::smartrest::error::SmartRestSerializerError;
-use crate::smartrest::message::strip_unsupported_chars;
 use csv::StringRecord;
 use serde::ser::SerializeSeq;
 use serde::Serialize;
 use serde::Serializer;
 use tedge_api::SoftwareListCommand;
 use tedge_api::SoftwareModule;
+use tedge_utils::control_chars::strip_control_chars;
 use tracing::warn;
 
 use super::message_ids::*;
@@ -18,6 +18,70 @@ pub type SmartRest = String;
 pub fn request_pending_operations() -> SmartrestPayload {
     SmartrestPayload::serialize(GET_PENDING_OPERATIONS)
         .expect("shouldn't put payload over size limit")
+}
+
+/// The operation a SmartREST status update refers to, by its ID or its type
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationReference {
+    /// The ID of the operation, used when `smartrest.use_operation_id` is enabled
+    Id(String),
+    /// The type of the operation, e.g. `c8y_Restart`, for Cumulocity to update
+    /// the oldest matching operation of that type
+    Name(String),
+}
+
+impl OperationReference {
+    /// Refers to the operation by `op_id` when known and `use_operation_id` is
+    /// set, otherwise by `name`
+    pub fn new(op_id: Option<String>, use_operation_id: bool, name: String) -> Self {
+        match op_id {
+            Some(op_id) if use_operation_id => OperationReference::Id(op_id),
+            _ => OperationReference::Name(name),
+        }
+    }
+
+    /// Generates a SmartREST message to set the operation to executing
+    pub fn executing(&self) -> SmartrestPayload {
+        match self {
+            OperationReference::Id(op_id) => set_operation_executing_with_id(op_id),
+            OperationReference::Name(name) => set_operation_executing_with_name(name),
+        }
+    }
+
+    /// Generates a SmartREST message to set the operation to failed with the
+    /// given reason
+    pub fn failed(&self, reason: &str) -> SmartrestPayload {
+        match self {
+            OperationReference::Id(op_id) => fail_operation_with_id(op_id, reason),
+            OperationReference::Name(name) => fail_operation_with_name(name, reason),
+        }
+    }
+
+    /// Generates a SmartREST message to set the operation to successful with a
+    /// text or CSV result, as [`succeed_operation`] does
+    ///
+    /// # Errors
+    /// Returns an error if the result is an empty CSV, or one with several records
+    pub fn succeeded(
+        &self,
+        result: impl Into<TextOrCsv>,
+    ) -> Result<SmartrestPayload, SmartRestSerializerError> {
+        match self {
+            OperationReference::Id(op_id) => succeed_operation_with_id(op_id, result),
+            OperationReference::Name(name) => succeed_operation_with_name(name, result),
+        }
+    }
+
+    /// Generates a SmartREST message to set the operation to successful, with
+    /// the payload as its only parameter when given
+    pub fn succeeded_with_payload(&self, payload: Option<&str>) -> SmartrestPayload {
+        match self {
+            OperationReference::Id(op_id) => succeed_static_operation_with_id(op_id, payload),
+            OperationReference::Name(name) => {
+                succeed_static_operation(SET_OPERATION_TO_SUCCESSFUL, name, payload)
+            }
+        }
+    }
 }
 
 /// Generates a SmartREST message to set the provided operation to executing
@@ -43,7 +107,7 @@ pub fn fail_operation_with_id(op_id: &str, reason: &str) -> SmartrestPayload {
 }
 
 fn fail_operation(template_id: usize, operation: &str, reason: &str) -> SmartrestPayload {
-    let reason = &strip_unsupported_chars(reason);
+    let reason = &strip_control_chars(reason);
 
     // If the failure reason exceeds 500 bytes, truncate it
     if reason.len() <= 500 {
@@ -369,7 +433,7 @@ impl Serialize for TextOrCsv {
         S: Serializer,
     {
         match self {
-            TextOrCsv::Text(text) => serializer.serialize_str(&strip_unsupported_chars(text)),
+            TextOrCsv::Text(text) => serializer.serialize_str(&strip_control_chars(text)),
             TextOrCsv::Csv(csv) => csv.serialize(serializer),
         }
     }
@@ -405,7 +469,7 @@ impl Serialize for EmbeddedCsv {
         let record = parse_single_record(&self.0)?;
         let mut seq = serializer.serialize_seq(Some(record.len()))?;
         for field in record.iter() {
-            seq.serialize_element(&strip_unsupported_chars(field))?;
+            seq.serialize_element(&strip_control_chars(field))?;
         }
         seq.end()
     }
@@ -438,10 +502,25 @@ mod tests {
     use crate::smartrest::message::MAX_PAYLOAD_LIMIT_IN_BYTES;
 
     use super::*;
+    use rstest::rstest;
     use tedge_api::commands::SoftwareListCommandPayload;
     use tedge_api::mqtt_topics::EntityTopicId;
     use tedge_api::Jsonify;
     use test_case::test_case;
+
+    #[rstest]
+    #[case::by_id_when_known_and_enabled(Some("123"), true, "504,123")]
+    #[case::by_name_when_ids_are_disabled(Some("123"), false, "501,c8y_Command")]
+    #[case::by_name_when_the_id_is_unknown(None, true, "501,c8y_Command")]
+    fn operation_status_refers_to_the_operation(
+        #[case] op_id: Option<&str>,
+        #[case] use_id: bool,
+        #[case] expected: &str,
+    ) {
+        let operation =
+            OperationReference::new(op_id.map(str::to_owned), use_id, "c8y_Command".to_owned());
+        assert_eq!(operation.executing().as_str(), expected);
+    }
 
     #[test]
     fn serialize_smartrest_supported_operations() {
@@ -748,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn succeed_operation_removes_unsupported_chars() {
+    fn succeed_operation_removes_control_chars() {
         let smartrest = succeed_operation_with_id(
             "1234",
             TextOrCsv::Text("\x1b[31mhello\x1b[0m\n\0world".into()),
@@ -759,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn succeed_operation_removes_unsupported_chars_from_csv() {
+    fn succeed_operation_removes_control_chars_from_csv() {
         let smartrest =
             succeed_operation_with_id("1234", EmbeddedCsv::new("\x1b[1mfoo\x1b[0m,bar\x07".into()))
                 .unwrap();
@@ -776,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_operation_removes_unsupported_chars() {
+    fn fail_operation_removes_control_chars() {
         let smartrest = fail_operation_with_id("1234", "\x1b[31merror\x1b[0m: a\x1bb");
 
         assert_eq!(smartrest.as_str(), "505,1234,error: a");
