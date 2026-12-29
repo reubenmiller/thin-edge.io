@@ -30,6 +30,12 @@ filter = '(package(tedge-agent) and test(/^entity_manager::tests::it_works_/)) o
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# PowerShell can take more than 20 seconds to start on a busy Windows host
+platform = 'cfg(windows)'
+filter = 'package(tedge-shell-plugin) and test(/^windows_tests::/)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
 # This test builds its cases with cargo, along with their dependencies when these are not cached yet
 filter = 'binary(compile_fail)'
 slow-timeout = { period = "60s", terminate-after = 5 }

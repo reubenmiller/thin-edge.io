@@ -805,10 +805,10 @@ mod windows_tests {
 
     #[test]
     fn a_command_is_terminated_on_timeout() {
-        // Long enough for PowerShell to start on a slow runner (several seconds on ARM64)
-        let timeout = Duration::from_secs(15);
+        // Using cmd.exe, as PowerShell can take more than 15 seconds to start on a busy host
+        let timeout = Duration::from_secs(5);
         let started = Instant::now();
-        let outcome = execute(POWERSHELL, "Write-Output started; Start-Sleep 120", timeout);
+        let outcome = execute(CMD, "echo started & ping -n 120 127.0.0.1 >nul", timeout);
         assert!(started.elapsed() < Duration::from_secs(60));
         assert_eq!(outcome.exit_code, TIMEOUT_EXIT_CODE);
         assert_eq!(outcome.timed_out, Some(timeout));
