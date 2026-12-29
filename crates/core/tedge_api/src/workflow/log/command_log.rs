@@ -230,7 +230,7 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(
         windows,
-        ignore = "uses 'ls' which is not a standalone executable on Windows"
+        ignore = "uses 'echo' which is not a standalone executable on Windows"
     )]
     async fn on_execute_are_logged_command_line_exit_status_stdout_and_stderr(
     ) -> Result<(), anyhow::Error> {
@@ -312,10 +312,6 @@ stdout (EMPTY)
     }
 
     #[tokio::test]
-    #[cfg_attr(
-        windows,
-        ignore = "uses 'ls' which is not a standalone executable on Windows"
-    )]
     async fn on_execution_error_are_logged_command_line_and_error() -> Result<(), anyhow::Error> {
         // Prepare a log file
         let tmp_dir = TempTedgeDir::new();
@@ -332,11 +328,14 @@ stdout (EMPTY)
 
         // The fact that the command cannot be executed must be logged
         let log_content = String::from_utf8(std::fs::read(log_file_path)?)?;
+        let error = if cfg!(windows) {
+            "program not found"
+        } else {
+            "No such file or directory (os error 2)"
+        };
         assert_eq!(
             log_content,
-            r#"----- $ dummy-command
-error: No such file or directory (os error 2)
-"#
+            format!("----- $ dummy-command\nerror: {error}\n")
         );
         Ok(())
     }

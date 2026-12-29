@@ -486,16 +486,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "renames file to '.command?' which contains '?' — illegal in Windows filenames"
-    )]
     fn get_operations_skips_operations_with_invalid_names_and_content() {
         let test_operations = TestOperations::builder().with_operations(5).build();
 
         // change name of one file so that operation name is invalid
         let path = &test_operations.operations[1];
-        let new_path = path.parent().unwrap().join(".command?");
+        let new_path = path.parent().unwrap().join("~command");
         std::fs::rename(path, new_path).unwrap();
 
         // fill one operation file with invalid content

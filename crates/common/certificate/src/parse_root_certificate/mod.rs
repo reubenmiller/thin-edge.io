@@ -307,18 +307,14 @@ mod tests {
         read_pvt_key(temp_file.path()).unwrap_err();
     }
 
-    // On Windows, new_root_store always augments with the OS certificate store,
-    // so the count is not purely determined by the files on disk.
-    #[cfg_attr(windows, ignore)]
     #[test]
     fn an_empty_directory_contains_no_root_certificate() {
         let temp_dir = TempDir::new().unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert!(root_certs.is_empty());
+        assert_eq!(root_certs.len(), system_certificates_count());
     }
 
-    #[cfg_attr(windows, ignore)]
     #[test]
     fn all_certificates_of_all_chains_are_root_certificates() {
         let temp_dir = TempDir::new().unwrap();
@@ -338,10 +334,9 @@ mod tests {
         .unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert_eq!(root_certs.len(), 3);
+        assert_eq!(root_certs.len(), system_certificates_count() + 3);
     }
 
-    #[cfg_attr(windows, ignore)]
     #[test]
     fn all_certificates_are_loaded_even_under_sub_directories() {
         let temp_dir = TempDir::new().unwrap();
@@ -362,7 +357,7 @@ mod tests {
         .unwrap();
 
         let root_certs = new_root_store(temp_dir.path()).unwrap();
-        assert_eq!(root_certs.len(), 3);
+        assert_eq!(root_certs.len(), system_certificates_count() + 3);
     }
 
     /// `tedge connect` relies on this to rule out an unpaired key when a handshake fails later, so
@@ -394,6 +389,12 @@ mod tests {
 
         create_tls_config(&cert_path, &key_path, &cert_path)
             .expect("a certificate and the key it was issued for can be used");
+    }
+
+    /// Counts the certificates that are trusted whatever the files on disk:
+    /// those of the certificate store on Windows, none elsewhere
+    fn system_certificates_count() -> usize {
+        new_root_store(Path::new("does-not-exist")).unwrap().len()
     }
 
     /// Writes a fresh self-signed certificate and its private key, returning their paths
