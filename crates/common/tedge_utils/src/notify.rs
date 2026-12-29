@@ -98,6 +98,12 @@ impl NotifyStream {
                                     AccessKind::Any | AccessKind::Other => Some(FsEvent::Modified),
                                     AccessKind::Read | AccessKind::Open(_) => None,
                                 },
+                                // Windows reports the creation of files and directories alike
+                                EventKind::Create(CreateKind::Any)
+                                    if notify_event.paths.iter().all(|path| path.is_dir()) =>
+                                {
+                                    Some(FsEvent::DirectoryCreated)
+                                }
                                 EventKind::Create(create_kind) => match create_kind {
                                     CreateKind::File | CreateKind::Any | CreateKind::Other => {
                                         Some(FsEvent::FileCreated)
@@ -121,8 +127,12 @@ impl NotifyStream {
                     for (paths, event) in debounced_events {
                         for path in paths {
                             // we want to allow consumers to only monitor for `Modified` if they want to, so send that
-                            // as well if we sent `FileDeleted`
-                            if event == FsEvent::FileDeleted {
+                            // as well if we sent `FileDeleted`.
+                            // The same goes for `FileCreated` on Windows, where no event tells that a new file
+                            // has been closed, and the debouncer merges the first writes into the creation.
+                            let is_modified = event == FsEvent::FileDeleted
+                                || (cfg!(windows) && event == FsEvent::FileCreated);
+                            if is_modified {
                                 let _ = tx.send((path.clone(), FsEvent::Modified)).await;
                                 let _ = tx.send((path, event)).await;
                             } else {
