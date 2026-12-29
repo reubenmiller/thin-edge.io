@@ -1308,7 +1308,7 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
                 .unwrap();
 
             let sourced = effective.get("device.cert_path").unwrap_value();
-            assert_eq!(sourced.value, cert.to_string());
+            assert_eq!(Utf8Path::new(&sourced.value), cert);
             assert!(matches!(sourced.source, ConfigSource::TedgeToml));
         }
 
@@ -1563,9 +1563,10 @@ AwEHoUQDQgAEdklRDw9+AAMRbpNMWJutKe4QO/tUlvrBR2swUYN9onxXdKNjJ/k3\n\
                 .await
                 .unwrap();
 
+            let source = effective.device_id.unwrap().source.to_string();
             assert_eq!(
-                effective.device_id.unwrap().source.to_string(),
-                format!("inferred from certificate CN ({cert})")
+                source.replace('\\', "/"),
+                format!("inferred from certificate CN ({cert})").replace('\\', "/")
             );
         }
 

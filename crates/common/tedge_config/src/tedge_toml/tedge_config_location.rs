@@ -799,12 +799,15 @@ type = "a-service-type""#;
         assert_eq!(warnings, UnusedValueWarnings::default());
 
         assert_eq!(
-            tedge_config.device_cert_path(None::<Void>).unwrap(),
-            "/tedge/device-cert.pem".parse().unwrap()
+            tedge_config
+                .device_cert_path(None::<Void>)
+                .unwrap()
+                .as_str(),
+            "/tedge/device-cert.pem"
         );
         assert_eq!(
-            tedge_config.device_key_path(None::<Void>).unwrap(),
-            "/tedge/device-key.pem".parse().unwrap()
+            tedge_config.device_key_path(None::<Void>).unwrap().as_str(),
+            "/tedge/device-key.pem"
         );
         assert_eq!(tedge_config.device.ty, "a-device");
         assert_eq!(u16::from(tedge_config.mqtt.bind.port), 1886);

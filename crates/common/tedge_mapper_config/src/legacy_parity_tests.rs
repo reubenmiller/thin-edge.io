@@ -344,7 +344,9 @@ async fn cloud_device_id_falls_back_like_tedge_config(
     dir.dir("mappers")
         .dir(cloud)
         .file("mapper.toml")
-        .with_raw_content(&mapper_toml.replace("CONFIG_DIR", dir.path().as_str()));
+        .with_raw_content(
+            &mapper_toml.replace("CONFIG_DIR", &with_slashes(dir.path().to_string())),
+        );
     let root_cert_path = "device-certs/tedge-certificate.pem";
     match root_cert {
         RootCert::Valid => write_certificate(&dir, root_cert_path, "root-cn"),
