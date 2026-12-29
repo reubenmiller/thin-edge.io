@@ -28,3 +28,8 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 platform = 'cfg(windows)'
 filter = '(package(tedge-agent) and test(/^entity_manager::tests::it_works_/)) or (package(c8y_mapper_ext) and test(/^shuffled_tests::/))'
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+# This test builds its cases with cargo, along with their dependencies when these are not cached yet
+filter = 'binary(compile_fail)'
+slow-timeout = { period = "60s", terminate-after = 5 }
