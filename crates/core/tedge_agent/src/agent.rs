@@ -266,9 +266,12 @@ impl Agent {
         self.config.data_dir.cache_dir().ensure().await?;
         self.config.http_config.file_transfer_dir.ensure().await?;
 
-        // tmp_dir is used as the working directory for plugin processes and for
-        // staging downloads; it must exist before any plugin is invoked.
-        self.config.tmp_dir.root_dir().ensure().await?;
+        // On Windows, the tmp directory belongs to thin-edge.io and is not created by the system.
+        // Elsewhere it is the system `/tmp`, whose owner and mode must be left unchanged:
+        // the agent doesn't run as root, so trying to change them would prevent it from starting.
+        if cfg!(windows) {
+            self.config.tmp_dir.root_dir().ensure().await?;
+        }
 
         // under log_dir (/var/log/tedge)
         self.config.agent_log_dir.ensure().await?;
@@ -520,5 +523,46 @@ impl Agent {
         runtime.spawn(config_publisher_builder).await?;
 
         Ok(runtime)
+    }
+}
+
+// The mode bits checked by these tests exist on Unix only
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::AgentOpt;
+    use clap::Parser;
+    use std::os::unix::fs::PermissionsExt;
+    use tedge_config::TEdgeConfig;
+    use tedge_test_utils::fs::TempTedgeDir;
+
+    #[tokio::test]
+    async fn init_keeps_the_permissions_of_the_system_tmp_directory() {
+        let ttd = TempTedgeDir::new();
+        let tmp = ttd.dir("tmp");
+        let world_writable = std::fs::Permissions::from_mode(0o1777);
+        std::fs::set_permissions(tmp.path(), world_writable).unwrap();
+        let agent = agent_using_dirs_of(&ttd).await;
+
+        agent.init().await.unwrap();
+
+        let mode = std::fs::metadata(tmp.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o1777);
+    }
+
+    async fn agent_using_dirs_of(ttd: &TempTedgeDir) -> Agent {
+        // Without a user and a group, the ownership of the directories is left unchanged
+        ttd.file("system.toml")
+            .with_raw_content("user = ''\ngroup = ''\n");
+        let root = ttd.path();
+        ttd.file("tedge.toml").with_raw_content(&format!(
+            "tmp.path = '{root}/tmp'\ndata.path = '{root}/data'\nlogs.path = '{root}/log'\n"
+        ));
+        let config = TEdgeConfig::load(root).await.unwrap();
+        let options = AgentOpt::parse_from(["tedge-agent", "--config-dir", root.as_str()]);
+        let config = AgentConfig::from_config_and_cliopts(config, options)
+            .await
+            .unwrap();
+        Agent::new(config)
     }
 }
