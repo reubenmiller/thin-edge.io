@@ -1,0 +1,3 @@
+#!/bin/sh
+# Accepts any operation, and publishes what it has been given
+tedge mqtt pub test/operation-check "$(cat)"

@@ -227,6 +227,16 @@ tedge_config_engine_macro::define_config! {
                 default(value = "on-failure")
             )]
             auto_log_upload: AutoLogUpload,
+
+            /// The programs asked to accept each operation before the mapper acts on it, or none if empty.
+            /// These are the names of executables in /usr/share/tedge/operation-checks.
+            /// An operation is refused as soon as one of them refuses it, fails or is missing.
+            #[tedge_config(example = "check1,check2", default(value = "[]"))]
+            checks: TemplatesSet,
+
+            /// How long each operation check is given to answer, before the operation is refused
+            #[tedge_config(example = "30s", default(value = "30s"))]
+            check_timeout: SecondsOrHumanTime,
         },
 
         availability: {

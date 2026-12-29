@@ -24,6 +24,9 @@ use tedge_api::path::DataDir;
 use tedge_api::DownloadError;
 use tedge_downloader_ext::DownloadResponse;
 use tedge_mqtt_ext::Topic;
+use tedge_signature::Purpose;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::TrustedKeys;
 use tedge_test_utils::fs::TempTedgeDir;
 use tedge_utils::paths::TedgePaths;
 use tokio::fs::remove_dir_all;
@@ -266,6 +269,37 @@ async fn handle_request_child_device_with_failed_download() -> Result<(), DynErr
             ),
         ])
         .await;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_and_forgets_an_unsigned_firmware_when_a_signature_is_required(
+) -> Result<(), DynError> {
+    let mut ttd = TempTedgeDir::new();
+    let keys = TrustedKeys::new(ttd.path());
+    let required = RequiredSignatures::new(vec![Purpose::FIRMWARE], keys);
+    let (_handle, mut mqtt_message_box, _downloader_message_box) =
+        spawn_firmware_manager_with(&mut ttd, DEFAULT_REQUEST_TIMEOUT_SEC, true, required).await?;
+
+    publish_smartrest_firmware_operation(&mut mqtt_message_box).await?;
+
+    // Ignore SmartREST 500.
+    mqtt_message_box.skip(1).await;
+    mqtt_message_box
+        .assert_received([
+            MqttMessage::new(
+                &Topic::new_unchecked(C8Y_CHILD_PUBLISH_TOPIC_NAME),
+                "501,c8y_Firmware",
+            ),
+            MqttMessage::new(
+                &Topic::new_unchecked(C8Y_CHILD_PUBLISH_TOPIC_NAME),
+                "502,c8y_Firmware,\"Refused the firmware: The file is not signed, \
+                 and a signature is required for the purpose 'firmware'\"",
+            ),
+        ])
+        .await;
+    assert!(!ttd.path().join("cache").join(DOWNLOADED_FILE_NAME).exists());
 
     Ok(())
 }
@@ -618,6 +652,23 @@ async fn spawn_firmware_manager(
     ),
     DynError,
 > {
+    let signatures = RequiredSignatures::default();
+    spawn_firmware_manager_with(tmp_dir, timeout_sec, create_firmware_file, signatures).await
+}
+
+async fn spawn_firmware_manager_with(
+    tmp_dir: &mut TempTedgeDir,
+    timeout_sec: Duration,
+    create_firmware_file: bool,
+    required_signatures: RequiredSignatures,
+) -> Result<
+    (
+        JoinHandle<Result<(), RuntimeError>>,
+        TimedMessageBox<SimpleMessageBox<MqttMessage, MqttMessage>>,
+        TimedMessageBox<FakeServerBox<IdDownloadRequest, IdDownloadResult>>,
+    ),
+    DynError,
+> {
     // Simulate a firmware file was already downloaded before receiving c8y_Firmware operation.
     if create_firmware_file {
         tmp_dir.dir("cache").file(DOWNLOADED_FILE_NAME);
@@ -631,7 +682,7 @@ async fn spawn_firmware_manager(
         C8Y_HOST,
         ProxyUrlGenerator::new("localhost".into(), 8000, Protocol::Http),
     );
-    let config = FirmwareManagerConfig::new(
+    let mut config = FirmwareManagerConfig::new(
         device_id.to_string(),
         tedge_host,
         TEDGE_HTTP_PORT,
@@ -645,6 +696,7 @@ async fn spawn_firmware_manager(
         "c8y".try_into().unwrap(),
         c8y_end_point,
     );
+    config.required_signatures = required_signatures;
 
     let mut mqtt_builder: SimpleMessageBoxBuilder<MqttMessage, MqttMessage> =
         SimpleMessageBoxBuilder::new("MQTT", 5);

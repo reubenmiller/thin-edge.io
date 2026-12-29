@@ -21,6 +21,7 @@ tedge_config = { workspace = true }
 tedge_downloader_ext = { workspace = true }
 tedge_file_system_ext = { workspace = true }
 tedge_mqtt_ext = { workspace = true }
+tedge_signature = { workspace = true }
 tedge_uploader_ext = { workspace = true }
 tedge_utils = { workspace = true }
 tempfile = { workspace = true }
@@ -35,6 +36,7 @@ uzers = { workspace = true }
 assert_matches = { workspace = true }
 tedge_actors = { workspace = true, features = ["test-helpers"] }
 tedge_test_utils = { workspace = true }
+test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 
 [lints]

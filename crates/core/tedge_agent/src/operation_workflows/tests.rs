@@ -66,6 +66,9 @@ use tedge_mqtt_ext::test_helpers::assert_received_contains_str;
 use tedge_mqtt_ext::MqttMessage;
 use tedge_mqtt_ext::Topic;
 use tedge_script_ext::Execute;
+use tedge_signature::Purpose;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::TrustedKeys;
 use tedge_test_utils::fs::with_exec_permission;
 use tedge_test_utils::fs::TempTedgeDir;
 use tedge_uploader_ext::UploadResponse;
@@ -403,6 +406,78 @@ action = "cleanup"
         .expect("download request expected");
     assert_eq!(topic, "te/device/main///cmd/config_update/123");
     assert_eq!(download_request.url, "http://example.com/file");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_an_unsigned_download_when_a_signature_is_required() -> Result<(), DynError> {
+    let workflow = r#"
+operation = "firmware_update"
+
+[init]
+action = "proceed"
+on_success = "download"
+
+[download]
+action = "download"
+on_success = "successful"
+on_error = "failed"
+
+[successful]
+action = "cleanup"
+
+[failed]
+action = "cleanup"
+"#;
+    let dir = Arc::new(TempTedgeDir::new());
+    let required = RequiredSignatures::new(vec![Purpose::FIRMWARE], TrustedKeys::new(dir.path()));
+    let TestHandler {
+        mut mqtt_box,
+        mut downloader_box,
+        mut actor_handle,
+        ..
+    } = spawn_workflow_actor_with(
+        dir.clone(),
+        "device/main//",
+        vec![("firmware_update.toml".to_string(), workflow.to_string())],
+        FakeEntityStore::Entities(vec![]),
+        SudoCommandBuilder::enabled(false),
+        required,
+    )
+    .await?;
+
+    let topic = "te/device/main///cmd/firmware_update/123";
+    let init = r#"{"status":"init","remoteUrl":"http://example.com/file"}"#;
+    mqtt_box
+        .send(MqttMessage::new(&Topic::new_unchecked(topic), init))
+        .await?;
+    let RequestEnvelope {
+        request: (id, request),
+        mut reply_to,
+    } = recv_or_fail_on_actor_exit(&mut downloader_box, &mut actor_handle, "download request")
+        .await
+        .expect("download request expected");
+    let firmware = dir.file("firmware").with_raw_content("content");
+    let file_path = firmware.path_buf();
+    reply_to
+        .send((
+            id,
+            Ok(DownloadResponse {
+                url: request.url,
+                file_path: file_path.clone(),
+            }),
+        ))
+        .await?;
+
+    let payload =
+        recv_command_state_with_status(&mut mqtt_box, &mut actor_handle, topic, "failed").await;
+    let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap();
+    assert!(
+        reason.contains("Refused the downloaded file: The file is not signed"),
+        "{reason}"
+    );
+    assert!(!file_path.exists());
 
     Ok(())
 }
@@ -2477,6 +2552,25 @@ async fn spawn_workflow_actor_with_sudo(
     entity_store: FakeEntityStore,
     sudo: SudoCommandBuilder,
 ) -> Result<TestHandler, DynError> {
+    spawn_workflow_actor_with(
+        tmp_dir,
+        device_topic_id,
+        workflows,
+        entity_store,
+        sudo,
+        RequiredSignatures::default(),
+    )
+    .await
+}
+
+async fn spawn_workflow_actor_with(
+    tmp_dir: Arc<TempTedgeDir>,
+    device_topic_id: &str,
+    workflows: Vec<(String, String)>,
+    entity_store: FakeEntityStore,
+    sudo: SudoCommandBuilder,
+    required_signatures: RequiredSignatures,
+) -> Result<TestHandler, DynError> {
     let mut software_builder = SoftwareActor(SimpleMessageBoxBuilder::new("Software", 5));
     let mut restart_builder = RestartActor(SimpleMessageBoxBuilder::new("Restart", 5));
     let mut config_builder = ConfigActorBuilder(SimpleMessageBoxBuilder::new("Config", 5));
@@ -2530,6 +2624,7 @@ async fn spawn_workflow_actor_with_sudo(
         tmp_dir: TedgePaths::from_root_with_defaults(tmp_path.join(tmp_path), "", ""),
         capabilities: Capabilities::default(),
         sudo,
+        required_signatures,
     };
     let entity_store_client = EntityStoreClient::local(&mut entity_store_builder);
     let mut workflow_actor_builder = WorkflowActorBuilder::new(

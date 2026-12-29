@@ -231,6 +231,7 @@ impl Builder<WorkflowActor> for WorkflowActorBuilder {
             pending_lookups: HashMap::new(),
             tmp_dir: self.config.tmp_dir.root().into(),
             sudo: self.config.sudo,
+            required_signatures: self.config.required_signatures,
         }
     }
 }

@@ -1,0 +1,13 @@
+{
+  "cmd-admin": ["*"],
+  "cmd-update": ["command-guard approve c8y_SoftwareUpdate *", "command-guard approve c8y_DownloadConfigFile *"],
+  "cmd-read": [
+    "uptime",
+    "df -h",
+    "free -m",
+    "systemctl status tedge-agent",
+    "journalctl -u tedge-agent -n 100",
+    "command-guard approve c8y_LogfileRequest *",
+    "command-guard approve c8y_UploadConfigFile *"
+  ]
+}

@@ -1,4 +1,5 @@
 use crate::mea::events::EventConverter;
+use crate::operation_checks::OperationChecksConfig;
 use crate::supported_operations::C8yPrefix;
 use crate::supported_operations::Operations;
 use crate::supported_operations::OperationsError;
@@ -85,6 +86,8 @@ pub struct C8yMapperConfig {
     /// How long a killed custom operation command is given to exit and close its
     /// output, by default [`DEFAULT_EXIT_WAIT_AFTER_KILL`]
     pub custom_operation_exit_wait_after_kill: Duration,
+    /// The checks an operation has to pass before the mapper acts on it, by default none
+    pub operation_checks: OperationChecksConfig,
 }
 
 impl C8yMapperConfig {
@@ -167,6 +170,7 @@ impl C8yMapperConfig {
             max_mqtt_payload_size,
             alarm_sync_interval: alarm_interval,
             custom_operation_exit_wait_after_kill: DEFAULT_EXIT_WAIT_AFTER_KILL,
+            operation_checks: OperationChecksConfig::default(),
         }
     }
 
@@ -229,6 +233,11 @@ impl C8yMapperConfig {
             c8y_config.cloud_specific.software_management.with_types;
 
         let auto_log_upload = c8y_config.cloud_specific.operations.auto_log_upload;
+        let operations_config = &c8y_config.cloud_specific.operations;
+        let operation_checks = OperationChecksConfig::new(
+            &operations_config.checks.0,
+            operations_config.check_timeout.duration(),
+        );
         let smartrest_use_operation_id = c8y_config.cloud_specific.smartrest.use_operation_id;
         let smartrest_child_device_create_with_device_marker = c8y_config
             .cloud_specific
@@ -263,7 +272,7 @@ impl C8yMapperConfig {
 
         let bridge_in_mapper = tedge_config.mqtt.bridge.built_in;
 
-        Ok(C8yMapperConfig::new(
+        let config = C8yMapperConfig::new(
             config_dir,
             logs_path,
             tmp_dir,
@@ -290,7 +299,11 @@ impl C8yMapperConfig {
             smartrest_child_device_create_with_device_marker,
             max_mqtt_payload_size,
             alarm_interval,
-        ))
+        );
+        Ok(C8yMapperConfig {
+            operation_checks,
+            ..config
+        })
     }
 
     pub fn default_internal_topic_filter(

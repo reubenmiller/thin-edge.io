@@ -384,6 +384,7 @@ impl Agent {
         let mut software_update_builder = SoftwareManagerBuilder::new(self.config.sw_update_config);
 
         // Workflow actor
+        let required_signatures = self.config.operation_config.required_signatures.clone();
         let mut workflow_actor_builder = WorkflowActorBuilder::new(
             self.config.operation_config,
             &mut mqtt_actor_builder,
@@ -442,6 +443,7 @@ impl Agent {
                     config_snapshot_enabled: self.config.capabilities.config_snapshot,
                     config_update_enabled: self.config.capabilities.config_update,
                     plugin_dirs: self.config.config_plugin_dirs,
+                    required_signatures,
                 })?;
 
                 let mut config_manager = ConfigManagerBuilder::try_new(

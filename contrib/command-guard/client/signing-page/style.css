@@ -1,0 +1,72 @@
+:root {
+  color-scheme: light dark;
+  --border: light-dark(#8a8f98, #6d737d);
+  --help: light-dark(#555b65, #a9afb9);
+  --error: light-dark(#b3261e, #ff9d94);
+}
+body {
+  margin: 0;
+  font: 16px/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 2rem 1rem;
+}
+h1 {
+  margin: 0 0 1rem;
+  font-size: 1.5rem;
+}
+label {
+  display: block;
+  margin-top: 1rem;
+  font-weight: 600;
+}
+input,
+textarea,
+select {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 0.25rem;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+input,
+textarea {
+  font: 0.9rem/1.5 ui-monospace, monospace;
+}
+textarea {
+  resize: vertical;
+}
+#signed,
+#signer {
+  overflow-wrap: anywhere;
+}
+select {
+  width: auto;
+  display: block;
+}
+button {
+  margin-top: 1rem;
+  padding: 0.5rem 1.25rem;
+  font: inherit;
+}
+details {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.help {
+  margin: 0.25rem 0 0;
+  color: var(--help);
+  font-size: 0.9rem;
+}
+#message.error {
+  color: var(--error);
+}

@@ -6,6 +6,7 @@ use crate::shell_execute::SHELL_EXECUTE_OPERATION;
 use crate::state_repository::state::AgentStateRepository;
 use crate::Capabilities;
 use async_trait::async_trait;
+use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use serde_json::json;
 use std::collections::HashMap;
@@ -52,6 +53,9 @@ use tedge_file_system_ext::FsWatchEvent;
 use tedge_mqtt_ext::MqttMessage;
 use tedge_mqtt_ext::QoS;
 use tedge_script_ext::Execute;
+use tedge_signature::Purpose;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::SignatureError;
 use tedge_uploader_ext::UploadRequest;
 use tedge_uploader_ext::UploadResult;
 use tokio::time::sleep;
@@ -108,6 +112,7 @@ pub struct WorkflowActor {
     pub(crate) pending_lookups: HashMap<String, CommandAwaitingLookup>,
     pub(crate) tmp_dir: Utf8PathBuf,
     pub(crate) sudo: SudoCommandBuilder,
+    pub(crate) required_signatures: RequiredSignatures,
 }
 
 #[async_trait]
@@ -160,6 +165,26 @@ impl Actor for WorkflowActor {
 }
 
 impl WorkflowActor {
+    /// Refuses a file downloaded by a workflow which is not signed as required for this operation
+    ///
+    /// Nothing tells what the file of a custom operation is used for.
+    /// Its workflow has to run `tedge verify`.
+    async fn check_signature(
+        &self,
+        state: &GenericCommandState,
+        file: &Utf8Path,
+        urls: &[String],
+    ) -> Result<(), SignatureError> {
+        let purpose = match state.operation().as_deref().map(OperationType::from) {
+            Some(OperationType::SoftwareUpdate) => Purpose::SOFTWARE,
+            Some(OperationType::ConfigUpdate) => Purpose::CONFIG,
+            Some(OperationType::FirmwareUpdate) => Purpose::FIRMWARE,
+            _ => return Ok(()),
+        };
+        let urls: Vec<_> = urls.iter().map(String::as_str).collect();
+        self.required_signatures.check(&purpose, file, &urls).await
+    }
+
     /// The script to launch for a workflow step, through sudo when the step asks for it
     ///
     /// Also returns whether the script is actually launched through sudo.
@@ -635,6 +660,11 @@ impl WorkflowActor {
                 let temp_filename = format!("{operation}_{cmd_id}");
                 let temp_path = self.tmp_dir.join(&temp_filename);
 
+                // A URL used to download the file from the main device or the local proxy
+                // does not always have the signature given by the remote URL
+                let remote_url = state.get_text_property("remoteUrl").unwrap_or_default();
+                let urls = [remote_url, url].map(str::to_owned);
+
                 let download_request = DownloadRequest::new(url, &temp_path);
                 let (_topic, download_result) = self
                     .downloader
@@ -648,7 +678,15 @@ impl WorkflowActor {
                             .log_info(&format!("Downloaded to: {downloaded_path}"))
                             .await;
 
-                        Ok(json!({"downloadedPath": downloaded_path.as_str()}))
+                        match self.check_signature(&state, &downloaded_path, &urls).await {
+                            Ok(()) => Ok(json!({"downloadedPath": downloaded_path.as_str()})),
+                            Err(err) => {
+                                if let Err(err) = tokio::fs::remove_file(&downloaded_path).await {
+                                    error!("Failed to remove '{downloaded_path}': {err}");
+                                }
+                                Err(format!("Refused the downloaded file: {err}"))
+                            }
+                        }
                     }
                     Err(err) => Err(format!("Download failed: {}", err)),
                 };

@@ -15,6 +15,7 @@ pub mod flows;
 mod inventory;
 pub mod json;
 mod mea;
+pub mod operation_checks;
 mod operations;
 mod serializer;
 pub mod service_monitor;

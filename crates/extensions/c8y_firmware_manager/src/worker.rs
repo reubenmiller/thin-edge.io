@@ -29,6 +29,7 @@ use tedge_api::OperationStatus;
 use tedge_downloader_ext::DownloadRequest;
 use tedge_downloader_ext::DownloadResult;
 use tedge_mqtt_ext::MqttMessage;
+use tedge_signature::Purpose;
 use tedge_utils::file::move_file;
 use tedge_utils::file::FileError;
 use tedge_utils::file::PermissionEntry;
@@ -241,6 +242,27 @@ impl FirmwareManagerWorker {
         let file_cache_key = digest(firmware_url);
         let cache_dir_path = self.config.validate_and_get_cache_dir_path()?;
         let cache_file_path = cache_dir_path.join(&file_cache_key);
+
+        // Also checked for a file of the cache, as its key may have been revoked since the download
+        if let Err(err) = self
+            .config
+            .required_signatures
+            .check(
+                &Purpose::FIRMWARE,
+                downloaded_firmware.as_ref(),
+                &[firmware_url],
+            )
+            .await
+        {
+            // Otherwise the same file would be used again once a valid one is on the server
+            if let Err(err) = tokio::fs::remove_file(downloaded_firmware.as_ref()).await {
+                error!(
+                    "Failed to remove the refused firmware '{}': {err}",
+                    downloaded_firmware.as_ref()
+                );
+            }
+            return Err(err.into());
+        }
 
         // If the downloaded firmware is not already in the cache, move it there
         if !downloaded_firmware.as_ref().starts_with(&cache_dir_path) {

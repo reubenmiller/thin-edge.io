@@ -28,6 +28,9 @@ use tedge_file_system_ext::FsWatchEvent;
 use tedge_mqtt_ext::MqttMessage;
 use tedge_mqtt_ext::Topic;
 use tedge_mqtt_ext::TopicFilter;
+use tedge_signature::Purpose;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::TrustedKeys;
 use tedge_test_utils::fs::TempTedgeDir;
 use tedge_uploader_ext::UploadResponse;
 use tedge_utils::paths::TedgePaths;
@@ -100,6 +103,7 @@ fn prepare() -> Result<TempTedgeDir, anyhow::Error> {
 #[allow(clippy::type_complexity)]
 async fn new_config_manager_builder(
     temp_dir: &TempTedgeDir,
+    required_signatures: RequiredSignatures,
 ) -> (
     ConfigManagerBuilder,
     MqttMessageBox,
@@ -129,6 +133,7 @@ async fn new_config_manager_builder(
         config_snapshot_enabled: true,
         config_update_enabled: true,
         sudo_enabled: false,
+        required_signatures,
     };
 
     let mut mqtt_builder: SimpleMessageBoxBuilder<MqttMessage, MqttMessage> =
@@ -161,8 +166,15 @@ async fn new_config_manager_builder(
 }
 
 async fn spawn_config_manager_actor(temp_dir: &TempTedgeDir) -> TestHandle {
+    spawn_config_manager_actor_with(temp_dir, RequiredSignatures::default()).await
+}
+
+async fn spawn_config_manager_actor_with(
+    temp_dir: &TempTedgeDir,
+    required_signatures: RequiredSignatures,
+) -> TestHandle {
     let (mut actor_builder, mqtt, _fs, downloader, uploader) =
-        new_config_manager_builder(temp_dir).await;
+        new_config_manager_builder(temp_dir, required_signatures).await;
     let steps = ClientMessageBox::new(&mut actor_builder);
     let actor = actor_builder.build();
     tokio::spawn(async move { actor.run().await });
@@ -793,6 +805,72 @@ async fn execute_config_set_operation_step() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+#[test_case::test_case("prepare")]
+#[test_case::test_case("set")]
+#[tokio::test]
+async fn refuses_an_unsigned_config_when_a_signature_is_required(step: &str) {
+    let tempdir = prepare().unwrap();
+    let mut handle = spawn_config_manager_actor_with(&tempdir, signed_config_only(&tempdir)).await;
+
+    // Let's ignore the reload messages sent on start
+    handle.mqtt.skip(2).await;
+
+    let downloaded_path = tempdir.file("downloaded_file").with_raw_content("content");
+    let command_state = GenericCommandState::new(
+        Topic::new_unchecked("te/device/main///cmd/config_update/1234"),
+        step.to_string(),
+        json!({
+            "type": "type_two",
+            "remoteUrl": "http://www.remote.url",
+            "setFrom": downloaded_path.path(),
+            "workDir": tempdir.dir("workdir").path(),
+        }),
+    );
+    let step_request = OperationStepRequest {
+        command_step: step.to_string(),
+        command_state,
+    };
+
+    let response = handle.steps.await_response(step_request).await.unwrap();
+
+    let reason = response.unwrap_err();
+    assert!(
+        reason.contains("Refused the configuration: The file is not signed"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn refuses_an_unsigned_config_received_without_a_workflow() {
+    let tempdir = prepare().unwrap();
+    let TestHandle {
+        mut mqtt,
+        mut downloader,
+        ..
+    } = spawn_config_manager_actor_with(&tempdir, signed_config_only(&tempdir)).await;
+    mqtt.skip(2).await;
+
+    let topic = Topic::new_unchecked("te/device/main///cmd/config_update/1234");
+    let request = r#"{"status":"executing","tedgeUrl":"http://local/file","remoteUrl":"http://www.remote.url","serverUrl":"http://www.remote.url","type":"type_two"}"#;
+    mqtt.send(MqttMessage::new(&topic, request).with_retain())
+        .await
+        .unwrap();
+    let (id, request) = downloader.recv().await.unwrap();
+    std::fs::write(&request.file_path, "content").unwrap();
+    let response = DownloadResponse::new(&request.url, &request.file_path);
+    downloader.send((id, Ok(response))).await.unwrap();
+
+    let result = mqtt.recv().await.unwrap();
+
+    let result: Value = serde_json::from_str(result.payload_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(
+        result["reason"],
+        "Refused the configuration: The file is not signed, \
+         and a signature is required for the purpose 'config'"
+    );
+}
+
 #[tokio::test]
 async fn execute_config_set_operation_step_invalid_step() -> Result<(), anyhow::Error> {
     let tempdir = prepare()?;
@@ -918,6 +996,10 @@ async fn execute_config_set_operation_step_file_not_found() -> Result<(), anyhow
     Ok(())
 }
 
+fn signed_config_only(dir: &TempTedgeDir) -> RequiredSignatures {
+    RequiredSignatures::new(vec![Purpose::CONFIG], TrustedKeys::new(dir.path()))
+}
+
 fn test_config(tempdir: &TempTedgeDir) -> ConfigManagerConfig {
     let config_root = TedgePaths::from_root_with_defaults(tempdir.path(), "", "");
     let tmp_root = TedgePaths::from_root_with_defaults(
@@ -946,6 +1028,7 @@ fn test_config(tempdir: &TempTedgeDir) -> ConfigManagerConfig {
         config_snapshot_enabled: false,
         config_update_enabled: false,
         sudo_enabled: false,
+        required_signatures: Default::default(),
     }
 }
 

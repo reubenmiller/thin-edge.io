@@ -15,6 +15,7 @@ pub mod positive_u16;
 pub mod proxy_scheme;
 pub mod proxy_url;
 pub mod seconds;
+pub mod signed_files;
 pub mod templates_set;
 pub mod topic_prefix;
 
@@ -42,6 +43,7 @@ pub use self::path::*;
 pub use self::port::*;
 pub use self::positive_u16::*;
 pub use self::seconds::*;
+pub use self::signed_files::SignedFiles;
 pub use self::templates_set::*;
 pub use tedge_utils::timestamp;
 pub use tedge_utils::timestamp::TimeFormat;

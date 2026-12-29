@@ -60,6 +60,9 @@ pub enum FirmwareManagementError {
         operation_id: String,
     },
 
+    #[error("Refused the firmware: {0}")]
+    Untrusted(#[from] tedge_signature::SignatureError),
+
     #[error(transparent)]
     InvalidUrl(#[from] c8y_api::http_proxy::InvalidUrl),
 }

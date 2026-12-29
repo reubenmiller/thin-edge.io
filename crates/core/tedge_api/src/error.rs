@@ -68,6 +68,9 @@ pub enum SoftwareError {
         reason: String,
     },
 
+    #[error("Refused the file of the software module {name:?}: {reason}")]
+    Untrusted { name: SoftwareName, reason: String },
+
     #[error("Unknown {software_type:?} module: {name:?}")]
     UnknownModule {
         software_type: SoftwareType,

@@ -242,6 +242,7 @@ which did not provide it.
 :::
 
 If this is not acceptable for your deployment, either disable the feature,
+ask a program to [check each operation](../security/operation-checks.md) before it is run,
 or replace `/etc/tedge/operations/shell_execute.toml` with a workflow which only accepts
 a restricted set of commands.
 

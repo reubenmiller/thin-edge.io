@@ -2,6 +2,7 @@ use super::config::C8yMapperConfig;
 use super::converter::CumulocityConverter;
 use super::dynamic_discovery::process_inotify_events;
 use crate::entity_cache::UpdateOutcome;
+use crate::operation_checks::CheckedOperation;
 use crate::shell_execute;
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -53,7 +54,7 @@ pub(crate) type IdUploadResult = (CmdId, UploadResult);
 pub(crate) type IdDownloadResult = (CmdId, DownloadResult);
 pub(crate) type IdDownloadRequest = (CmdId, DownloadRequest);
 
-fan_in_message_type!(C8yMapperInput[MqttMessage, FsWatchEvent] : Debug);
+fan_in_message_type!(C8yMapperInput[MqttMessage, FsWatchEvent, CheckedOperation] : Debug);
 
 /// How long without retained messages before assuming all of them have been received
 const RETAINED_MESSAGES_QUIET_PERIOD: Duration = Duration::from_secs(1);
@@ -85,7 +86,7 @@ impl Actor for C8yMapperActor {
         let mut software_list_deadline = None;
         loop {
             let event = match software_list_deadline {
-                Some(deadline) => match timeout_at(deadline, self.messages.recv()).await {
+                Some(deadline) => match timeout_at(deadline, self.next_input()).await {
                     Ok(event) => event,
                     Err(_) => {
                         software_list_deadline = None;
@@ -94,7 +95,7 @@ impl Actor for C8yMapperActor {
                         continue;
                     }
                 },
-                None => self.messages.recv().await,
+                None => self.next_input().await,
             };
             let Some(event) = event else {
                 return Ok(());
@@ -107,6 +108,10 @@ impl Actor for C8yMapperActor {
                 }
                 C8yMapperInput::FsWatchEvent(event) => {
                     self.process_file_watch_event(event).await?;
+                }
+                C8yMapperInput::CheckedOperation(operation) => {
+                    let messages = self.converter.convert_checked_operation(operation).await;
+                    self.publish_messages(messages).await?;
                 }
             }
 
@@ -134,6 +139,14 @@ impl C8yMapperActor {
             messages,
             mqtt_publisher,
             message_handlers,
+        }
+    }
+
+    /// Waits for a message from another actor or for an operation checked by the converter
+    async fn next_input(&mut self) -> Option<C8yMapperInput> {
+        tokio::select! {
+            input = self.messages.recv() => input,
+            operation = self.converter.next_checked_operation() => Some(operation.into()),
         }
     }
 

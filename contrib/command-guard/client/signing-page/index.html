@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Nothing is loaded from, or sent to, another server -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Sign a command</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="page.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Sign a command</h1>
+
+      <form id="sign">
+        <label for="device">Device</label>
+        <input id="device" required autocomplete="off" spellcheck="false" aria-describedby="device-help" />
+        <p class="help" id="device-help">The external id of the device the command is sent to.</p>
+
+        <label for="command">Command</label>
+        <textarea id="command" required rows="5" autocomplete="off" spellcheck="false"></textarea>
+
+        <label for="validity">Valid for</label>
+        <select id="validity">
+          <option value="600">10 minutes</option>
+          <option value="3500">58 minutes</option>
+        </select>
+
+        <button type="submit">Sign</button>
+      </form>
+
+      <section id="result" hidden>
+        <label for="signed">Signed command</label>
+        <textarea id="signed" readonly rows="6" spellcheck="false"></textarea>
+        <p class="help">Paste it in the Shell tab of this device. It runs once.</p>
+        <button type="button" id="copy">Copy</button>
+      </section>
+
+      <p id="message" role="status"></p>
+
+      <details id="key">
+        <summary>Your key</summary>
+        <p class="help">
+          A passkey on this computer or on your phone, or a security key such as a YubiKey. The browser asks which one.
+        </p>
+        <form id="create">
+          <label for="role">Role</label>
+          <input id="role" required value="cmd-admin" pattern="[A-Za-z0-9_\-]+" autocomplete="off" spellcheck="false" />
+          <button type="submit">Create a key</button>
+        </form>
+        <label for="signer">Line to add to <code>/etc/command-guard/allowed_signers</code> on each device</label>
+        <textarea id="signer" rows="5" autocomplete="off" spellcheck="false" aria-describedby="signer-help"></textarea>
+        <p class="help" id="signer-help">
+          It holds no secret. To use a key created in another browser, paste its line here.
+        </p>
+      </details>
+    </main>
+  </body>
+</html>

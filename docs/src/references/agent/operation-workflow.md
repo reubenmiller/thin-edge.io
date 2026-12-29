@@ -665,6 +665,10 @@ If that is also unavailable, it then falls back to `remoteUrl`.
 The downloaded file path is captured into `downloadedPath` in the payload,
 to be used from the subsequent states.
 
+A file downloaded for a `config_update`, `firmware_update` or `software_update` operation
+can be required to be [signed](../../operate/security/signed-files.md).
+The action fails if it is not.
+
 ```toml
 [download]
 action = "download"

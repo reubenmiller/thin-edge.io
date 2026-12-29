@@ -72,6 +72,7 @@ tedge_config_engine = { workspace = true, optional = true }
 tedge_flows = { workspace = true }
 tedge_mapper_config = { workspace = true, optional = true }
 tedge_mqtt_bridge = { workspace = true }
+tedge_signature = { workspace = true }
 tedge_supervisor = { workspace = true }
 tedge_system_services = { workspace = true }
 tedge_utils = { workspace = true }

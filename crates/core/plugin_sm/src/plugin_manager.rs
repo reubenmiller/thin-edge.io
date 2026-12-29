@@ -184,7 +184,8 @@ impl ExternalPlugins {
                             identity,
                             config.cloud_root_certs().await?,
                             config.tmp.path.as_path().into(),
-                        );
+                        )
+                        .with_required_signatures(config.required_signatures());
                         self.plugin_map.insert(plugin_name.into(), plugin);
                     }
                 }

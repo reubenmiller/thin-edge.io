@@ -13,6 +13,7 @@ use tedge_config::models::TopicPrefix;
 use tedge_config::tedge_toml::mapper_config::C8yMapperConfig;
 use tedge_config::TEdgeConfig;
 use tedge_mqtt_ext::TopicFilter;
+use tedge_signature::RequiredSignatures;
 
 const FIRMWARE_UPDATE_RESPONSE_TOPICS: &str = "tedge/+/commands/res/firmware_update";
 
@@ -28,6 +29,7 @@ pub struct FirmwareManagerConfig {
     pub timeout_sec: Duration,
     pub c8y_end_point: C8yEndPoint,
     pub c8y_prefix: TopicPrefix,
+    pub required_signatures: RequiredSignatures,
 }
 
 impl FirmwareManagerConfig {
@@ -58,6 +60,7 @@ impl FirmwareManagerConfig {
             timeout_sec,
             c8y_end_point,
             c8y_prefix,
+            required_signatures: RequiredSignatures::default(),
         }
     }
 
@@ -75,7 +78,7 @@ impl FirmwareManagerConfig {
         let c8y_prefix = c8y_config.bridge.topic_prefix.clone();
         let c8y_end_point = C8yEndPoint::from_config(c8y_config)?;
 
-        Ok(Self::new(
+        let mut config = Self::new(
             tedge_device_id,
             local_http_address,
             local_http_port,
@@ -84,7 +87,9 @@ impl FirmwareManagerConfig {
             timeout_sec,
             c8y_prefix,
             c8y_end_point,
-        ))
+        );
+        config.required_signatures = tedge_config.required_signatures();
+        Ok(config)
     }
 
     // It checks the directory exists in the system

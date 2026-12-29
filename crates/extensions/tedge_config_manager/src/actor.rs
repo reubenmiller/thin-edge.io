@@ -35,6 +35,7 @@ use tedge_file_system_ext::FsWatchEvent;
 use tedge_mqtt_ext::MqttMessage;
 use tedge_mqtt_ext::QoS;
 use tedge_mqtt_ext::Topic;
+use tedge_signature::Purpose;
 use tedge_uploader_ext::UploadRequest;
 use tedge_uploader_ext::UploadResult;
 use time::OffsetDateTime;
@@ -486,6 +487,7 @@ impl ConfigManagerWorker {
 
         let from_path = Utf8Path::from_path(&from)
             .with_context(|| format!("path is not utf-8: '{}'", from.to_string_lossy()))?;
+        self.check_signature(from_path, &request.remote_url).await?;
 
         let cmd_id = self.extract_command_id(topic)?;
         let work_dir = self.config.tmp_path.root().to_path_buf();
@@ -619,6 +621,8 @@ impl ConfigManagerWorker {
 
         let config_type = get_text_property(&command, "type")?;
         let from_path = get_path_property(&command, "setFrom")?;
+        self.check_signature(from_path, remote_url(&command))
+            .await?;
 
         // Generate workdir for this operation
         let work_dir = self.generate_work_dir(config_type, &cmd_id).await?;
@@ -661,6 +665,9 @@ impl ConfigManagerWorker {
         let config_type = get_text_property(&command, "type")?;
         let from_path = get_path_property(&command, "setFrom")?;
         let work_dir = get_path_property(&command, "workDir")?;
+        // Also checked here, as a custom workflow can skip the prepare step
+        self.check_signature(from_path, remote_url(&command))
+            .await?;
 
         let result = self
             .execute_config_set_step(&topic, config_type, from_path, work_dir, log_path, &cmd_id)
@@ -700,6 +707,22 @@ impl ConfigManagerWorker {
             .execute_config_rollback_step(&topic, config_type, work_dir, log_path, &cmd_id)
             .await?;
         Ok(result)
+    }
+
+    /// Refuses a configuration which is not signed, if a signature is required
+    ///
+    /// The signature is read from the remote URL.
+    /// The agent of a child device downloads the file from the main device, using a URL without it.
+    async fn check_signature(
+        &self,
+        file: &Utf8Path,
+        remote_url: &str,
+    ) -> Result<(), ConfigManagementError> {
+        self.config
+            .required_signatures
+            .check(&Purpose::CONFIG, file, &[remote_url])
+            .await?;
+        Ok(())
     }
 
     async fn execute_config_prepare_step(
@@ -990,6 +1013,11 @@ impl ConfigManagerWorker {
         let state = ConfigOperationData::State(operation);
         self.output_sender.send(state).await
     }
+}
+
+/// The URL of the file, before any change made to download it, or an empty one if not given
+fn remote_url(command: &GenericCommandState) -> &str {
+    command.get_text_property("remoteUrl").unwrap_or_default()
 }
 
 fn build_cloud_config_type(config_type: &str, plugin_name: &str) -> String {

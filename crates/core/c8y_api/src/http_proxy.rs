@@ -691,6 +691,10 @@ mod tests {
         "https://127.0.0.1:1234/c8y/path/to/file"
     )]
     #[test_case(
+        "https://t1124124.test.com/path?a=1#sshsig=U1NIU0lH-_",
+        "https://127.0.0.1:1234/c8y/path?a=1#sshsig=U1NIU0lH-_"
+    )] // The signature of the file is kept
+    #[test_case(
         "https://t1124124.mqtt-url.com/path/to/file",
         "https://127.0.0.1:1234/c8y/path/to/file"
     )]

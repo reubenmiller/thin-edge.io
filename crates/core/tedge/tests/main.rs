@@ -1322,6 +1322,8 @@ mod mapper_config_tests {
         ("bridge.keepalive_interval", "2m"),
         ("software_management.api", "advanced"),
         ("operations.auto_log_upload", "always"),
+        ("operations.checks", "signature,score"),
+        ("operations.check_timeout", "5s"),
         ("http", "http.example.cumulocity.com:1234"),
         ("device.key_path", "/etc/tedge/c8y-key.pem"),
     ];

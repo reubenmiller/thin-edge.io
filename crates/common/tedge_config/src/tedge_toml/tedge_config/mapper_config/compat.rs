@@ -117,6 +117,8 @@ impl FromCloudConfig for C8yMapperSpecificConfig {
             },
             operations: OperationsConfig {
                 auto_log_upload: c8y.operations.auto_log_upload,
+                checks: c8y.operations.checks.clone(),
+                check_timeout: c8y.operations.check_timeout.clone(),
             },
             availability: AvailabilityConfig {
                 enable: c8y.availability.enable,

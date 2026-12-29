@@ -23,6 +23,10 @@
 //! - custom operations without a workflow are run by the mapper itself,
 //!   executing the command of their operation file, see `script_operations`
 //!
+//! When operation checks are configured, an operation is not converted right away
+//! but queued for the `OperationChecker`. The actor gives it back, with the answer
+//! of the checks, to [`CumulocityConverter::convert_checked_operation`].
+//!
 //! The `CommandTracker` remembers the commands created for Cumulocity
 //! operations, so that an operation received twice creates a single command.
 
@@ -39,9 +43,13 @@ use crate::entity_cache::UpdateOutcome;
 use crate::error::ConversionError;
 use crate::error::MessageConversionError;
 use crate::mea::events::EventConverter;
+use crate::operation_checks::CheckedOperation;
+use crate::operation_checks::OperationChecker;
+use crate::operation_checks::ReceivedOperation;
 use crate::operations;
 use crate::operations::OperationHandler;
 use crate::shell_execute::SHELL_EXECUTE_OPERATION;
+use crate::supported_operations::operation::Operation;
 use crate::supported_operations::OperationsError;
 use crate::supported_operations::SupportedOperations;
 use anyhow::Context;
@@ -59,6 +67,7 @@ use c8y_http_proxy::handle::C8YHttpProxy;
 use c8y_http_proxy::messages::CreateEvent;
 use serde_json::json;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tedge_actors::ClientMessageBox;
 use tedge_actors::LoggingSender;
@@ -85,6 +94,7 @@ use tedge_flows::FlowContextHandle;
 use tedge_http_ext::HttpRequest;
 use tedge_http_ext::HttpResult;
 use tedge_mqtt_ext::MqttMessage;
+use tedge_mqtt_ext::QoS;
 use tedge_mqtt_ext::Topic;
 use tedge_mqtt_ext::TopicFilter;
 use tedge_uploader_ext::UploadRequest;
@@ -101,6 +111,10 @@ mod script_operations;
 
 const FORBIDDEN_ID_CHARS: [char; 3] = ['/', '+', '#'];
 const EARLY_MESSAGE_BUFFER_SIZE: usize = 100;
+/// How much of the reason of a refusal is given in the text of its alarm, in bytes
+const MAX_REFUSAL_ALARM_SIZE: usize = 1000;
+/// How much of a refused operation is logged, in bytes
+const MAX_REFUSED_CONTENT_SIZE: usize = 2000;
 
 /// Converts the messages received by the Cumulocity mapper, see the
 /// [module documentation](self)
@@ -121,6 +135,10 @@ pub struct CumulocityConverter {
     pub operation_handler: OperationHandler,
     /// The actions declared by each service of this device and its children
     pub(crate) service_actions: HashMap<EntityTopicId, Vec<ActionName>>,
+    /// `None` when no operation check is configured
+    operation_checker: Option<OperationChecker>,
+    /// The SmartREST lines being checked
+    smartrest_in_check: HashSet<String>,
 }
 
 impl CumulocityConverter {
@@ -168,6 +186,8 @@ impl CumulocityConverter {
             http_client,
         );
 
+        let operation_checker = OperationChecker::spawn(config.operation_checks.clone());
+
         Ok(CumulocityConverter {
             config: Arc::new(config),
             http_event_topic,
@@ -181,6 +201,8 @@ impl CumulocityConverter {
             commands: CommandTracker::default(),
             operation_handler,
             service_actions: HashMap::new(),
+            operation_checker,
+            smartrest_in_check: HashSet::new(),
         })
     }
 
@@ -688,16 +710,14 @@ impl CumulocityConverter {
             // TODO: refactor to avoid this intermediate step and extra copies
             let operation_message = MqttMessage::new(&message.topic, operation_payload);
 
-            let result = self
-                .process_json_over_mqtt(&operation, cmd_id.clone(), &operation_message)
-                .await;
-            let result = self.operation_result_messages(
-                result,
-                &operation.external_source.external_id,
-                Some(operation.op_id.clone()),
-            );
             self.commands.started(cmd_id);
-            output.extend(result);
+            let messages = self
+                .check_or_convert_operation(ReceivedOperation::Json {
+                    operation,
+                    message: operation_message,
+                })
+                .await;
+            output.extend(messages);
         }
 
         Ok(output)
@@ -715,7 +735,7 @@ impl CumulocityConverter {
         let extras = &c8y_operation.extras;
 
         let operation = C8yDeviceControlOperation::from_json_object(extras)?;
-        if let Some((operation_name, feature)) = self.disabled_feature_for(&operation) {
+        if let Some((operation_name, feature, false)) = self.required_feature(&operation) {
             warn!("Received a {operation_name} operation, however, {feature} feature is disabled");
             return Ok(vec![]);
         }
@@ -815,18 +835,189 @@ impl CumulocityConverter {
             return Ok(vec![]);
         }
 
-        let result = self
-            .process_json_custom_operation(&operation, cmd_id.clone(), message)
+        self.commands.started(cmd_id);
+        let output = self
+            .check_or_convert_operation(ReceivedOperation::Json {
+                operation,
+                message: message.clone(),
+            })
             .await;
 
-        let output = self.operation_result_messages(
-            result,
-            &operation.external_source.external_id,
-            Some(operation.op_id),
-        );
-        self.commands.started(cmd_id);
-
         Ok(output)
+    }
+
+    /// Converts an operation, or queues it if it has to be checked first
+    async fn check_or_convert_operation(
+        &mut self,
+        operation: ReceivedOperation,
+    ) -> Vec<MqttMessage> {
+        let Some(checker) = &self.operation_checker else {
+            return self.convert_operation(&operation).await;
+        };
+        // An operation the mapper ignores is not checked: it can be handled by another program,
+        // which would see it fail if refused. One example is remote access,
+        // received both as JSON and as SmartREST but handled only once.
+        let Some(name) = self.operation_name(&operation) else {
+            return self.convert_operation(&operation).await;
+        };
+
+        // An operation is pending until it has been checked, so Cumulocity sends it again
+        // if the mapper reconnects meanwhile. SmartREST gives no id to recognize it.
+        if let ReceivedOperation::SmartRest { line, .. } = &operation {
+            if !self.smartrest_in_check.insert(line.clone()) {
+                info!("Ignored a {name} operation, as the same one is already being checked");
+                return vec![];
+            }
+        }
+
+        match checker.check(operation, name.clone()) {
+            Ok(()) => vec![],
+            Err(operation) => {
+                self.refuse_operation(&operation, &name, "The operation checks are not running")
+            }
+        }
+    }
+
+    /// Waits for the next operation answered by the checks, forever if there are none
+    pub(crate) async fn next_checked_operation(&mut self) -> CheckedOperation {
+        match &mut self.operation_checker {
+            Some(checker) => checker.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Converts an operation accepted by the checks, or reports its refusal
+    pub(crate) async fn convert_checked_operation(
+        &mut self,
+        checked: CheckedOperation,
+    ) -> Vec<MqttMessage> {
+        let CheckedOperation {
+            operation,
+            name,
+            result,
+        } = checked;
+        if let ReceivedOperation::SmartRest { line, .. } = &operation {
+            self.smartrest_in_check.remove(line);
+        }
+        // An operation can match several operation files, and is run by the first one.
+        // If this is no longer the same one, the checks have accepted something else.
+        let result = result.and_then(|()| {
+            if self.operation_name(&operation).as_ref() == Some(&name) {
+                Ok(())
+            } else {
+                Err("The operation files have changed while the operation was checked".to_owned())
+            }
+        });
+        match result {
+            Ok(()) => self.convert_operation(&operation).await,
+            Err(reason) => self.refuse_operation(&operation, &name, &reason),
+        }
+    }
+
+    async fn convert_operation(&mut self, received: &ReceivedOperation) -> Vec<MqttMessage> {
+        let result = match received {
+            ReceivedOperation::Json { operation, message } => {
+                let cmd_id = self.command_id.new_id_with_str(&operation.op_id);
+                if self.is_device_control_topic(&message.topic) {
+                    self.process_json_over_mqtt(operation, cmd_id, message)
+                        .await
+                } else {
+                    self.process_json_custom_operation(operation, cmd_id, message)
+                        .await
+                }
+            }
+            ReceivedOperation::SmartRest { line, .. } => self.process_smartrest(line).await,
+        };
+        self.operation_result_messages(result, received.target_xid(), received.id())
+    }
+
+    /// The Cumulocity name of an operation, or `None` if the mapper does not act on it.
+    /// `None` makes an operation skip the checks, so any operation acted on needs a name here.
+    fn operation_name(&self, received: &ReceivedOperation) -> Option<String> {
+        let (operation, topic) = match received {
+            ReceivedOperation::Json { operation, message } => (operation, &message.topic),
+            ReceivedOperation::SmartRest { line, .. } => {
+                return self
+                    .smartrest_operation(line)
+                    .map(|operation| operation.name.clone())
+            }
+        };
+
+        if self.is_device_control_topic(topic) {
+            // An operation with invalid parameters is only reported as failed
+            let operation = C8yDeviceControlOperation::from_json_object(&operation.extras).ok()?;
+            if let Some((name, _, enabled)) = self.required_feature(&operation) {
+                return enabled.then(|| name.to_owned());
+            }
+        }
+        let (name, handler) = self.custom_operation_handler(operation, topic)?;
+        let disabled = handler
+            .workflow_operation()
+            .is_some_and(|command_name| self.is_disabled_command(command_name));
+        (!disabled).then_some(name)
+    }
+
+    fn is_device_control_topic(&self, topic: &Topic) -> bool {
+        C8yDeviceControlTopic::accept(topic, &self.config.bridge_config.c8y_prefix)
+    }
+
+    /// Sets an operation to failed, and raises an event and an alarm on its target
+    fn refuse_operation(
+        &self,
+        operation: &ReceivedOperation,
+        name: &str,
+        reason: &str,
+    ) -> Vec<MqttMessage> {
+        let target_xid = operation.target_xid();
+        // Logged on the device, as whoever controls the tenant can delete the operation
+        let content = operation.content();
+        let end = content.floor_char_boundary(MAX_REFUSED_CONTENT_SIZE);
+        warn!(
+            "Refused {name} operation for '{target_xid}': {reason}. Received: {:?}",
+            &content[..end]
+        );
+
+        let mut messages = self.operation_failed_messages(target_xid, operation.id(), name, reason);
+
+        // An operation can be sent to a device which is not registered.
+        // Its refusal must still be noticed, so it is reported on the main device.
+        let main_device = EntityTopicId::default_main_device();
+        let source = self
+            .entity_cache
+            .try_get_by_external_id(&target_xid.into())
+            .map_or(&main_device, |entity| entity.topic_id());
+        // The name of a custom operation can contain characters with a meaning in a topic
+        let alarm_type = format!(
+            "operation_refused_{}",
+            name.replace(FORBIDDEN_ID_CHARS, "_")
+        );
+        let text = format!("Refused {name} operation: {reason}");
+        // The reason can quote an operation of any size, and an alarm too large would not be sent.
+        // Cumulocity also keeps the text of the first of several alarms, but all the events.
+        let alarm_text = format!(
+            "{}\nAll the refusals are in the events of type operation_refused",
+            &text[..text.floor_char_boundary(MAX_REFUSAL_ALARM_SIZE)]
+        );
+        let event = Channel::Event {
+            event_type: "operation_refused".to_owned(),
+        };
+        let alarm = Channel::Alarm { alarm_type };
+        messages.push(
+            MqttMessage::new(
+                &self.mqtt_schema.topic_for(source, &event),
+                json!({"text": text}).to_string(),
+            )
+            .with_qos(QoS::AtLeastOnce),
+        );
+        messages.push(
+            MqttMessage::new(
+                &self.mqtt_schema.topic_for(source, &alarm),
+                json!({"text": alarm_text, "severity": "major"}).to_string(),
+            )
+            .with_qos(QoS::AtLeastOnce)
+            .with_retain(),
+        );
+        messages
     }
 
     /// Converts a custom operation into a workflow command, or runs the command of
@@ -839,20 +1030,10 @@ impl CumulocityConverter {
     ) -> Result<Vec<MqttMessage>, CumulocityMapperError> {
         let operation_id = &c8y_operation.op_id;
         let device_xid = c8y_operation.external_source.external_id.clone();
-        let handlers = self.supported_operations.operation_handlers(
-            &device_xid,
-            &message.topic.name,
-            &self.config.bridge_config.c8y_prefix,
-        );
-
-        if handlers.is_empty() {
-            info!("No matched custom operation handler is found for the subscribed custom operation topics. The operation '{operation_id}' (ID) is ignored.");
-        }
-
-        let Some((on_fragment, custom_handler)) = handlers
-            .iter()
-            .find(|(on_fragment, _)| c8y_operation.extras.contains_key(on_fragment))
+        let Some((on_fragment, custom_handler)) =
+            self.custom_operation_handler(c8y_operation, &message.topic)
         else {
+            debug!("The JSON operation '{operation_id}' matches no operation file and is ignored");
             return Ok(vec![]);
         };
         match custom_handler.workflow_operation() {
@@ -864,12 +1045,12 @@ impl CumulocityConverter {
                     device_xid,
                     cmd_id,
                     command_name.to_string(),
-                    custom_handler,
+                    &custom_handler,
                     message,
                 );
             }
             None => {
-                self.execute_custom_operation(custom_handler, message, operation_id)
+                self.execute_custom_operation(&custom_handler, message, operation_id)
                     .await?;
             }
         }
@@ -878,13 +1059,29 @@ impl CumulocityConverter {
         Ok(vec![])
     }
 
+    /// The operation file handling a custom operation, with the fragment it matches
+    fn custom_operation_handler(
+        &self,
+        operation: &C8yOperation,
+        topic: &Topic,
+    ) -> Option<(String, Operation)> {
+        self.supported_operations
+            .operation_handlers(
+                &operation.external_source.external_id,
+                &topic.name,
+                &self.config.bridge_config.c8y_prefix,
+            )
+            .into_iter()
+            .find(|(on_fragment, _)| operation.extras.contains_key(on_fragment))
+    }
+
     /// Passes the messages through, or reports the error to Cumulocity by setting
     /// the operation to executing then failed
     fn operation_result_messages(
         &self,
         result: Result<Vec<MqttMessage>, CumulocityMapperError>,
         target_xid: &str,
-        op_id: Option<String>,
+        op_id: Option<&str>,
     ) -> Vec<MqttMessage> {
         match result {
             Err(err) => {
@@ -893,32 +1090,45 @@ impl CumulocityConverter {
                     return vec![];
                 };
 
-                let prefix = &self.config.bridge_config.c8y_prefix;
-                let topic = if target_xid == self.entity_cache.main_device_external_id().as_ref() {
-                    Ok(C8yTopic::upstream_topic(prefix))
-                } else {
-                    C8yTopic::ChildSmartRestResponse(target_xid.to_string()).to_topic(prefix)
-                };
-                let Ok(topic) = topic else {
-                    error!("Not reporting the failure to Cumulocity: '{target_xid}' names no SmartREST topic");
-                    return vec![];
-                };
-
-                let c8y_operation = OperationReference::new(
-                    op_id,
-                    self.config.smartrest_use_operation_id,
-                    operation.to_owned(),
-                );
-                // Without an operation ID, Cumulocity fails the oldest executing
-                // operation of this type, so the operation is set to executing first
-                vec![
-                    MqttMessage::new(&topic, c8y_operation.executing()),
-                    MqttMessage::new(&topic, c8y_operation.failed(&err.to_string())),
-                ]
+                self.operation_failed_messages(target_xid, op_id, operation, &err.to_string())
             }
 
             Ok(msgs) => msgs,
         }
+    }
+
+    /// Reports the failure of an operation which has not been started
+    fn operation_failed_messages(
+        &self,
+        target_xid: &str,
+        op_id: Option<&str>,
+        operation: &str,
+        reason: &str,
+    ) -> Vec<MqttMessage> {
+        let prefix = &self.config.bridge_config.c8y_prefix;
+        let topic = if target_xid == self.entity_cache.main_device_external_id().as_ref() {
+            Ok(C8yTopic::upstream_topic(prefix))
+        } else {
+            C8yTopic::ChildSmartRestResponse(target_xid.to_string()).to_topic(prefix)
+        };
+        let Ok(topic) = topic else {
+            error!(
+                "Not reporting the failure to Cumulocity: '{target_xid}' names no SmartREST topic"
+            );
+            return vec![];
+        };
+
+        let c8y_operation = OperationReference::new(
+            op_id.map(<_>::to_owned),
+            self.config.smartrest_use_operation_id,
+            operation.to_owned(),
+        );
+        // Without an operation ID, Cumulocity fails the oldest executing
+        // operation of this type, so the operation is set to executing first
+        vec![
+            MqttMessage::new(&topic, c8y_operation.executing()),
+            MqttMessage::new(&topic, c8y_operation.failed(reason)),
+        ]
     }
 
     async fn post_event_over_http(&mut self, message: &MqttMessage) -> Result<(), ConversionError> {
@@ -1007,14 +1217,14 @@ impl CumulocityConverter {
             .create_supported_operations(external_id, &self.config.bridge_config.c8y_prefix)?)
     }
 
-    /// The Cumulocity operation name and the feature it requires, if that feature
-    /// is disabled
-    fn disabled_feature_for(
+    /// The Cumulocity name of a built-in operation, the feature it requires and
+    /// whether that feature is enabled
+    fn required_feature(
         &self,
         operation: &C8yDeviceControlOperation,
-    ) -> Option<(&'static str, &'static str)> {
+    ) -> Option<(&'static str, &'static str, bool)> {
         let capabilities = &self.config.capabilities;
-        let (c8y_operation, feature, enabled) = match operation {
+        let feature = match operation {
             C8yDeviceControlOperation::Restart(_) => {
                 ("c8y_Restart", "device_restart", capabilities.device_restart)
             }
@@ -1053,7 +1263,7 @@ impl CumulocityConverter {
             ),
             C8yDeviceControlOperation::Custom => return None,
         };
-        (!enabled).then_some((c8y_operation, feature))
+        Some(feature)
     }
 
     /// The built-in `shell_execute` command is only mapped to Cumulocity when the

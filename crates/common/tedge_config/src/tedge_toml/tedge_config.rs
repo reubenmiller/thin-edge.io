@@ -28,6 +28,7 @@ use super::models::HostPort;
 use super::models::MqttPayloadLimit;
 use super::models::PositiveU16;
 use super::models::SecondsOrHumanTime;
+use super::models::SignedFiles;
 use super::models::SoftwareManagementApiFlag;
 use super::models::TemplatesSet;
 use super::models::TopicPrefix;
@@ -78,6 +79,8 @@ pub use tedge_config_macros::ConfigNotSet;
 pub use tedge_config_macros::MultiError;
 pub use tedge_config_macros::ProfileName;
 use tedge_config_macros::*;
+use tedge_signature::RequiredSignatures;
+use tedge_signature::TrustedKeys;
 use tracing::error;
 
 mod mqtt_config;
@@ -332,6 +335,11 @@ impl TEdgeConfig {
             Some(Cloud::Az(profile)) => self.az_mapper_config(&profile)?.device.csr_path.clone(),
             Some(Cloud::Aws(profile)) => self.aws_mapper_config(&profile)?.device.csr_path.clone(),
         })
+    }
+
+    /// The files for which this device requires a signature
+    pub fn required_signatures(&self) -> RequiredSignatures {
+        RequiredSignatures::new(self.signature.required.purposes(), TrustedKeys::default())
     }
 
     pub async fn cloud_root_certs(&self) -> anyhow::Result<CloudHttpConfig> {
@@ -860,6 +868,16 @@ define_tedge_config! {
             /// Auto-upload the operation log once it finishes.
             #[tedge_config(example = "always", example = "never", example = "on-failure", default(variable = "AutoLogUpload::OnFailure"))]
             auto_log_upload: AutoLogUpload,
+
+            /// The programs asked to accept each operation before the mapper acts on it, or none if empty.
+            /// These are the names of executables in /usr/share/tedge/operation-checks.
+            /// An operation is refused as soon as one of them refuses it, fails or is missing.
+            #[tedge_config(example = "check1,check2", default(function = "TemplatesSet::default"))]
+            checks: TemplatesSet,
+
+            /// How long each operation check is given to answer, before the operation is refused
+            #[tedge_config(example = "30s", default(from_str = "30s"))]
+            check_timeout: SecondsOrHumanTime,
         },
 
         availability: {
@@ -1408,6 +1426,13 @@ define_tedge_config! {
                 timeout: SecondsOrHumanTime,
             }
         }
+    },
+
+    signature: {
+        /// The kinds of files which are refused unless they are signed by a key of /etc/tedge-trust/allowed_signers.
+        /// No signature is required if empty.
+        #[tedge_config(example = "software,config,firmware", default(function = "SignedFiles::default"))]
+        required: SignedFiles,
     },
 
     service: {

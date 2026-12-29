@@ -1,0 +1,26 @@
+[package]
+name = "tedge_signature"
+description = "Verifies that a file was signed by somebody trusted for this kind of file"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+base64 = { workspace = true }
+camino = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tedge_test_utils = { workspace = true }
+test-case = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

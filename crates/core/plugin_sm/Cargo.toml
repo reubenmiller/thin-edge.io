@@ -20,6 +20,7 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 tedge_api = { workspace = true }
 tedge_config = { workspace = true }
+tedge_signature = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["process", "rt"] }
@@ -27,6 +28,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+mockito = { workspace = true }
 tedge_test_utils = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
