@@ -31,7 +31,7 @@ impl Execute {
 
     /// Parse the command line into a program and its arguments
     pub fn try_new(command_line: &str) -> Result<Self, ParseError> {
-        let mut args = shell_words::split(command_line)?;
+        let mut args = tedge_utils::plugins::split_command_line(command_line)?;
         if args.is_empty() {
             Err(ParseError)
         } else {
@@ -124,7 +124,8 @@ const TEDGE_BUILTIN_COMMANDS: [&str; 7] = [
 /// The process running `program`
 ///
 /// On Windows, a command built into `tedge` is run by the current `tedge.exe`,
-/// when this process is `tedge.exe`, as is the agent.
+/// when this process is `tedge.exe`, as is the agent,
+/// and a script is run by its interpreter.
 fn new_command(program: &str) -> tokio::process::Command {
     if cfg!(windows) && TEDGE_BUILTIN_COMMANDS.contains(&program) {
         if let Some(tedge) = std::env::current_exe().ok().filter(|exe| {
@@ -136,7 +137,7 @@ fn new_command(program: &str) -> tokio::process::Command {
             return command;
         }
     }
-    tokio::process::Command::new(program)
+    tedge_utils::plugins::script_command(program).into()
 }
 
 /// On Unix, a process killed by a signal is reported with this signal: nothing to change
@@ -394,6 +395,29 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("process {pid} is still running");
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn a_powershell_script_is_run_from_its_windows_path() {
+        let ttd = tedge_test_utils::fs::TempTedgeDir::new();
+        let script = ttd
+            .file("greet.ps1")
+            .with_raw_content("param($name) Write-Output \"hello $name\"")
+            .path_buf();
+        let mut actor = spawn_script_actor();
+
+        let command = Execute::try_new(&format!("{script} world")).unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(30), actor.await_response(command))
+            .await
+            .expect("execution timeout")
+            .expect("result send error")
+            .expect("execution error");
+
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "hello world"
+        );
     }
 
     #[tokio::test]

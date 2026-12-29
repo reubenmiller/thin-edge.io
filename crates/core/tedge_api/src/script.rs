@@ -44,7 +44,7 @@ impl FromStr for ShellScript {
     type Err = String;
 
     fn from_str(command_line: &str) -> Result<Self, Self::Err> {
-        let mut args = shell_words::split(command_line)
+        let mut args = tedge_utils::plugins::split_command_line(command_line)
             .map_err(|err| format!("invalid script: {command_line}: {err}"))?;
         if args.is_empty() {
             Err("invalid script: empty".to_string())
@@ -72,7 +72,7 @@ impl Display for ShellScript {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut args = vec![self.command.clone()];
         args.append(&mut self.args.clone());
-        f.write_str(&shell_words::join(args))
+        f.write_str(&tedge_utils::plugins::join_command_line(args))
     }
 }
 
