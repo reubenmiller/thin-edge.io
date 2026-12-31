@@ -21,6 +21,11 @@ name: broker-evidence
 #   (tests/broker-bench/flashwear.sh), which has to stay next to nothing;
 #   mosquitto, which saves every 30 minutes, is the reference.
 #
+# - little memory: with as much as a small device has, and far more to queue
+#   for offline sessions, the broker has to stay responsive
+#   (tests/broker-bench/smallmem.sh). Without limits it does not, which the
+#   control shows.
+#
 # Runs on demand, weekly, and on pushes to spike/** branches (fork runs, as a
 # workflow can only be started by hand once it is on the default branch).
 
@@ -61,7 +66,8 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        # armv7 is not used here, but is for tests on a small device
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -304,6 +310,58 @@ jobs:
             cat fulldisk.log 2>/dev/null
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  smallmem:
+    name: Little memory (${{ matrix.name }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: limits by the memory there is
+            memory: 24M
+            expect: pass
+          # A Luckfox Pico: Linux has 33 MiB, and the broker gets about 12
+          - name: limits of a device with 33 MiB
+            memory: 12M
+            limits: '"max_queued_bytes: 540672" "max_total_queued_bytes: 1081344"'
+            expect: pass
+          - name: no limits (control)
+            memory: 12M
+            limits: '"max_queued_bytes: 0" "max_total_queued_bytes: 0"'
+            expect: fail
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: tedge-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/tedge
+      - name: More to queue than there is memory
+        env:
+          EXPECT: ${{ matrix.expect }}
+          NAME: ${{ matrix.name }}
+        run: |
+          chmod +x "$RUNNER_TEMP/tedge/tedge"
+          go build -o smallmem ./cmd/smallmem
+          status=0
+          sudo ./smallmem.sh "$RUNNER_TEMP/tedge/tedge" ${{ matrix.memory }} ${{ matrix.limits }} > smallmem.log 2>&1 || status=$?
+          cat smallmem.log
+          { echo "### Little memory: $NAME"; echo '```'; cat smallmem.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$EXPECT" = pass ]; then exit "$status"; fi
+          # The control must fail, or the test proves nothing
+          grep -q '^FAIL with' smallmem.log
+      - name: The broker's log
+        if: always()
+        run: sudo sh -c 'tail -n 40 /tmp/smallmem.*/broker.log' || true
 
   flashwear:
     name: Flash wear

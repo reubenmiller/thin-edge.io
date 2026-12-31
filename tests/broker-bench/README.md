@@ -80,6 +80,20 @@ sudo ./flashwear.sh mosquitto /usr/sbin/mosquitto 2m
 
 With `MAX_KIB_PER_MIN` set, it fails if the broker writes more than that.
 
+## Little memory
+
+`smallmem.sh` runs the broker with a limit on its memory, as a small device has,
+while clients publish far more for sessions that are offline than it can queue
+(`cmd/smallmem`). It must drop what does not fit, answer within seconds all the
+time, and lose nothing for a client that is connected. It needs root and systemd:
+
+```sh
+go build -o smallmem ./cmd/smallmem
+sudo ./smallmem.sh /path/to/tedge 24M
+```
+
+`smallmem -mqtt <address>` puts the same load on a broker on a real device.
+
 ## Power cuts
 
 `powercut.sh` and `cmd/powercut` check that every acknowledged message

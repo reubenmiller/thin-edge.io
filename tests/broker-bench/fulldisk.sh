@@ -64,6 +64,8 @@ jetstream {
 mqtt {
   listen: ${mqtt#tcp://}
   max_queued_messages: 1000000
+  max_queued_bytes: 0
+  max_total_queued_bytes: 0
 }
 EOF
 
