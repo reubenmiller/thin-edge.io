@@ -21,6 +21,15 @@ type Conn struct {
 	r *bufio.Reader
 }
 
+// Disconnect tells the broker that the client leaves, and closes the connection.
+// Without it, the broker may learn of that late or never, such as from the
+// emulated network of a virtual device.
+func (c *Conn) Disconnect() {
+	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = c.Write([]byte{0xe0, 0})
+	_ = c.Close()
+}
+
 // Connect opens a connection with keep alive off
 func Connect(addr, id string, clean bool) (*Conn, error) {
 	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)

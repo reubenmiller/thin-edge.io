@@ -92,6 +92,21 @@ go build -o smallmem ./cmd/smallmem
 sudo ./smallmem.sh /path/to/tedge 24M
 ```
 
+`vdevice.sh` does the same on a virtual device: an emulated board with one
+Cortex-A7 core, 33 MiB of memory for Linux and a disk as slow as an SD card. The
+kernel, the program and the broker's files share that memory, as on a real one.
+It needs QEMU, but no root, and runs on macOS, too:
+
+```sh
+./vdevice.sh /path/to/tedge-for-armv7
+# A board of which Linux gets 21 MiB
+MEMORY=42 ./vdevice.sh /path/to/tedge-for-armv7
+# Without limits: the kernel ends the broker, as it runs out of memory
+./vdevice.sh /path/to/tedge-for-armv7 "max_queued_bytes: 0" "max_total_queued_bytes: 0"
+```
+
+It shows what fits into the memory, not how fast a real device is.
+
 `smallmem -mqtt <address>` puts the same load on a broker on a real device.
 
 ## Power cuts

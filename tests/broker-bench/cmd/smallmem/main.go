@@ -70,7 +70,7 @@ func offlineID(i int) string { return fmt.Sprintf("smallmem-offline-%d", i) }
 // end removes the session of a client
 func end(addr, id string) {
 	if c, err := mqttraw.Connect(addr, id, true); err == nil {
-		c.Close()
+		c.Disconnect()
 	}
 }
 
@@ -84,7 +84,7 @@ func run(addr string, duration time.Duration, offline, size, pubs int, maxWait t
 		if err != nil {
 			return err
 		}
-		c.Close()
+		c.Disconnect()
 	}
 	const liveID = "smallmem-live"
 	live, liveGot, err := subscriber(addr, liveID, false, "small/live/#", until)
@@ -92,7 +92,7 @@ func run(addr string, duration time.Duration, offline, size, pubs int, maxWait t
 		return err
 	}
 	defer end(addr, liveID)
-	defer live.Close()
+	defer live.Disconnect()
 
 	var sent, liveSent atomic.Int64
 	failed := make(chan error, pubs+3)
@@ -102,7 +102,7 @@ func run(addr string, duration time.Duration, offline, size, pubs int, maxWait t
 			failed <- err
 			return
 		}
-		defer c.Close()
+		defer c.Disconnect()
 		for time.Now().Before(stop) {
 			if err := c.Publish(topic, n, size, 1, 100); err != nil {
 				failed <- fmt.Errorf("%s: %w", name, err)
@@ -179,7 +179,7 @@ func run(addr string, duration time.Duration, offline, size, pubs int, maxWait t
 		got := new(atomic.Int64)
 		go func() { _ = c.Receive(got) }()
 		quiet(got)
-		c.Close()
+		c.Disconnect()
 		end(addr, offlineID(i))
 		fmt.Printf("was offline: got %d messages\n", got.Load())
 		if i == 0 && got.Load() == 0 {

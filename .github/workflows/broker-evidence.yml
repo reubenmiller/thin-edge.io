@@ -26,6 +26,10 @@ name: broker-evidence
 #   (tests/broker-bench/smallmem.sh). Without limits it does not, which the
 #   control shows.
 #
+# - virtual device: the same on an emulated board with an armv7 CPU, 33 or
+#   21 MiB of memory and a disk as slow as an SD card
+#   (tests/broker-bench/vdevice.sh).
+#
 # Runs on demand, weekly, and on pushes to spike/** branches (fork runs, as a
 # workflow can only be started by hand once it is on the default branch).
 
@@ -362,6 +366,66 @@ jobs:
       - name: The broker's log
         if: always()
         run: sudo sh -c 'tail -n 40 /tmp/smallmem.*/broker.log' || true
+
+  vdevice:
+    name: Virtual device (${{ matrix.name }})
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # As on a Luckfox Pico, a board with 64 MiB of which Linux has 33
+          - name: 33 MiB
+            memory: 54
+            expect: pass
+          - name: 21 MiB
+            memory: 42
+            expect: pass
+          - name: 33 MiB, no limits (control)
+            memory: 54
+            limits: '"max_queued_bytes: 0" "max_total_queued_bytes: 0"'
+            expect: fail
+    defaults:
+      run:
+        working-directory: tests/broker-bench
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/broker-bench/go.mod
+          cache-dependency-path: tests/broker-bench/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: tedge-armv7-unknown-linux-musleabihf
+          path: ${{ runner.temp }}/tedge
+      - name: Keep the kernel of the device
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/tedge-vdevice
+          key: vdevice-${{ hashFiles('tests/broker-bench/vdevice.sh') }}
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends qemu-system-arm e2fsprogs cpio
+      - name: More to queue than there is memory
+        env:
+          EXPECT: ${{ matrix.expect }}
+          NAME: ${{ matrix.name }}
+          MEMORY: ${{ matrix.memory }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          status=0
+          ./vdevice.sh "$RUNNER_TEMP/tedge/tedge" ${{ matrix.limits }} > vdevice.log 2>&1 || status=$?
+          cat vdevice.log
+          { echo "### Virtual device: $NAME"; echo '```'; cat vdevice.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$EXPECT" = pass ]; then exit "$status"; fi
+          # The control must run out of memory, or the test proves nothing
+          grep -q 'Out of memory: Killed process .*(tedge-broker)' vdevice.log
+      - name: The device's console
+        if: always()
+        run: tail -n 60 "$RUNNER_TEMP"/vdevice.*/console.log || true
 
   flashwear:
     name: Flash wear
