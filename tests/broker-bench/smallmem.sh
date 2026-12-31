@@ -68,7 +68,7 @@ group=/sys/fs/cgroup$(systemctl show --property=ControlGroup --value "$unit.serv
 
 status=0
 "$smallmem" -mqtt "127.0.0.1:$port" -duration "${DURATION:-30s}" || status=$?
-grep -m 1 "Queues up to" "$work/broker.log" || true
+grep -m 1 "Limits of the MQTT queues" "$work/broker.log" || true
 if [ -r "$group/memory.events" ]; then
     awk '$1 == "anon" || $1 == "shmem" || $1 == "file" { printf "%s %.1f MiB, ", $1, $2 / 1048576 } END { print "at the end" }' "$group/memory.stat"
     echo "waited for memory: $(grep '^full' "$group/memory.pressure" 2>/dev/null || echo unknown)"

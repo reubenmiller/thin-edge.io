@@ -2476,7 +2476,7 @@ async fn the_queues_of_all_sessions_have_a_limit_together() {
 
 #[tokio::test]
 async fn a_session_that_ends_leaves_its_room_to_the_others() {
-    let mqtt = broker("", "", None);
+    let mqtt = broker("", "max_total_queued_bytes: 100000", None);
     for ack_one in [false, true] {
         let mut client = Client::resume(&mqtt, "dev").await;
         client.subscribe("t", 1).await;

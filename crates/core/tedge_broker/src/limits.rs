@@ -11,6 +11,7 @@ use crate::config::MQTT_MAX_PAYLOAD;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tracing::info;
 use tracing::warn;
 
@@ -84,11 +85,11 @@ impl Limits {
 
     fn report(&self, ram: u64) {
         let show = |bytes: usize| match bytes {
-            usize::MAX => "any number of".to_string(),
-            bytes => bytes.to_string(),
+            usize::MAX => "none".to_string(),
+            bytes => format!("{bytes} bytes"),
         };
         info!(
-            "Queues up to {} bytes for an MQTT session and {} for all of them, with {} MiB of memory",
+            "Limits of the MQTT queues: {} for a session, {} for all of them, with {} MiB of memory",
             show(self.session),
             show(self.sessions),
             ram / MIB
@@ -167,7 +168,8 @@ fn cgroup_limit(groups: &str, root: &Path) -> Option<u64> {
     limits.min()
 }
 
-/// What the queues of all MQTT sessions hold together
+/// What the queues of all MQTT sessions hold together, give or take a
+/// [step](Budget::step) for each
 pub(crate) struct Budget {
     limit: usize,
     used: AtomicUsize,
@@ -187,6 +189,7 @@ impl Budget {
     /// Sessions whose clients are offline leave a quarter to the others. And
     /// a connected client can always have a few messages waiting: it goes on,
     /// if slower, whatever is queued for others.
+    #[inline]
     pub fn has_room(&self, online: bool, queued: usize, size: usize) -> bool {
         if self.limit == usize::MAX {
             return true;
@@ -206,16 +209,15 @@ impl Budget {
         (self.limit / 32).min(64 * KIB as usize)
     }
 
-    pub fn add(&self, bytes: usize) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    pub fn remove(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    /// By how much a session has to change what it takes before that is
+    /// counted. All connections share the counter: changing it with each
+    /// message took a third of the throughput on four cores.
+    fn step(&self) -> usize {
+        (self.limit / 256).clamp(1, 64 * KIB as usize)
     }
 
     /// What was counted as `old` bytes takes `new` now
-    pub fn change(&self, old: usize, new: usize) {
+    fn change(&self, old: usize, new: usize) {
         // Wraps around where it shrinks, as intended
         self.used
             .fetch_add(new.wrapping_sub(old), Ordering::Relaxed);
@@ -224,6 +226,47 @@ impl Budget {
     #[cfg(test)]
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+}
+
+/// What one session takes of a [Budget], given back when it is dropped
+pub(crate) struct Share {
+    budget: Arc<Budget>,
+    counted: AtomicUsize,
+    /// See [Budget::step]
+    step: usize,
+}
+
+impl Share {
+    pub fn new(budget: Arc<Budget>) -> Share {
+        Share {
+            step: budget.step(),
+            budget,
+            counted: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// The session takes so many bytes now
+    #[inline]
+    pub fn set(&self, bytes: usize) {
+        let counted = self.counted.load(Ordering::Relaxed);
+        // A session with an empty queue takes nothing, or many of them would
+        // add up
+        let emptied = bytes == 0 && counted > 0;
+        if emptied || bytes.abs_diff(counted) >= self.step {
+            let before = self.counted.swap(bytes, Ordering::Relaxed);
+            self.budget.change(before, bytes);
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.set(0);
     }
 }
 
@@ -330,20 +373,37 @@ mod tests {
         let budget = Budget::new(1000);
         // One message always fits
         assert!(budget.has_room(false, 0, 5000));
-        budget.add(700);
+        budget.change(0, 700);
         assert!(budget.has_room(false, 0, 50));
         assert!(!budget.has_room(false, 0, 51));
         assert!(budget.has_room(true, 100, 300));
         assert!(!budget.has_room(true, 100, 301));
-        budget.add(300);
+        budget.change(0, 300);
         // A connected client goes on, with a little
         assert!(budget.has_room(true, 0, 5000));
         assert!(budget.has_room(true, 21, 10));
         assert!(!budget.has_room(true, 22, 10));
         budget.change(300, 100);
         assert_eq!(budget.used(), 800);
-        budget.change(100, 200);
-        budget.remove(900);
+        budget.change(800, 0);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_session_counts_what_it_takes_in_steps() {
+        let budget = Arc::new(Budget::new(256 * 100));
+        let (one, other) = (Share::new(budget.clone()), Share::new(budget.clone()));
+        one.set(99);
+        assert_eq!(budget.used(), 0);
+        one.set(150);
+        other.set(1000);
+        assert_eq!(budget.used(), 1150);
+        one.set(51);
+        assert_eq!(budget.used(), 1150);
+        // Nothing is left of an empty queue
+        one.set(0);
+        assert_eq!(budget.used(), 1000);
+        drop(other);
         assert_eq!(budget.used(), 0);
     }
 }

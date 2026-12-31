@@ -134,7 +134,7 @@ or the memory limit of the container or service (`MemoryMax=`) that the broker r
 `tedge config get` does not show them, but the broker logs what it uses for MQTT sessions when it starts:
 
 ```text
-Queues up to 540672 bytes for an MQTT session and 1081344 for all of them, with 33 MiB of memory
+Limits of the MQTT queues: 540672 bytes for a session, 1081344 bytes for all of them, with 33 MiB of memory
 ```
 
 | Memory | One session | All sessions | Largest packet |

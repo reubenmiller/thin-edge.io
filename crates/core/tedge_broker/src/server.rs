@@ -19,6 +19,7 @@ use crate::jetstream::Router;
 use crate::leaf::Leaf;
 use crate::limits::Budget;
 use crate::limits::Limits;
+use crate::limits::Share;
 use crate::protocol::encode_msg;
 use crate::protocol::is_internal;
 use crate::protocol::is_reserved_reply;
@@ -292,11 +293,11 @@ pub(crate) struct ClientHandle {
     /// queue, but count towards its limits: see [Self::set_kept]
     kept: AtomicUsize,
     kept_bytes: AtomicUsize,
-    /// Bytes sent to the client that it has not acknowledged: they take no
-    /// room in its queue, but of the budget
-    unacknowledged: AtomicUsize,
-    /// What the queues of all MQTT sessions may take
-    budget: Option<Arc<Budget>>,
+    /// What the queue takes of the budget of all MQTT sessions
+    share: Option<Share>,
+    /// What messages take of it that were sent and are not acknowledged: they
+    /// take no room in the queue
+    unacknowledged: Option<Share>,
     /// Subscriptions that reached their auto-unsubscribe limit, which the
     /// connection still has in its list
     finished_subs: AtomicUsize,
@@ -351,8 +352,8 @@ impl ClientHandle {
             queued_bytes: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
             kept_bytes: AtomicUsize::new(0),
-            unacknowledged: AtomicUsize::new(0),
-            budget,
+            share: budget.clone().map(Share::new),
+            unacknowledged: budget.map(Share::new),
             finished_subs: AtomicUsize::new(0),
         })
     }
@@ -371,16 +372,23 @@ impl ClientHandle {
 
     /// Whether the bytes in the queue are counted
     fn is_counted(&self) -> bool {
-        self.max_queued_bytes != usize::MAX || self.budget.is_some()
+        self.max_queued_bytes != usize::MAX || self.share.is_some()
     }
 
     /// Counts a message of this size in the queue
+    #[inline]
     fn count(&self, size: usize) {
         if self.is_counted() {
-            self.queued_bytes.fetch_add(size, Ordering::Relaxed);
+            let before = self.queued_bytes.fetch_add(size, Ordering::Relaxed);
+            self.share_queue(before.wrapping_add(size));
         }
-        if let Some(budget) = &self.budget {
-            budget.add(size);
+    }
+
+    /// Takes what the queue holds, and what is kept, out of the budget
+    #[inline]
+    fn share_queue(&self, queued: usize) {
+        if let Some(share) = &self.share {
+            share.set(queued.saturating_add(self.kept_bytes.load(Ordering::Relaxed)));
         }
     }
 
@@ -392,6 +400,7 @@ impl ClientHandle {
     }
 
     /// [Self::has_room] behind so many messages in the queue itself
+    #[inline]
     fn has_room_behind(&self, queued: usize, size: usize) -> bool {
         let kept = self.kept.load(Ordering::Relaxed);
         if kept > 0 && kept + queued >= self.tx.max_capacity() {
@@ -406,8 +415,8 @@ impl ClientHandle {
             return false;
         }
         let online = self.backpressure.load(Ordering::Relaxed);
-        let budget = self.budget.as_ref();
-        budget.is_none_or(|b| b.has_room(online, queued, size))
+        let share = self.share.as_ref();
+        share.is_none_or(|s| s.budget().has_room(online, queued, size))
     }
 
     /// Whether a message would be dropped now, because the queue is full and
@@ -437,14 +446,17 @@ impl ClientHandle {
         }
     }
 
-    /// Whether a message will stay in the queue for a while, as the client is
-    /// offline or far behind. Copies of large ones do not pay for a client that
-    /// may still catch up.
+    /// Whether a message is copied out of the buffer it was read into. It is a
+    /// slice of that buffer and keeps all of it, up to [Limits::read], in
+    /// memory. That is done for a client that is offline, or so far behind that
+    /// memory gets short, unless the message takes much of the buffer itself.
+    #[inline]
     fn keeps_long(&self, msg: &Message) -> bool {
         self.drop_when_full
             && self.is_counted()
             && (!self.backpressure.load(Ordering::Relaxed)
-                || (queued(self) >= COMPACT_BACKLOG && queued_size(msg) < COMPACT_BELOW))
+                || (self.queued_bytes.load(Ordering::Relaxed) >= self.max_queued_bytes / 2
+                    && queued_size(msg) < COMPACT_BELOW))
     }
 
     /// A message was taken out of the queue
@@ -454,12 +466,11 @@ impl ClientHandle {
 
     /// Messages of this size in all were taken out of the queue. Told once for
     /// a batch, as publishers use the same counter.
+    #[inline]
     fn received_bytes(&self, size: usize) {
         if self.is_counted() {
-            self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
-        }
-        if let Some(budget) = &self.budget {
-            budget.remove(size);
+            let before = self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.share_queue(before.wrapping_sub(size));
         }
     }
 
@@ -468,18 +479,15 @@ impl ClientHandle {
     /// They count towards the limits, or the queue would grow by another
     /// full queue each time.
     pub(crate) fn set_kept(&self, messages: usize, bytes: usize) {
-        let before = self.kept_bytes.swap(bytes, Ordering::Relaxed);
+        self.kept_bytes.store(bytes, Ordering::Relaxed);
         self.kept.store(messages, Ordering::Relaxed);
-        if let Some(budget) = &self.budget {
-            budget.change(before, bytes);
-        }
+        self.share_queue(self.queued_bytes.load(Ordering::Relaxed));
     }
 
     /// Bytes that an MQTT client was sent and has not acknowledged
     pub(crate) fn set_unacknowledged(&self, bytes: usize) {
-        let before = self.unacknowledged.swap(bytes, Ordering::Relaxed);
-        if let Some(budget) = &self.budget {
-            budget.change(before, bytes);
+        if let Some(share) = &self.unacknowledged {
+            share.set(bytes);
         }
     }
 
@@ -496,17 +504,6 @@ impl ClientHandle {
     pub(crate) fn caught_up(&self) {
         if self.lagging.load(Ordering::Relaxed) {
             self.lagging.store(false, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for ClientHandle {
-    /// What was still queued for a session that ended is gone
-    fn drop(&mut self) {
-        if let Some(budget) = &self.budget {
-            for bytes in [&self.queued_bytes, &self.kept_bytes, &self.unacknowledged] {
-                budget.remove(bytes.load(Ordering::Relaxed));
-            }
         }
     }
 }
@@ -682,12 +679,8 @@ impl Drop for Held {
     }
 }
 
-/// Messages queued for an MQTT session that is online from which further ones
-/// are copied out of the buffer they were read into, as all are for one that is
-/// offline. A message is a slice of that buffer and keeps all of it, up to
-/// [Limits::read], in memory.
-const COMPACT_BACKLOG: usize = 256;
-/// Larger messages take much of that buffer themselves
+/// Messages for a connected client are only copied out of the buffer they were
+/// read into if they are smaller: see [ClientHandle::keeps_long]
 const COMPACT_BELOW: usize = 16 * 1024;
 
 /// A copy of a message that takes only the memory it needs
