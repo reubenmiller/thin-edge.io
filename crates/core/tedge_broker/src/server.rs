@@ -17,6 +17,8 @@ use crate::jetstream::api::subject_matches;
 use crate::jetstream::JetStream;
 use crate::jetstream::Router;
 use crate::leaf::Leaf;
+use crate::limits::Budget;
+use crate::limits::Limits;
 use crate::protocol::encode_msg;
 use crate::protocol::is_internal;
 use crate::protocol::is_reserved_reply;
@@ -94,6 +96,9 @@ const BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
 /// once they do not, so a busy publisher needs few system calls and an idle
 /// connection keeps a small buffer.
 const READ_BUFFER: usize = 512;
+/// The most that is read at a time, on a device that is not small
+/// ([Limits::read])
+#[cfg(test)]
 const MAX_READ: usize = 64 * 1024;
 /// Messages are written to a client in batches of about this size
 const WRITE_BATCH: usize = 64 * 1024;
@@ -120,6 +125,7 @@ const MAX_TRACKED_REPLIES: usize = 4096;
 
 pub(crate) struct Broker {
     pub(crate) config: BrokerConfig,
+    pub(crate) limits: Limits,
     server_id: String,
     /// The last lookup of [Router::route] in the home account, which
     /// JetStream calls for every message it delivers, mostly to the same
@@ -286,6 +292,11 @@ pub(crate) struct ClientHandle {
     /// queue, but count towards its limits: see [Self::set_kept]
     kept: AtomicUsize,
     kept_bytes: AtomicUsize,
+    /// Bytes sent to the client that it has not acknowledged: they take no
+    /// room in its queue, but of the budget
+    unacknowledged: AtomicUsize,
+    /// What the queues of all MQTT sessions may take
+    budget: Option<Arc<Budget>>,
     /// Subscriptions that reached their auto-unsubscribe limit, which the
     /// connection still has in its list
     finished_subs: AtomicUsize,
@@ -304,6 +315,27 @@ impl ClientHandle {
         drop_when_full: bool,
         max_queued_bytes: usize,
     ) -> Arc<Self> {
+        ClientHandle::with_budget(id, tx, drop_when_full, max_queued_bytes, None)
+    }
+
+    /// An MQTT session, whose queue is also full once those of all sessions
+    /// take the `budget`
+    pub(crate) fn session(
+        id: u64,
+        tx: mpsc::Sender<Outbound>,
+        max_queued_bytes: usize,
+        budget: Arc<Budget>,
+    ) -> Arc<Self> {
+        ClientHandle::with_budget(id, tx, true, max_queued_bytes, Some(budget))
+    }
+
+    fn with_budget(
+        id: u64,
+        tx: mpsc::Sender<Outbound>,
+        drop_when_full: bool,
+        max_queued_bytes: usize,
+        budget: Option<Arc<Budget>>,
+    ) -> Arc<Self> {
         Arc::new(ClientHandle {
             id,
             tx,
@@ -319,6 +351,8 @@ impl ClientHandle {
             queued_bytes: AtomicUsize::new(0),
             kept: AtomicUsize::new(0),
             kept_bytes: AtomicUsize::new(0),
+            unacknowledged: AtomicUsize::new(0),
+            budget,
             finished_subs: AtomicUsize::new(0),
         })
     }
@@ -329,13 +363,25 @@ impl ClientHandle {
         if !self.has_room(size) {
             return Err(mpsc::error::TrySendError::Full(out));
         }
-        if self.max_queued_bytes == usize::MAX {
-            return self.tx.try_send(out);
+        self.count(size);
+        self.tx
+            .try_send(out)
+            .inspect_err(|_| self.received_bytes(size))
+    }
+
+    /// Whether the bytes in the queue are counted
+    fn is_counted(&self) -> bool {
+        self.max_queued_bytes != usize::MAX || self.budget.is_some()
+    }
+
+    /// Counts a message of this size in the queue
+    fn count(&self, size: usize) {
+        if self.is_counted() {
+            self.queued_bytes.fetch_add(size, Ordering::Relaxed);
         }
-        self.queued_bytes.fetch_add(size, Ordering::Relaxed);
-        self.tx.try_send(out).inspect_err(|_| {
-            self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
-        })
+        if let Some(budget) = &self.budget {
+            budget.add(size);
+        }
     }
 
     /// Whether a message of this size fits, given what is
@@ -351,13 +397,17 @@ impl ClientHandle {
         if kept > 0 && kept + queued >= self.tx.max_capacity() {
             return false;
         }
-        if self.max_queued_bytes == usize::MAX {
+        if !self.is_counted() {
             return true;
         }
-        match self.queued_bytes.load(Ordering::Relaxed) + self.kept_bytes.load(Ordering::Relaxed) {
-            0 => true,
-            queued => queued.saturating_add(size) <= self.max_queued_bytes,
+        let queued =
+            self.queued_bytes.load(Ordering::Relaxed) + self.kept_bytes.load(Ordering::Relaxed);
+        if queued > 0 && queued.saturating_add(size) > self.max_queued_bytes {
+            return false;
         }
+        let online = self.backpressure.load(Ordering::Relaxed);
+        let budget = self.budget.as_ref();
+        budget.is_none_or(|b| b.has_room(online, queued, size))
     }
 
     /// Whether a message would be dropped now, because the queue is full and
@@ -379,20 +429,22 @@ impl ClientHandle {
         if !self.dropping.swap(true, Ordering::Relaxed) {
             warn!(
                 "Queue of client {} is full ({} messages); dropping new messages for it \
-                 until it has room (see max_queued_messages and max_queued_bytes)",
+                 until it has room (see max_queued_messages, max_queued_bytes and \
+                 max_total_queued_bytes)",
                 self.id,
                 queued(self) + self.kept.load(Ordering::Relaxed)
             );
         }
     }
 
-    /// Whether messages pile up in the queue of a client that is offline or
-    /// cannot keep up
-    fn keeps_long(&self) -> bool {
+    /// Whether a message will stay in the queue for a while, as the client is
+    /// offline or far behind. Copies of large ones do not pay for a client that
+    /// may still catch up.
+    fn keeps_long(&self, msg: &Message) -> bool {
         self.drop_when_full
-            && self.max_queued_bytes != usize::MAX
-            && !self.backpressure.load(Ordering::Relaxed)
-            && queued(self) + self.kept.load(Ordering::Relaxed) >= COMPACT_BACKLOG
+            && self.is_counted()
+            && (!self.backpressure.load(Ordering::Relaxed)
+                || (queued(self) >= COMPACT_BACKLOG && queued_size(msg) < COMPACT_BELOW))
     }
 
     /// A message was taken out of the queue
@@ -403,8 +455,11 @@ impl ClientHandle {
     /// Messages of this size in all were taken out of the queue. Told once for
     /// a batch, as publishers use the same counter.
     fn received_bytes(&self, size: usize) {
-        if self.max_queued_bytes != usize::MAX {
+        if self.is_counted() {
             self.queued_bytes.fetch_sub(size, Ordering::Relaxed);
+        }
+        if let Some(budget) = &self.budget {
+            budget.remove(size);
         }
     }
 
@@ -413,8 +468,19 @@ impl ClientHandle {
     /// They count towards the limits, or the queue would grow by another
     /// full queue each time.
     pub(crate) fn set_kept(&self, messages: usize, bytes: usize) {
-        self.kept_bytes.store(bytes, Ordering::Relaxed);
+        let before = self.kept_bytes.swap(bytes, Ordering::Relaxed);
         self.kept.store(messages, Ordering::Relaxed);
+        if let Some(budget) = &self.budget {
+            budget.change(before, bytes);
+        }
+    }
+
+    /// Bytes that an MQTT client was sent and has not acknowledged
+    pub(crate) fn set_unacknowledged(&self, bytes: usize) {
+        let before = self.unacknowledged.swap(bytes, Ordering::Relaxed);
+        if let Some(budget) = &self.budget {
+            budget.change(before, bytes);
+        }
     }
 
     /// The client of an MQTT session connected or disconnected. While it is
@@ -430,6 +496,17 @@ impl ClientHandle {
     pub(crate) fn caught_up(&self) {
         if self.lagging.load(Ordering::Relaxed) {
             self.lagging.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ClientHandle {
+    /// What was still queued for a session that ended is gone
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            for bytes in [&self.queued_bytes, &self.kept_bytes, &self.unacknowledged] {
+                budget.remove(bytes.load(Ordering::Relaxed));
+            }
         }
     }
 }
@@ -512,9 +589,7 @@ impl Held {
                 // The place reserved for this message counts as queued already
                 Ok(Ok(permit)) if client.has_room_behind(queued(&client) - 1, size) => {
                     if let Some(out) = self.out.take() {
-                        if client.max_queued_bytes != usize::MAX {
-                            client.queued_bytes.fetch_add(size, Ordering::Relaxed);
-                        }
+                        client.count(size);
                         permit.send(out);
                     }
                     return;
@@ -607,10 +682,13 @@ impl Drop for Held {
     }
 }
 
-/// Messages queued for an MQTT session that is offline from which further ones
-/// are copied out of the buffer they were read into. A message is a slice of
-/// that buffer and keeps all of it, up to [MAX_READ], in memory.
-const COMPACT_BACKLOG: usize = 64;
+/// Messages queued for an MQTT session that is online from which further ones
+/// are copied out of the buffer they were read into, as all are for one that is
+/// offline. A message is a slice of that buffer and keeps all of it, up to
+/// [Limits::read], in memory.
+const COMPACT_BACKLOG: usize = 256;
+/// Larger messages take much of that buffer themselves
+const COMPACT_BELOW: usize = 16 * 1024;
 
 /// A copy of a message that takes only the memory it needs
 fn compacted(msg: &Message) -> Message {
@@ -675,6 +753,7 @@ impl Broker {
     pub fn with_security(config: BrokerConfig, tls: Option<Tls>, auth: Authenticator) -> Arc<Self> {
         Arc::new(Broker {
             connections: Connections::new(config.max_connections),
+            limits: Limits::new(&config),
             config,
             server_id: format!("TEDGE{:016X}", fastrand::u64(..)),
             route_cache: Mutex::new(RouteCache::default()),
@@ -903,7 +982,7 @@ impl Broker {
         let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE);
         Connection {
             broker: self.clone(),
-            client: ClientHandle::limited(id, tx, false, self.config.max_pending),
+            client: ClientHandle::limited(id, tx, false, self.limits.pending),
             options: ConnectOptions::default(),
             subs: HashMap::new(),
             rx,
@@ -1370,7 +1449,7 @@ impl Broker {
             _ => 0,
         };
         let out = Outbound {
-            msg: match sub.client.keeps_long() {
+            msg: match sub.client.keeps_long(msg) {
                 true => Arc::new(compacted(msg)),
                 false => msg.clone(),
             },
@@ -1508,6 +1587,33 @@ impl Broker {
     }
 }
 
+/// Gives a NATS client that falls behind a moment to catch up with the messages
+/// of a stream, which come as fast as they can be read, before it is taken for a
+/// slow consumer. On a single core it may not have had a chance to run. A client
+/// that does not catch up holds up the others only once, until it has.
+fn pace(client: &ClientHandle) {
+    if !is_behind(client) {
+        // Not as soon as it is a little below, or it would be waited for all the time
+        if queued(client) < stall_queue(client) / 4
+            && client.queued_bytes.load(Ordering::Relaxed) < client.max_queued_bytes / 8
+        {
+            client.caught_up();
+        }
+        return;
+    }
+    if client.lagging.load(Ordering::Relaxed) {
+        return;
+    }
+    let deadline = Instant::now() + STALL;
+    while is_behind(client) {
+        if Instant::now() >= deadline || client.tx.is_closed() || client.closed.is_cancelled() {
+            client.lagging.store(true, Ordering::Relaxed);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 impl Router for Broker {
     /// Looks the subscribers up once for messages to the same subject in a
     /// row, as long as no subscription changes in between: a pull request
@@ -1515,6 +1621,7 @@ impl Router for Broker {
     fn route(&self, to: &[u8], msg: Message) -> usize {
         let home = self.home();
         let msg = Arc::new(msg);
+        let mut paced = None;
         let mut delivered = {
             let generation = home.generation.load(Ordering::Acquire);
             let mut cache = self.route_cache.lock().unwrap();
@@ -1528,7 +1635,7 @@ impl Router for Broker {
                 subject.extend_from_slice(to);
                 cache.generation = generation;
             }
-            self.deliver_all(
+            let delivered = self.deliver_all(
                 home,
                 to,
                 &cache.matches,
@@ -1538,8 +1645,16 @@ impl Router for Broker {
                 None,
                 None,
                 false,
-            )
+            );
+            let mut clients = cache.matches.iter().map(|sub| &sub.client);
+            if let Some(client) = clients.find(|c| !c.drop_when_full) {
+                paced = Some(client.clone());
+            }
+            delivered
         };
+        if let Some(client) = paced {
+            pace(&client);
+        }
         // Such as the answer to an API request from another account
         if to == msg.subject {
             delivered += self.forward(home, &msg, SERVER_CLIENT_ID, 0);
@@ -1550,6 +1665,10 @@ impl Router for Broker {
     fn has_interest(&self, subject: &[u8]) -> bool {
         self.home().subs.read().unwrap().has_match(subject)
             || self.leaf.get().is_some_and(|l| l.has_interest(subject))
+    }
+
+    fn limits(&self) -> Limits {
+        self.limits
     }
 }
 
@@ -1642,7 +1761,7 @@ impl Connection {
                     if read == 0 {
                         break Ok(());
                     }
-                    read_size.after_read(read);
+                    read_size.after_read(read, self.broker.limits.read);
                     let processed = self
                         .process(&parser, &mut rbuf, &mut wbuf, &mut writer)
                         .await;
@@ -2020,10 +2139,10 @@ impl Default for ReadSize {
 
 impl ReadSize {
     /// Doubles after a read that filled the buffer, halves after one that
-    /// used less than half of it
-    pub(crate) fn after_read(&mut self, read: usize) {
+    /// used less than half of it; `max` is [Limits::read]
+    pub(crate) fn after_read(&mut self, read: usize, max: usize) {
         if read >= self.0 {
-            self.0 = (self.0 * 2).min(MAX_READ);
+            self.0 = (self.0 * 2).min(max);
         } else if read < self.0 / 2 {
             self.0 = (self.0 / 2).max(READ_BUFFER);
         }
@@ -2256,11 +2375,11 @@ mod tests {
     fn reads_grow_while_they_fill_the_buffer_and_shrink_when_they_do_not() {
         let mut size = ReadSize::default();
         for _ in 0..20 {
-            size.after_read(size.0);
+            size.after_read(size.0, MAX_READ);
         }
         assert_eq!(size, ReadSize(MAX_READ));
 
-        size.after_read(MAX_READ / 2 + 1);
+        size.after_read(MAX_READ / 2 + 1, MAX_READ);
         assert_eq!(
             size,
             ReadSize(MAX_READ),
@@ -2268,7 +2387,7 @@ mod tests {
         );
 
         for _ in 0..20 {
-            size.after_read(10);
+            size.after_read(10, MAX_READ);
         }
         assert_eq!(size, ReadSize(READ_BUFFER));
     }
@@ -2482,9 +2601,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_holds_up_the_others_only_once_for_a_client_that_does_not_read() {
+        let broker = Broker::new(BrokerConfig {
+            max_pending: Some(100_000),
+            ..BrokerConfig::default()
+        });
+        let mut conn = broker.connection(1, Vec::new(), broker.auth().clone());
+        conn.subscribe(Bytes::from_static(b"s"), None, Bytes::from_static(b"1"));
+        let send = || {
+            let started = Instant::now();
+            let payload = Bytes::from(vec![0; 10_000]);
+            Router::route(
+                &*broker,
+                b"s",
+                Message {
+                    payload,
+                    ..message("s")
+                },
+            );
+            started.elapsed() >= STALL
+        };
+        // The fifth takes it over half of what it may have
+        let waited: Vec<bool> = (0..8).map(|_| send()).collect();
+        assert_eq!(waited.iter().filter(|w| **w).count(), 1, "{waited:?}");
+        assert!(waited[4], "{waited:?}");
+        // Once it has caught up, it is given a moment again
+        while let Ok(out) = conn.rx.try_recv() {
+            conn.client.received(&out);
+        }
+        assert!((0..8).any(|_| send()));
+    }
+
+    #[tokio::test]
     async fn a_subscriber_with_too_many_bytes_pending_is_disconnected() {
         let broker = Broker::new(BrokerConfig {
-            max_pending: 10_000,
+            max_pending: Some(10_000),
             ..BrokerConfig::default()
         });
         let mut conn = broker.connection(1, Vec::new(), broker.auth().clone());

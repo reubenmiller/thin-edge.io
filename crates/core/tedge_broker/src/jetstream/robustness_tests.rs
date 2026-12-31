@@ -1159,12 +1159,15 @@ fn message(subject: &str, payload: usize) -> Message {
     }
 }
 
+const QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUEUE_BYTES: usize = DROP_AT * QUEUE_BYTES;
+
 #[test]
 fn the_queue_is_bounded_in_bytes() {
     let (tx, rx) = mpsc::channel();
     let js = JetStream {
         tx,
-        queued: Arc::default(),
+        queued: Arc::new(Queued::new(QUEUE_BYTES)),
         subjects: Arc::default(),
         failed: CancellationToken::new(),
     };

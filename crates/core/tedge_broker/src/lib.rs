@@ -25,6 +25,7 @@ pub mod health;
 mod interface;
 mod jetstream;
 mod leaf;
+mod limits;
 mod mqtt;
 mod pages;
 pub use pages::release_startup_pages;
@@ -107,6 +108,7 @@ impl Config {
                     max_keepalive: None,
                     max_queued_messages: None,
                     max_queued_bytes: None,
+                    max_total_queued_bytes: None,
                     message_log: None,
                 }),
                 ..BrokerConfig::default()

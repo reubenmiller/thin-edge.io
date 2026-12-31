@@ -124,21 +124,39 @@ See [persistence and durability](persistence.md) for what is stored, and when it
 | Setting | Default | Description |
 |---|---|---|
 | `broker.mqtt.max_queued_messages` | `10000` | Messages queued for an MQTT session before new ones for it are dropped; `0` for no limit |
-| `broker.mqtt.max_queued_bytes` | `16777216` (16 MiB) | Bytes queued for an MQTT session before new messages for it are dropped; `0` for no limit |
-| `broker.nats.max_pending` | `16777216` (16 MiB) | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer. One message always fits |
-| `broker.mqtt.max_packet_size` | `268435455` (256 MiB) | Largest MQTT packet a client may send. The broker holds a packet in memory while it receives it, so lower this on a device with little memory |
+| `broker.mqtt.max_queued_bytes` | 1/64 of the RAM, 256 KiB to 16 MiB | Bytes queued for an MQTT session before new messages for it are dropped; `0` for no limit |
+| `broker.mqtt.max_total_queued_bytes` | 1/32 of the RAM, at least 512 KiB | Bytes queued for all MQTT sessions together; `0` for no limit. At least `broker.mqtt.max_queued_bytes`, if that is set |
+| `broker.nats.max_pending` | 1/64 of the RAM, 512 KiB to 16 MiB | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer. One message always fits |
+| `broker.mqtt.max_packet_size` | 1/8 of the RAM, 1 MiB to 256 MiB | Largest MQTT packet a client may send; a client that sends a larger one is disconnected. The broker holds a packet in memory while it receives it |
 
-The process can take up to about twice `broker.mqtt.max_queued_bytes` for a session with a full queue,
-and keeps that memory for later messages once the queue is empty.
-The retained messages that a client gets when it subscribes do not count towards these limits, however many there are:
-they are not queued for the client, but read as it takes them.
-On a device with 64 MiB of memory or less, lower the limits, for example:
+The defaults follow the memory that Linux reports (`MemTotal` in `/proc/meminfo`), which can be much less than what is installed,
+or the memory limit of the container or service (`MemoryMax=`) that the broker runs in, if that is lower.
+`tedge config get` does not show them, but the broker logs what it uses for MQTT sessions when it starts:
 
-```sh
-sudo tedge config set broker.mqtt.max_queued_bytes 2097152
-sudo tedge config set broker.nats.max_pending 2097152
-sudo tedge config set broker.mqtt.max_packet_size 1048576
+```text
+Queues up to 540672 bytes for an MQTT session and 1081344 for all of them, with 33 MiB of memory
 ```
+
+| Memory | One session | All sessions | Largest packet |
+|---|---|---|---|
+| 33 MiB (a board with 64 MiB, of which Linux gets half) | 528 KiB | 1 MiB | 4 MiB |
+| 128 MiB | 2 MiB | 4 MiB | 16 MiB |
+| 512 MiB | 8 MiB | 16 MiB | 64 MiB |
+| 1 GiB | 16 MiB | 32 MiB | 128 MiB |
+| 4 GiB | 16 MiB | 128 MiB | 256 MiB |
+
+When the sessions together reach their limit, new messages for clients that are offline are dropped.
+Offline clients get three quarters of it at most, so that a long outage of one does not slow down those that are connected.
+Publishers of messages for a connected client wait instead, as they do when its own queue is full.
+
+Queued messages take up to about three times the limit in memory: in the process, and in the files in `/run`, which is in RAM too.
+Keep that in mind if you raise the limits, for example to keep more messages during an outage of the cloud connection.
+On a device with little memory, limits that are too high do not only cost messages:
+the system drops programs from memory and reads them from the flash again all the time, which can bring the whole device to a halt.
+
+The process keeps that memory for later messages once the queues are empty.
+Retained messages do not count towards these limits. The broker keeps all of them in memory, however many there are,
+and a client that subscribes gets them as it takes them, without a place in its queue.
 
 ### Other settings
 
@@ -199,12 +217,12 @@ The keys that are read are:
 |---|---|
 | `listen`, or `host` and `port` | NATS listener (default `127.0.0.1:4222`) |
 | `server_name`, `max_payload` | As in nats-server |
-| `max_pending` | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer (default `16MB`) |
+| `max_pending` | Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer. By default, it depends on the [memory](#memory) |
 | `max_connections` | Clients connected at a time, to all listeners together. By default, as many as the open file limit allows |
 | `tls`, `authorization`, `no_auth_user` | TLS, users and permissions of the NATS listener, and of the MQTT listener unless its block has its own |
 | `accounts`, `system_account`, `operator`, `resolver`, `resolver_preload` | Accounts and operator mode (JWTs), as in nats-server |
 | `jetstream { store_dir, sync_interval, runtime_dir, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1m` (the default); `runtime_dir` is a directory in RAM for [messages not synced yet](persistence.md#flash-wear) (`/run/tedge-broker` by default for the service, `/run/tedge-run-broker` for `tedge run all`); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
-| `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, websocket }` | MQTT listener (port 1883 by default) |
+| `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, max_total_queued_bytes, websocket }` | MQTT listener (port 1883 by default). The [limits](#memory) are as in `tedge.toml`, but `max_queued_messages` cannot be `0` |
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
 | `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server. Set `deny_imports` and `server_name`: see [keeping devices apart](nats.md#leaf-isolation) |
 

@@ -225,6 +225,15 @@ struct IndexEntry {
     ts: i64,
 }
 
+/// A message in the store, known by an owner that deletes it later: with its
+/// size at hand, that takes no look at the segment it is in, which would mean
+/// reading all of it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stored {
+    pub seq: u64,
+    len: u32,
+}
+
 pub struct StreamStore {
     dir: Utf8PathBuf,
     config: StoreConfig,
@@ -267,6 +276,8 @@ pub struct StreamStore {
     /// The segment whose damage was logged last
     damaged: Option<u64>,
     watch: Watch,
+    /// The size of the last message appended
+    last_len: u32,
 }
 
 /// The messages that the owner wants to know about when the limits remove them
@@ -426,6 +437,7 @@ impl StreamStore {
                 subjects_from: u64::MAX,
                 removed: Removed::default(),
             },
+            last_len: 0,
         };
 
         // From the newest to the oldest, as a delete record comes after the
@@ -744,6 +756,7 @@ impl StreamStore {
         self.last_seq = seq;
         self.msgs += 1;
         self.bytes += len as u64;
+        self.last_len = len as u32;
         if self.wbuf.len() >= WRITE_BUFFER {
             if let Err(e) = self.flush() {
                 debug!("Keeping appended messages in memory for now: {e}");
@@ -777,7 +790,7 @@ impl StreamStore {
                     error!("Lost message {seq}, and maybe others of the file: {e}");
                     self.damaged = Some(first_seq);
                 }
-                self.forget(seq)?;
+                self.forget(seq, None)?;
                 if seq >= self.first_seq {
                     self.skipped.insert(seq);
                 }
@@ -1003,8 +1016,39 @@ impl StreamStore {
         Ok(None)
     }
 
+    /// [`Self::append`] for an owner that keeps [`Stored`]
+    pub(crate) fn store(
+        &mut self,
+        subject: &[u8],
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        timestamp: i64,
+    ) -> Result<Stored, StoreError> {
+        let seq = self.append(subject, headers, payload, timestamp)?;
+        let len = self.last_len;
+        Ok(Stored { seq, len })
+    }
+
+    /// Finds a message that was read just now
+    pub(crate) fn stored(&mut self, seq: u64) -> Result<Stored, StoreError> {
+        let len = match self.segment_of(seq) {
+            Some(i) => self.entry(i, seq)?.len,
+            None => 0,
+        };
+        Ok(Stored { seq, len })
+    }
+
     /// Removes one message; returns `false` if it was not stored
     pub fn delete(&mut self, seq: u64) -> Result<bool, StoreError> {
+        self.delete_message(seq, None)
+    }
+
+    /// [`Self::delete`] without reading its segment
+    pub(crate) fn delete_stored(&mut self, message: Stored) -> Result<bool, StoreError> {
+        self.delete_message(message.seq, Some(message.len))
+    }
+
+    fn delete_message(&mut self, seq: u64, len: Option<u32>) -> Result<bool, StoreError> {
         if seq < self.first_seq
             || seq > self.last_seq
             || self.deleted.contains(seq)
@@ -1015,7 +1059,7 @@ impl StreamStore {
         self.roll_if_needed(self.last_seq + 1)?;
         self.record_limited()?;
         self.write_delete(seq);
-        self.forget(seq)?;
+        self.forget(seq, len)?;
         self.after_write()?;
         self.drop_consumed_segments()?;
         if let Some(i) = self.segment_of(seq) {
@@ -1322,7 +1366,7 @@ impl StreamStore {
             }
         }
         if let Some(i) = self.segment_of(seq) {
-            self.uncount(i, seq)?;
+            self.uncount(i, seq, None)?;
             if seq >= self.head {
                 self.limited.insert(seq);
             }
@@ -1364,14 +1408,14 @@ impl StreamStore {
     }
 
     /// Takes a message out of the counts and marks it deleted
-    fn forget(&mut self, seq: u64) -> Result<(), StoreError> {
+    fn forget(&mut self, seq: u64, len: Option<u32>) -> Result<(), StoreError> {
         if seq < self.first_seq || seq > self.last_seq || self.deleted.contains(seq) {
             return Ok(());
         }
         let Some(i) = self.segment_of(seq) else {
             return Ok(());
         };
-        self.uncount(i, seq)?;
+        self.uncount(i, seq, len)?;
         if seq == self.first_seq {
             self.first_seq += 1;
             self.skip_dead_front();
@@ -1381,10 +1425,11 @@ impl StreamStore {
         Ok(())
     }
 
-    /// Takes a message of segment `i` out of the counts
-    fn uncount(&mut self, i: usize, seq: u64) -> Result<(), StoreError> {
-        let len = match self.entry(i, seq) {
-            Ok(entry) => u64::from(entry.len),
+    /// Takes a message of segment `i` out of the counts, whose size is looked up
+    /// unless it is given
+    fn uncount(&mut self, i: usize, seq: u64, len: Option<u32>) -> Result<(), StoreError> {
+        let len = match len.map_or_else(|| self.entry(i, seq).map(|entry| entry.len), Ok) {
+            Ok(len) => u64::from(len),
             // It cannot be read any more, but has to be removable
             Err(StoreError::Corrupt { .. }) => 0,
             Err(e) => return Err(e),
@@ -1394,6 +1439,12 @@ impl StreamStore {
         let segment = &mut self.segments[i];
         segment.msgs = segment.msgs.saturating_sub(1);
         segment.live = segment.live.saturating_sub(len);
+        if segment.msgs == 0 {
+            // A size that was given may be a little off, if the segment was
+            // rewritten since
+            self.bytes = self.bytes.saturating_sub(segment.live);
+            segment.live = 0;
+        }
         Ok(())
     }
 

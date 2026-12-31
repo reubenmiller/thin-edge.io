@@ -285,10 +285,13 @@ mqtt.external.bind.interface has an address: {err}"
             .broker
             .mqtt
             .max_packet_size
-            .clamp(1024, config::MQTT_MAX_PAYLOAD as u32)
-            as usize;
+            .or_none()
+            .map_or_else(limits::max_packet_size, |max| {
+                (*max).clamp(1024, config::MQTT_MAX_PAYLOAD as u32) as usize
+            });
+        let max_pending = config.broker.nats.max_pending.or_none();
         broker_config.0.max_pending =
-            usize::try_from(config.broker.nats.max_pending).unwrap_or(usize::MAX);
+            max_pending.map(|max| usize::try_from(*max).unwrap_or(usize::MAX));
         broker_config.0.websocket = nats_websocket(config);
         // A mistake in the leaf settings must not keep the local broker down.
         broker_config.1 = leaf_from_tedge_config(config).unwrap_or_else(|err| {
@@ -306,9 +309,9 @@ mqtt.external.bind.interface has an address: {err}"
                 0 => usize::MAX,
                 max => max as usize,
             });
-            mqtt.max_queued_bytes = usize::try_from(settings.max_queued_bytes)
-                .ok()
-                .filter(|max| *max > 0);
+            let bytes = |max: Option<&u64>| max.map(|max| config::or_no_limit(*max));
+            mqtt.max_queued_bytes = bytes(settings.max_queued_bytes.or_none());
+            mqtt.max_total_queued_bytes = bytes(settings.max_total_queued_bytes.or_none());
         }
         mqtt.message_log = config
             .broker
@@ -1058,7 +1061,7 @@ mod tests {
         let broker = start_with_tedge_config(&config, &Overrides::default())
             .await
             .unwrap();
-        assert_eq!(broker.broker.config.max_pending, 1_000_000);
+        assert_eq!(broker.broker.limits.pending, 1_000_000);
         broker.stop().await.unwrap();
     }
 

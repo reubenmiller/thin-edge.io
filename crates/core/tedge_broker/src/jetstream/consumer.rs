@@ -118,10 +118,15 @@ struct FlowControl {
     requests: u64,
 }
 
-/// Bytes delivered without an answer before a flow control request is sent
-const FC_REQUEST_AT: u64 = 1024 * 1024;
-/// Bytes delivered without an answer at which delivery stops
-const FC_STALL_AT: u64 = 2 * 1024 * 1024;
+/// Most bytes delivered without an answer at which delivery stops. Half of
+/// them are delivered before a flow control request is sent
+const FC_STALL_AT: usize = 2 * 1024 * 1024;
+
+/// [FC_STALL_AT], or half of what a client may have waiting before it is
+/// disconnected if that is less
+fn stall_at(router: &dyn Router) -> u64 {
+    (router.limits().pending / 2).min(FC_STALL_AT) as u64
+}
 
 enum Source {
     Redelivery,
@@ -731,7 +736,7 @@ impl Consumer {
                         self.push_bound = bound;
                         self.flow = FlowControl::default();
                     }
-                    if !bound || self.flow_stalled() {
+                    if !bound || self.flow_stalled(router) {
                         break;
                     }
                     (Bytes::from(subject.clone()), None)
@@ -799,7 +804,7 @@ impl Consumer {
 
     /// Asks the subscriber for an answer if enough is unanswered
     fn request_flow_control(&mut self, stream: &str, router: &dyn Router) {
-        if self.flow.outstanding.is_some() || self.flow.pending_bytes < FC_REQUEST_AT {
+        if self.flow.outstanding.is_some() || self.flow.pending_bytes < stall_at(router) / 2 {
             return;
         }
         let Some(subject) = &self.config.deliver_subject else {
@@ -819,8 +824,8 @@ impl Consumer {
         self.flow.outstanding = Some((reply, self.flow.pending_bytes));
     }
 
-    fn flow_stalled(&self) -> bool {
-        self.config.flow_control && self.flow.pending_bytes >= FC_STALL_AT
+    fn flow_stalled(&self, router: &dyn Router) -> bool {
+        self.config.flow_control && self.flow.pending_bytes >= stall_at(router)
     }
 
     /// The subscriber answered a flow control request
@@ -1090,7 +1095,7 @@ impl Consumer {
                         ("Nats-Last-Consumer", self.dseq.to_string()),
                         ("Nats-Last-Stream", self.state.delivered.to_string()),
                     ];
-                    if self.flow_stalled() {
+                    if self.flow_stalled(router) {
                         if let Some((reply, _)) = &self.flow.outstanding {
                             // Lets a subscriber that missed the request answer it.
                             extra.push(("Nats-Consumer-Stalled", reply.clone()));

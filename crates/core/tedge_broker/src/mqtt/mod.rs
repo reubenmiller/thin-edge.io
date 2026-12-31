@@ -33,6 +33,7 @@ use crate::connections::Io;
 use crate::jetstream;
 use crate::jetstream::api::subject_matches;
 use crate::jetstream::Router;
+use crate::limits::Budget;
 use crate::protocol::is_internal;
 use crate::protocol::is_reserved_reply;
 use crate::protocol::Message;
@@ -175,6 +176,8 @@ pub(crate) struct Mqtt {
     session_queue: usize,
     /// Bytes queued for a session before new messages are dropped
     session_queue_bytes: usize,
+    /// Bytes queued for all sessions
+    budget: Arc<Budget>,
     state_file: Option<Utf8PathBuf>,
     autosave: Duration,
     /// Changes to the saved state so far
@@ -230,6 +233,10 @@ struct Session {
     filters: BTreeMap<Bytes, Filter>,
     /// Sent with QoS 1 or 2 and not yet fully acknowledged
     inflight: BTreeMap<u16, Inflight>,
+    /// What they take, and the most that is sent before the client acknowledges
+    /// some of it, though one message always is
+    inflight_bytes: usize,
+    max_inflight_bytes: usize,
     /// Those of them still to be sent again on this connection, oldest first
     resending: VecDeque<u16>,
     /// Messages sent so far, to send them again in the same order
@@ -520,6 +527,17 @@ impl Outgoing {
         self.topic.len() + self.payload.len() + headers.map_or(0, |h| h.len()) + 128
     }
 
+    /// Copies it out of the buffer it was read into, which it is a slice of and
+    /// keeps in memory
+    fn compact(&mut self) {
+        let copy = |bytes: &mut Bytes| *bytes = Bytes::copy_from_slice(bytes);
+        copy(&mut self.payload);
+        if let Some(extra) = &mut self.extra {
+            extra.headers.iter_mut().for_each(copy);
+            extra.reply.iter_mut().for_each(copy);
+        }
+    }
+
     fn expired(&self, now_ms: u64) -> bool {
         self.extra
             .as_ref()
@@ -565,6 +583,14 @@ enum Exchange {
 }
 
 impl Inflight {
+    /// About how much memory it takes besides its entry
+    fn size(&self) -> usize {
+        match &self.state {
+            Exchange::Sent(m) => m.size(),
+            Exchange::Released(_) => 0,
+        }
+    }
+
     fn seq(&self) -> u64 {
         match &self.state {
             Exchange::Sent(m) => m.seq,
@@ -717,12 +743,7 @@ impl Mqtt {
             .unwrap_or(SESSION_QUEUE)
             // More than that makes the queue panic
             .min(tokio::sync::Semaphore::MAX_PERMITS);
-        let session_queue_bytes = broker
-            .config
-            .mqtt
-            .as_ref()
-            .and_then(|m| m.max_queued_bytes)
-            .unwrap_or(usize::MAX);
+        let limits = broker.limits;
         let recent = |name: &str| {
             persistence
                 .as_ref()
@@ -759,7 +780,10 @@ impl Mqtt {
             }),
             None => RetainedStore::default(),
         };
-        let logs = journal.iter().chain(retained.log()).cloned().collect();
+        let logs: Vec<Arc<Journal>> = journal.iter().chain(retained.log()).cloned().collect();
+        for log in &logs {
+            log.keep_recent(limits.recent);
+        }
         let message_log = broker
             .config
             .mqtt
@@ -784,7 +808,8 @@ impl Mqtt {
             max_packet,
             max_keepalive,
             session_queue,
-            session_queue_bytes,
+            session_queue_bytes: limits.session,
+            budget: Arc::new(Budget::new(limits.sessions)),
             state_file,
             autosave,
             changes: AtomicU64::new(0),
@@ -897,15 +922,17 @@ impl Mqtt {
             deny: None,
             expiry: 0,
             persistent,
-            handle: ClientHandle::limited(
+            handle: ClientHandle::session(
                 self.broker.next_client_id(),
                 tx,
-                true,
                 self.session_queue_bytes,
+                self.budget.clone(),
             ),
             rx,
             filters: BTreeMap::new(),
             inflight: BTreeMap::new(),
+            inflight_bytes: 0,
+            max_inflight_bytes: self.session_queue_bytes,
             resending: VecDeque::new(),
             sent: 0,
             queued: VecDeque::new(),
@@ -1803,7 +1830,7 @@ impl Mqtt {
                     if read == 0 {
                         return Err(MqttError::Io(std::io::ErrorKind::UnexpectedEof.into()));
                     }
-                    read_size.after_read(read);
+                    read_size.after_read(read, self.broker.limits.read);
                     received = true;
                     if keep_alive > 0 {
                         deadline.as_mut().reset(Instant::now() + keep_alive_timeout);
@@ -2618,6 +2645,12 @@ impl Session {
             }
         }
         self.queued.retain(|m| m.qos > 0);
+        self.queued.iter_mut().for_each(Outgoing::compact);
+        for m in self.inflight.values_mut() {
+            if let Exchange::Sent(message) = &mut m.state {
+                message.compact();
+            }
+        }
         self.count_kept();
     }
 
@@ -2673,6 +2706,7 @@ impl Session {
             Exchange::Sent(m) => allowed(m),
             Exchange::Released(_) => true,
         });
+        self.set_inflight_bytes(self.inflight.values().map(Inflight::size).sum());
         self.count_kept();
         self.unchecked = self.rx.len();
     }
@@ -2680,18 +2714,23 @@ impl Session {
     /// Notes a message as sent with this packet id
     fn track(&mut self, pid: u16, state: Exchange) {
         self.sent += 1;
-        self.inflight.insert(
-            pid,
-            Inflight {
-                n: self.sent,
-                state,
-            },
-        );
+        let message = Inflight {
+            n: self.sent,
+            state,
+        };
+        self.set_inflight_bytes(self.inflight_bytes + message.size());
+        self.inflight.insert(pid, message);
+    }
+
+    fn set_inflight_bytes(&mut self, bytes: usize) {
+        self.inflight_bytes = bytes;
+        self.handle.set_unacknowledged(bytes);
     }
 
     /// The client acknowledged a message, or refused it
     fn complete(&mut self, pid: u16) {
         if let Some(m) = self.inflight.remove(&pid) {
+            self.set_inflight_bytes(self.inflight_bytes - m.size());
             self.resending.retain(|p| *p != pid);
             if m.seq() > 0 {
                 self.acknowledged.push(m.seq());
@@ -2710,14 +2749,17 @@ impl Session {
     /// The client has a QoS 2 message: it only has to be released
     fn release(&mut self, pid: u16) {
         if let Some(m) = self.inflight.get_mut(&pid) {
+            let size = m.size();
             m.state = Exchange::Released(m.seq());
             self.resending.retain(|p| *p != pid);
+            self.set_inflight_bytes(self.inflight_bytes - size);
         }
     }
 
     /// Whether the client takes another QoS 1 or 2 message now
     fn has_slot(&self) -> bool {
-        self.inflight.len() - self.resending.len() < self.max_inflight
+        let sent = self.inflight.len() - self.resending.len();
+        sent < self.max_inflight && (sent == 0 || self.inflight_bytes < self.max_inflight_bytes)
     }
 
     /// Whether a message can be sent without overtaking another
@@ -3191,6 +3233,7 @@ impl Session {
             if !self.encode(message, pid, true, wbuf, meta::now_ms()) {
                 // Too large for what the client now takes: dropped
                 self.forget(message.seq);
+                self.set_inflight_bytes(self.inflight_bytes - m.size());
                 return;
             }
         }
@@ -3248,6 +3291,7 @@ mod tests {
                 max_keepalive: None,
                 max_queued_messages: None,
                 max_queued_bytes: None,
+                max_total_queued_bytes: None,
                 message_log: Some(log_dir.clone()),
             }),
             ..BrokerConfig::default()
@@ -3373,6 +3417,7 @@ mod tests {
                 max_keepalive: None,
                 max_queued_messages: Some(3),
                 max_queued_bytes: None,
+                max_total_queued_bytes: None,
                 message_log: None,
             }),
             ..BrokerConfig::default()

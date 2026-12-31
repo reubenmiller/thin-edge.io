@@ -19,7 +19,7 @@ Where that would let clients do more than before, `tedge broker use tedge-broker
 | Cloud connections with the built-in bridge (`mqtt.bridge.built_in true`) | Unchanged: the bridge runs in the mappers |
 | Password file (`password_file`, written by `mosquitto_passwd`) | Readable by `tedge-broker`, from a [configuration file](#passwords) |
 | The MQTT message logger plugin | `broker.mqtt.message_log.path` writes the same files |
-| Maximum packet size of 256 MiB | Same with `tedge.toml`; with a configuration file, set `max_payload` (see [configuration](configuration.md#config-file)) |
+| Maximum packet size of 256 MiB | An eighth of the device's memory, 256 MiB at most: set `broker.mqtt.max_packet_size` to change it. With a configuration file, set `max_payload` (see [configuration](configuration.md#config-file)) |
 
 ## What does not carry over
 
@@ -35,7 +35,7 @@ Where that would let clients do more than before, `tedge broker use tedge-broker
   Other extra listeners, `allow_anonymous`, ACL files and plugins have to be configured again in a
   [configuration file](configuration.md#config-file), where the feature exists.
   Access control lists become `permissions` of users, on NATS subjects.
-- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)). As in mosquitto, `0` means no limit.
+- **Queue limits.** mosquitto's `max_queued_messages` (1,000 by default) is not read. `tedge-broker` queues up to 10,000 messages per session by default; set `broker.mqtt.max_queued_messages` to change it (see [operations](operations.md#limits)). As in mosquitto, `0` means no limit. The bytes queued are limited too, by default depending on the device's [memory](configuration.md#memory).
   With more retained messages than mosquitto's limit, see [devices with many retained messages](install.md#many-retained) before switching.
 - **Fewer rights on the other listeners.** Clients of a second listener, the external listener and websockets can not publish to
   `$SYS/#` and `$JS/API/#` (see [configuration](configuration.md#extra-listeners)).

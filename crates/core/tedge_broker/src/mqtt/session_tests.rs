@@ -2427,3 +2427,105 @@ async fn only_clients_that_publish_to_streams_have_a_queue_for_store_acks() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_queues_of_all_sessions_have_a_limit_together() {
+    let limits = "max_total_queued_bytes: 8000";
+    let (_guard, dir) = temp();
+    let mut mqtt = broker("", limits, Some(&dir));
+    for id in ["a", "b"] {
+        let mut client = Client::resume(&mqtt, id).await;
+        client.subscribe("t", 1).await;
+        client.disconnect().await;
+    }
+    let mut online = Client::connect(&mqtt, "online").await;
+    online.subscribe("t", 1).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for i in 0..10 {
+        publisher.publish("t", &format!("{i:01000}")).await;
+        // A client that is connected misses nothing
+        let got = online.messages().await;
+        assert_eq!(got.len(), 1);
+        online.send(&ack(PUBACK, got[0].pid)).await;
+    }
+    online.ping().await;
+    // Each counts for about 1,130 bytes, and the others can have 2,000
+    let used = mqtt.budget.used();
+    assert!((4_500..=6_000).contains(&used), "{used}");
+
+    // As much after a restart
+    mqtt.shutdown().await;
+    mqtt = broker("", limits, Some(&dir));
+    assert_eq!(mqtt.budget.used(), used);
+
+    let mut count = 0;
+    for id in ["a", "b"] {
+        let mut client = Client::resume(&mqtt, id).await;
+        let got = client.messages().await;
+        // Sent, but the client may still go away without having them
+        assert_eq!(mqtt.budget.used(), used - count * used / 5);
+        count += got.len();
+        for m in got {
+            client.send(&ack(PUBACK, m.pid)).await;
+        }
+        client.ping().await;
+    }
+    assert_eq!(count, 5);
+    assert_eq!(mqtt.budget.used(), 0);
+}
+
+#[tokio::test]
+async fn a_session_that_ends_leaves_its_room_to_the_others() {
+    let mqtt = broker("", "", None);
+    for ack_one in [false, true] {
+        let mut client = Client::resume(&mqtt, "dev").await;
+        client.subscribe("t", 1).await;
+        let mut publisher = Client::connect(&mqtt, "publisher").await;
+        for i in 0..3 {
+            publisher.publish("t", &format!("{i:01000}")).await;
+        }
+        let got = client.messages().await;
+        assert_eq!(got.len(), 3);
+        if ack_one {
+            client.send(&ack(PUBACK, got[0].pid)).await;
+            client.ping().await;
+        }
+        client.disconnect().await;
+        publisher.publish("t", "offline").await;
+        assert!(mqtt.budget.used() > 0);
+        // A clean start ends the session
+        let mut client = Client::connect(&mqtt, "dev").await;
+        client.ping().await;
+        assert_eq!(mqtt.budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_client_is_sent_no_more_bytes_than_it_may_have_queued_before_it_acknowledges() {
+    let mqtt = broker("", "max_queued_bytes: 5000", None);
+    let mut client = Client::connect(&mqtt, "client").await;
+    client.subscribe("t", 1).await;
+    let mut publisher = Client::connect(&mqtt, "publisher").await;
+    for i in 0..8 {
+        publisher.publish("t", &format!("{i:01000}")).await;
+    }
+    let mut total = 0;
+    loop {
+        let got = client.messages().await;
+        if got.is_empty() {
+            break;
+        }
+        assert!(got.len() <= 5, "{}", got.len());
+        for m in got {
+            assert_eq!(m.payload, format!("{total:01000}"));
+            total += 1;
+            client.send(&ack(PUBACK, m.pid)).await;
+        }
+        client.ping().await;
+    }
+    assert_eq!(total, 8);
+    assert_eq!(mqtt.budget.used(), 0);
+    // One larger than that is sent all the same
+    publisher.publish("t", &"x".repeat(20_000)).await;
+    assert_eq!(client.messages().await.len(), 1);
+}

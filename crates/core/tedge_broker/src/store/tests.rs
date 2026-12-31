@@ -1346,3 +1346,62 @@ fn finds_messages_by_time_after_the_clock_went_back() {
         store = t.open(small_segments());
     }
 }
+
+#[test]
+fn a_message_of_known_size_is_deleted_without_reading_its_segment() {
+    let t = TestStore::new();
+    let mut store = t.open(never_sync());
+    let mut messages = Vec::new();
+    for i in 0..2_000_i64 {
+        // Far apart now and then, for sizes that change when a segment is
+        // rewritten
+        let time = now_nanos() + i * i * 1_000_000;
+        messages.push(store.store(b"t", None, &[b'x'; 500], time).unwrap());
+    }
+    assert!(store.segments.len() > 10);
+    let state = store.state();
+    assert_eq!(
+        messages.iter().map(|m| u64::from(m.len)).sum::<u64>(),
+        state.bytes
+    );
+    // Each in another segment than the one before
+    let (mut order, mut kept) = (Vec::new(), Vec::new());
+    for start in 0..150 {
+        for (i, m) in messages.iter().enumerate().skip(start).step_by(150) {
+            match i % 100 {
+                0 => kept.push(*m),
+                _ => order.push(*m),
+            }
+        }
+    }
+    for m in &order {
+        assert!(store.delete_stored(*m).unwrap());
+        assert!(!store.delete_stored(*m).unwrap());
+    }
+    assert_eq!(store.cached.len(), 0);
+    assert_eq!(store.state().msgs, kept.len() as u64);
+    // Those that stay can be read, also after a restart
+    kept.sort_by_key(|m| m.seq);
+    let seqs: Vec<u64> = kept.iter().map(|m| m.seq).collect();
+    assert_eq!(live(&mut store), seqs);
+    store.sync().unwrap();
+    drop(store);
+    let mut store = t.open(never_sync());
+    assert_eq!(live(&mut store), seqs);
+    // and leave nothing behind in the end
+    for m in kept {
+        let found = store.stored(m.seq).unwrap();
+        assert!(store.delete_stored(found).unwrap());
+    }
+    assert_eq!((store.state().msgs, store.state().bytes), (0, 0));
+}
+
+/// The sequences of all messages
+fn live(store: &mut StreamStore) -> Vec<u64> {
+    let mut seqs = Vec::new();
+    while let Some(m) = store.next_from(seqs.last().map_or(0, |s| s + 1)).unwrap() {
+        assert_eq!(m.payload.len(), 500);
+        seqs.push(m.seq);
+    }
+    seqs
+}

@@ -117,14 +117,15 @@ NATS_URL=nats://127.0.0.1:34222 tedge nats stream ls
 
 | Limit | Value |
 |---|---|
-| MQTT packet size | 256 MiB, as mosquitto (with `tedge.toml`, where `broker.mqtt.max_packet_size` lowers it; see `max_payload` for a [configuration file](configuration.md#config-file)) |
+| MQTT packet size | 1/8 of the RAM, 1 MiB to 256 MiB (mosquitto: 256 MiB), set with `broker.mqtt.max_packet_size` (see `max_payload` for a [configuration file](configuration.md#config-file)) |
 | Messages queued per MQTT session | 10,000, set with `broker.mqtt.max_queued_messages` (`max_queued_messages` in the `mqtt` block of a configuration file). `0` in `tedge.toml` is no limit |
-| Bytes queued per MQTT session | 16 MiB, set with `broker.mqtt.max_queued_bytes` (`max_queued_bytes` in the `mqtt` block); one message always fits |
-| Bytes waiting for a NATS client | 16 MiB, set with `broker.nats.max_pending` (`max_pending` in a configuration file); one message always fits |
+| Bytes queued per MQTT session | 1/64 of the RAM, 256 KiB to 16 MiB, set with `broker.mqtt.max_queued_bytes` (`max_queued_bytes` in the `mqtt` block); one message always fits |
+| Bytes queued for all MQTT sessions | 1/32 of the RAM, at least 512 KiB, set with `broker.mqtt.max_total_queued_bytes` (`max_total_queued_bytes` in the `mqtt` block). See [memory](configuration.md#memory) |
+| Bytes waiting for a NATS client | 1/64 of the RAM, 512 KiB to 16 MiB, set with `broker.nats.max_pending` (`max_pending` in a configuration file); one message always fits |
 | Client connections | As many as the open file limit allows, less an eighth (at least 64, at most 1,024) for the broker's own files. Set with `max_connections` in a configuration file |
 | Clients that have not logged in yet | 128 per listener; others wait until one of them has logged in or was disconnected |
 | MQTT CONNECT packet | 128 KiB |
-| QoS 1 and 2 messages in flight per MQTT client | 100, or fewer if an MQTT 5 client asks for fewer |
+| QoS 1 and 2 messages in flight per MQTT client | 100, or fewer if an MQTT 5 client asks for fewer, or once they take as many bytes as a session may queue |
 | Levels of an MQTT topic or filter | 200 level separators (`/`), as mosquitto |
 | MQTT 5 topic aliases | 10 per client, in each direction |
 | Open files (systemd and other init definitions) | 65,536, one per client connection |
@@ -138,7 +139,8 @@ QoS 0 messages are not kept for an offline client.
 The broker logs a warning when a client's queue starts dropping messages, and when it has room again.
 A NATS client that does not read fast enough slows down its publishers for a moment, and is disconnected as a slow consumer once its limit is reached.
 Size the limit for the longest time a client may be offline: for example, a client that receives 10 messages a second
-and may be offline for an hour needs 36,000. Each queued message takes its size in memory, and on disk with persistence.
+and may be offline for an hour needs 36,000 messages, and the bytes that these take.
+Each queued message counts for its size and 128 bytes, and takes [memory](configuration.md#memory), and space on the disk with persistence.
 
 ## Troubleshooting
 

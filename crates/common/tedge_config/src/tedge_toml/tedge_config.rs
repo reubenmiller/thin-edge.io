@@ -1431,8 +1431,9 @@ define_tedge_config! {
 
             /// Bytes waiting to be sent to a NATS client before it is disconnected as a slow consumer
             /// (as nats-server's max_pending): bounds the memory that a client which does not read can
-            /// take. One message always fits
-            #[tedge_config(example = "1048576", default(value = 16777216u64))]
+            /// take. One message always fits. Not set means a 64th of the device's memory, 512 KiB at least and
+            /// 16 MiB at most
+            #[tedge_config(example = "1048576")]
             max_pending: u64,
 
             client: {
@@ -1581,14 +1582,21 @@ define_tedge_config! {
 
             /// Bytes queued for an MQTT session, online or offline, before new messages for it are
             /// dropped (as mosquitto's max_queued_bytes): bounds the memory that a client which is slow,
-            /// or offline for long, can take. 0 means no limit
-            #[tedge_config(example = "1048576", default(value = 16777216u64))]
+            /// or offline for long, can take. 0 means no limit. Not set means a 64th of the device's memory,
+            /// 256 KiB at least and 16 MiB at most
+            #[tedge_config(example = "1048576")]
             max_queued_bytes: u64,
 
+            /// Bytes queued for all MQTT sessions together. Beyond it, new messages for a client that is offline
+            /// are dropped, and those for a connected one wait. 0 means no limit. Not set means a 32nd of the
+            /// device's memory, 512 KiB at least, or `broker.mqtt.max_queued_bytes` if that is set to more
+            #[tedge_config(example = "2097152")]
+            max_total_queued_bytes: u64,
+
             /// The largest MQTT packet a client may send; a client that sends a larger one is disconnected.
-            /// Set it on devices with little memory: the broker holds a packet in memory while it receives it.
-            /// The default is the largest packet MQTT allows
-            #[tedge_config(example = "1048576", default(value = 268435455u32))]
+            /// The broker holds a packet in memory while it receives it. Not set means an eighth of the device's
+            /// memory, 1 MiB at least and the largest packet MQTT allows (256 MiB) at most
+            #[tedge_config(example = "1048576")]
             max_packet_size: u32,
 
             message_log: {

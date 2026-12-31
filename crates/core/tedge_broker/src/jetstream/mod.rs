@@ -20,6 +20,7 @@ mod stream;
 mod subjects;
 
 use crate::config::JetStreamConfig;
+use crate::limits::Limits;
 use crate::protocol::Message;
 use crate::store::SyncWork;
 use crate::sublist::Sublist;
@@ -71,12 +72,11 @@ const FC_PREFIX: &[u8] = b"$JS.FC.";
 /// The bound is kept with a counter rather than `sync_channel`, which
 /// allocates every slot up front (8 MiB for this bound).
 const QUEUE: usize = 65_536;
-/// Bytes queued for the engine beyond which the connections read no more
-/// until it has caught up
-const QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// Bytes queued for the engine beyond which further messages are dropped, as
-/// not every publisher can be held up; a single message always fits
-const MAX_QUEUE_BYTES: usize = 4 * QUEUE_BYTES;
+/// Bytes queued for the engine beyond which further messages are dropped, in
+/// multiples of those beyond which the connections read no more until it has
+/// caught up ([Limits::storing]): not every publisher can be held up. A single
+/// message always fits
+const DROP_AT: usize = 4;
 /// Most requests handled before syncing and sending acks
 const MAX_BATCH: usize = 1024;
 const TICK: Duration = Duration::from_millis(100);
@@ -106,6 +106,10 @@ pub(crate) trait Router: Send + Sync {
     fn route(&self, to: &[u8], msg: Message) -> usize;
 
     fn has_interest(&self, subject: &[u8]) -> bool;
+
+    fn limits(&self) -> Limits {
+        Limits::default()
+    }
 }
 
 enum Request {
@@ -120,8 +124,9 @@ type StreamSubjects = Arc<RwLock<Sublist<String>>>;
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What is queued for the engine
-#[derive(Default)]
 pub(crate) struct Queued {
+    /// Bytes beyond which publishers wait
+    limit: usize,
     messages: AtomicUsize,
     bytes: AtomicUsize,
     /// Messages are being dropped, which was logged
@@ -139,11 +144,20 @@ fn queued_size(msg: &Message) -> usize {
 }
 
 impl Queued {
+    fn new(limit: usize) -> Queued {
+        Queued {
+            limit,
+            messages: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            dropping: AtomicBool::new(false),
+        }
+    }
+
     /// Counts a message in; returns whether there is room for it
     fn add(&self, size: usize) -> bool {
         let messages = self.messages.fetch_add(1, Ordering::Relaxed);
         let bytes = self.bytes.fetch_add(size, Ordering::Relaxed);
-        if messages >= QUEUE || (bytes > 0 && bytes + size > MAX_QUEUE_BYTES) {
+        if messages >= QUEUE || (bytes > 0 && bytes + size > DROP_AT * self.limit) {
             self.remove(size);
             return false;
         }
@@ -156,7 +170,7 @@ impl Queued {
     }
 
     fn is_filling_up(&self) -> bool {
-        self.bytes.load(Ordering::Relaxed) > QUEUE_BYTES
+        self.bytes.load(Ordering::Relaxed) > self.limit
             || self.messages.load(Ordering::Relaxed) > QUEUE / 2
     }
 
@@ -196,9 +210,9 @@ impl JetStream {
         router: Arc<dyn Router>,
     ) -> anyhow::Result<(JetStream, std::thread::JoinHandle<()>)> {
         let subjects: StreamSubjects = Arc::default();
+        let queued = Arc::new(Queued::new(router.limits().storing));
         let mut engine = Engine::open(config, router, subjects.clone())?;
         let (tx, rx) = mpsc::channel();
-        let queued = Arc::new(Queued::default());
         let counter = queued.clone();
         let failed = CancellationToken::new();
         let guard = FailureGuard(failed.clone());
@@ -1237,12 +1251,22 @@ once this is solved, or move the directory away and restart it to do without the
         }
     }
 
+    /// What a direct get batch sends before it stops: what the request says, but
+    /// not more than a client may have waiting, or it would be disconnected.
+    /// nats-server's default is its `max_pending`, too.
+    fn direct_max_bytes(&self, requested: i64) -> i64 {
+        let most = i64::try_from(self.router.limits().pending / 2).unwrap_or(i64::MAX);
+        match requested {
+            0 => most,
+            requested => requested.min(most),
+        }
+    }
+
     /// Direct get of one message, or of a batch from a sequence or time,
     /// on any subject or the subjects matching `next_by_subj`
     ///
     /// Messages are sent as they are read, so memory use does not grow with
-    /// the batch; `max_bytes` (64 MiB by default, as nats-server's
-    /// `max_pending`) ends the batch early.
+    /// the batch; `max_bytes` ends the batch early.
     fn direct_messages(
         &mut self,
         name: &str,
@@ -1266,7 +1290,7 @@ once this is solved, or move the directory away and restart it to do without the
         } else {
             0
         };
-        let max_bytes = direct_max_bytes(request.max_bytes);
+        let max_bytes = self.direct_max_bytes(request.max_bytes);
         let mut sent_bytes = 0;
         let mut last = 0;
         let mut i = 0;
@@ -1358,7 +1382,7 @@ once this is solved, or move the directory away and restart it to do without the
             self.status_reply(reply, "404 No Results");
             return Ok(());
         }
-        let max_bytes = direct_max_bytes(request.max_bytes);
+        let max_bytes = self.direct_max_bytes(request.max_bytes);
         let mut pending = seqs.len() as u64;
         let (mut last, mut sent, mut sent_bytes) = (0, 0, 0);
         for seq in seqs {
@@ -1585,18 +1609,6 @@ once this is solved, or move the directory away and restart it to do without the
 
 /// Most subjects a `multi_last` direct get answers, as nats-server
 const MULTI_LAST_LIMIT: usize = 1024;
-
-/// What a direct get batch sends before it stops, unless the request says:
-/// nats-server's default `max_pending`
-const DIRECT_MAX_BYTES: i64 = 64 * 1024 * 1024;
-
-fn direct_max_bytes(requested: i64) -> i64 {
-    if requested == 0 {
-        DIRECT_MAX_BYTES
-    } else {
-        requested
-    }
-}
 
 /// The size a direct get batch counts against `max_bytes`, as nats-server
 fn direct_size(msg: &crate::store::StoredMessage) -> i64 {

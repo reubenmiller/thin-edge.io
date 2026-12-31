@@ -43,6 +43,7 @@ use crate::store::Cache;
 use crate::store::RamLog;
 use crate::store::StoreConfig;
 use crate::store::StoreError;
+use crate::store::Stored;
 use crate::store::StoredMessage;
 use crate::store::StreamStore;
 use crate::store::SyncPolicy;
@@ -72,7 +73,8 @@ const COMPACT_SLACK: u64 = 1024;
 /// Segments of deleted records a store may keep, likewise
 const COMPACT_SEGMENTS: u64 = 4;
 
-/// Live records kept in RAM at most; beyond it, they all go to the disk
+/// Live records kept in RAM at most, unless the device has little of it
+/// ([crate::limits]); beyond it, they all go to the disk
 const RECENT_BYTES: u64 = 4 * 1024 * 1024;
 /// How long to leave a disk alone that refused them, such as a full one
 const SETTLE_RETRY: Duration = Duration::from_secs(1);
@@ -87,6 +89,8 @@ pub(crate) struct Journal {
     /// Appends and deletes so far; changed under the lock
     writes: AtomicU64,
     refused: AtomicU64,
+    /// Bytes of live records kept in RAM at most
+    recent_bytes: AtomicU64,
     /// Changes when a sync ends, for those that wait for one of another commit
     sync_ended: watch::Sender<()>,
     /// Whether the last write or sync failed, to log it once
@@ -101,8 +105,8 @@ struct Inner {
     records: Places,
     /// Copies on disk of what a record there replaced, or was before it was
     /// moved: they are deleted once that is synced, or with it. The id of that
-    /// record → the sync to wait for and the sequence, of each
-    outdated: HashMap<u64, Vec<(u64, u64)>, BuildHasherDefault<IdHasher>>,
+    /// record → the sync to wait for and the place, of each
+    outdated: HashMap<u64, Vec<(u64, Stored)>, BuildHasherDefault<IdHasher>>,
     /// The records on disk before this sequence were moved, or are gone
     compacted: u64,
     /// Records went to the disk without being in RAM, since it was last flushed
@@ -137,8 +141,8 @@ impl Hasher for IdHasher {
 
 #[derive(Clone, Copy)]
 enum Place {
-    /// Sequence in the store on disk
-    Disk(u64),
+    /// In the store on disk
+    Disk(Stored),
     Recent {
         /// Where in the log in RAM
         at: At,
@@ -147,6 +151,13 @@ enum Place {
         /// The record on disk to delete once this one is on disk
         replaces: Option<u64>,
     },
+}
+
+impl Place {
+    /// Whether it is the message `seq` on disk
+    fn is_at(&self, seq: u64) -> bool {
+        matches!(self, Place::Disk(stored) if stored.seq == seq)
+    }
 }
 
 /// A message owed to a session, as stored
@@ -197,7 +208,7 @@ impl Journal {
             ..StoreConfig::default()
         };
         let mut disk = StreamStore::open(dir, disk_config)?;
-        let mut found: HashMap<u64, (u64, StoredMessage)> = HashMap::new();
+        let mut found: HashMap<u64, (Stored, StoredMessage)> = HashMap::new();
         let mut next_id = disk.state().last_seq.saturating_add(1);
         let mut seq = 0;
         if disk.state().msgs > 0 {
@@ -216,14 +227,15 @@ impl Journal {
             next_id = next_id.max(msg.seq + 1);
             // Both copies are left if the power failed while the record was
             // moved to the end; one that is deleted must not leave the other.
-            if let Some((old, _)) = found.insert(msg.seq, (seq, msg)) {
-                disk.delete(old)?;
+            let stored = disk.stored(seq)?;
+            if let Some((old, _)) = found.insert(msg.seq, (stored, msg)) {
+                disk.delete_stored(old)?;
             }
         }
         let mut places = Places::with_capacity_and_hasher(found.len(), Default::default());
         let mut records = Vec::with_capacity(found.len());
-        for (id, (seq, msg)) in found {
-            places.insert(id, Place::Disk(seq));
+        for (id, (stored, msg)) in found {
+            places.insert(id, Place::Disk(stored));
             records.push(msg);
         }
         let recent = recent.filter(|_| !sync_always).and_then(|dir| {
@@ -289,11 +301,17 @@ impl Journal {
                 sync_always,
                 writes: AtomicU64::new(0),
                 refused: AtomicU64::new(0),
+                recent_bytes: AtomicU64::new(RECENT_BYTES),
                 sync_ended: watch::Sender::new(()),
                 failing: AtomicBool::new(false),
             },
             records,
         ))
+    }
+
+    /// Sets how many bytes of live records are kept in RAM at most
+    pub fn keep_recent(&self, bytes: u64) {
+        self.recent_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Opens the session queue and returns the messages still owed, by client id
@@ -485,8 +503,8 @@ impl Journal {
         let Some(recent) = inner.recent.as_mut() else {
             return on_disk;
         };
-        if recent.live() > RECENT_BYTES && inner.settle_after.is_none_or(|at| at <= Instant::now())
-        {
+        let most = self.recent_bytes.load(Ordering::Relaxed);
+        if recent.live() > most && inner.settle_after.is_none_or(|at| at <= Instant::now()) {
             return on_disk.and(self.settle(inner, Duration::ZERO));
         }
         let in_ram = recent.compact(|id, to| match inner.records.get_mut(&id) {
@@ -746,11 +764,11 @@ impl Inner {
         let mut result = Ok(());
         let mut next = Some(id);
         while let Some(id) = next.take() {
-            for (_, seq) in self.outdated.remove(&id).unwrap_or_default() {
-                result = result.and(self.delete_on_disk(id, seq));
+            for (_, stored) in self.outdated.remove(&id).unwrap_or_default() {
+                result = result.and(self.delete_on_disk(id, stored));
             }
             match self.records.remove(&id) {
-                Some(Place::Disk(seq)) => result = result.and(self.delete_on_disk(id, seq)),
+                Some(Place::Disk(stored)) => result = result.and(self.delete_on_disk(id, stored)),
                 Some(Place::Recent { at, replaces, .. }) => {
                     self.delete_recent(id, at);
                     next = replaces;
@@ -778,18 +796,19 @@ impl Inner {
         }
     }
 
-    fn delete_on_disk(&mut self, id: u64, seq: u64) -> Result<(), StoreError> {
-        self.disk.delete(seq).map(drop).inspect_err(|_| {
+    fn delete_on_disk(&mut self, id: u64, stored: Stored) -> Result<(), StoreError> {
+        let deleted = self.disk.delete_stored(stored);
+        deleted.map(drop).inspect_err(|_| {
             // Again with the next sync, or it would be back after a restart
-            self.outdated.entry(id).or_default().push((0, seq));
+            self.outdated.entry(id).or_default().push((0, stored));
         })
     }
 
     /// Has the record `old`, which is on disk, deleted once `new` is synced there
     fn outdate(&mut self, old: u64, new: u64) {
         let mut copies = self.outdated.remove(&old).unwrap_or_default();
-        if let Some(Place::Disk(seq)) = self.records.remove(&old) {
-            copies.push((self.disk.sync_mark(), seq));
+        if let Some(Place::Disk(stored)) = self.records.remove(&old) {
+            copies.push((self.disk.sync_mark(), stored));
         }
         if !copies.is_empty() {
             self.outdated.entry(new).or_default().extend(copies);
@@ -800,8 +819,8 @@ impl Inner {
     fn delete_outdated(&mut self) {
         let disk = &mut self.disk;
         self.outdated.retain(|_, copies| {
-            copies.retain(|(mark, seq)| {
-                let deleted = disk.is_synced(*mark).then(|| disk.delete(*seq));
+            copies.retain(|(mark, stored)| {
+                let deleted = disk.is_synced(*mark).then(|| disk.delete_stored(*stored));
                 if let Some(Err(e)) = &deleted {
                     debug!("Failed to delete a record: {e}");
                 }
@@ -838,12 +857,13 @@ impl Inner {
             }
             let id = id_of(&oldest);
             // Otherwise it is outdated, and waits to be deleted
-            if matches!(self.records.get(&id), Some(Place::Disk(seq)) if *seq == oldest.seq) {
-                let seq = append(&mut self.disk, id, &oldest.subject, &oldest.payload)?;
-                self.records.insert(id, Place::Disk(seq));
+            let place = self.records.get(&id).copied();
+            if let Some(Place::Disk(old)) = place.filter(|p| p.is_at(oldest.seq)) {
+                let new = append(&mut self.disk, id, &oldest.subject, &oldest.payload)?;
+                self.records.insert(id, Place::Disk(new));
                 let mark = self.disk.sync_mark();
                 let outdated = self.outdated.entry(id).or_default();
-                outdated.push((mark, oldest.seq));
+                outdated.push((mark, old));
                 moved += 1;
             }
             self.compacted = oldest.seq + 1;
@@ -865,10 +885,10 @@ fn append(
     id: u64,
     subject: &[u8],
     record: &[u8],
-) -> Result<u64, StoreError> {
+) -> Result<Stored, StoreError> {
     // Timestamps stay in write order: the store assumes they do not go back.
     let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64;
-    store.append(subject, Some(&id.to_be_bytes()), record, now)
+    store.store(subject, Some(&id.to_be_bytes()), record, now)
 }
 
 /// The largest id of a record; a larger one is damaged, and none is left after it

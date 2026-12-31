@@ -4,8 +4,8 @@
 //! `max_pending`, `max_connections`, `no_auth_user`, and the blocks `jetstream` (`store_dir`, `sync_interval`),
 //! `tls`, `authorization`, `accounts`, `system_account`, `websocket` (`listen`, `host`, `port`, `tls`,
 //! `no_tls`, `same_origin`, `allowed_origins`, `handshake_timeout`) and `mqtt`
-//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`, and a `websocket` block
-//! as the top-level one). Other keys are reported back so the caller can warn
+//! (`listen`, `host`, `port`, `tls`, `authorization`, `max_keepalive`, `max_queued_messages`, `max_queued_bytes`,
+//! `max_total_queued_bytes`, and a `websocket` block as the top-level one). Other keys are reported back so the caller can warn
 //! that they are ignored, but those that restrict who may connect, or what they
 //! may do, are refused: ignoring them would leave the broker open.
 
@@ -21,9 +21,6 @@ use std::time::Duration;
 
 pub(crate) const DEFAULT_PORT: u16 = 4222;
 pub(crate) const DEFAULT_MAX_PAYLOAD: usize = 1024 * 1024;
-/// As for an MQTT session (`broker.mqtt.max_queued_bytes`); nats-server's
-/// 64 MiB is much for a device
-pub(crate) const DEFAULT_MAX_PENDING: usize = 16 * 1024 * 1024;
 /// The largest MQTT packet (the maximum remaining length), as mosquitto and the
 /// thin-edge.io MQTT clients allow
 pub(crate) const MQTT_MAX_PAYLOAD: usize = 268_435_455;
@@ -40,8 +37,8 @@ pub(crate) struct BrokerConfig {
     pub server_name: String,
     pub max_payload: usize,
     /// Bytes queued for a NATS client before it is disconnected as a slow
-    /// consumer; one message always fits
-    pub max_pending: usize,
+    /// consumer; one message always fits. `None` depends on the RAM ([crate::limits])
+    pub max_pending: Option<usize>,
     /// Clients connected at a time, to all listeners; `None` leaves some of the
     /// file descriptors the process may open for the broker itself
     pub max_connections: Option<usize>,
@@ -71,7 +68,7 @@ impl Default for BrokerConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             server_name: "tedge-broker".to_string(),
             max_payload: DEFAULT_MAX_PAYLOAD,
-            max_pending: DEFAULT_MAX_PENDING,
+            max_pending: None,
             max_connections: None,
             jetstream: None,
             tls: None,
@@ -190,8 +187,11 @@ pub(crate) struct MqttConfig {
     /// dropped, as mosquitto's `max_queued_messages`
     pub max_queued_messages: Option<usize>,
     /// Bytes queued for a session before new messages for it are dropped
-    /// (mosquitto's `max_queued_bytes`); `None` means no limit
+    /// (mosquitto's `max_queued_bytes`); `usize::MAX` means no limit, and `None`
+    /// that it depends on the RAM ([crate::limits])
     pub max_queued_bytes: Option<usize>,
+    /// Bytes queued for all sessions together, likewise
+    pub max_total_queued_bytes: Option<usize>,
     /// A directory to write a record of each received message to, in the format
     /// of mosquitto's message logger plugin (`broker.mqtt.message_log.path`)
     pub message_log: Option<Utf8PathBuf>,
@@ -322,7 +322,7 @@ impl std::str::FromStr for BrokerConfig {
                 "port" => port = Some(parse(key, value)?),
                 "server_name" => config.server_name = scalar(key, value)?.to_string(),
                 "max_payload" => config.max_payload = size(key, value)?,
-                "max_pending" => config.max_pending = size(key, value)?,
+                "max_pending" => config.max_pending = Some(size(key, value)?),
                 "max_connections" | "max_conn" => config.max_connections = Some(size(key, value)?),
                 _ => ignore("", key, value, &mut config.ignored)?,
             }
@@ -388,6 +388,7 @@ fn read_mqtt(
     let mut max_keepalive = None;
     let mut max_queued_messages = None;
     let mut max_queued_bytes = None;
+    let mut max_total_queued_bytes = None;
     for (key, value) in entries {
         match key.as_str() {
             "listen" => {
@@ -411,8 +412,9 @@ fn read_mqtt(
                 max => max_queued_messages = Some(max),
             },
             // As mosquitto, 0 means no limit
-            "max_queued_bytes" => {
-                max_queued_bytes = Some(parse(key, value)?).filter(|max| *max > 0)
+            "max_queued_bytes" => max_queued_bytes = Some(or_no_limit(parse(key, value)?)),
+            "max_total_queued_bytes" => {
+                max_total_queued_bytes = Some(or_no_limit(parse(key, value)?))
             }
             _ => ignore("mqtt.", key, value, ignored)?,
         }
@@ -432,8 +434,17 @@ fn read_mqtt(
         max_keepalive,
         max_queued_messages,
         max_queued_bytes,
+        max_total_queued_bytes,
         message_log: None,
     })
+}
+
+/// A number of bytes where 0 means no limit
+pub(crate) fn or_no_limit(max: u64) -> usize {
+    match max {
+        0 => usize::MAX,
+        max => usize::try_from(max).unwrap_or(usize::MAX),
+    }
 }
 
 /// A `websocket` block, as nats-server reads it: a port is required, and so
@@ -964,7 +975,7 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(config.max_payload, 64_000);
-        assert_eq!(config.max_pending, 32 * 1024 * 1024);
+        assert_eq!(config.max_pending, Some(32 * 1024 * 1024));
         assert_eq!(config.max_connections, Some(100));
         for bad in ["0", "-1", "K", "1X", "99999999999G"] {
             let text = format!("max_pending: {bad}");
@@ -985,13 +996,18 @@ mod tests {
 
     #[test]
     fn reads_max_queued_bytes() {
-        for (value, want) in [("5000", Some(5000)), ("0", None)] {
-            let config: BrokerConfig =
-                format!("mqtt {{ listen: 127.0.0.1:1883, max_queued_bytes: {value} }}")
-                    .parse()
-                    .unwrap();
-            assert_eq!(config.mqtt.unwrap().max_queued_bytes, want);
-        }
+        let read = |limits: &str| {
+            let config: BrokerConfig = format!("mqtt {{ listen: 127.0.0.1:1883\n{limits} }}")
+                .parse()
+                .unwrap();
+            let mqtt = config.mqtt.unwrap();
+            (mqtt.max_queued_bytes, mqtt.max_total_queued_bytes)
+        };
+        assert_eq!(read(""), (None, None));
+        assert_eq!(read("max_queued_bytes: 5000"), (Some(5000), None));
+        assert_eq!(read("max_queued_bytes: 0"), (Some(usize::MAX), None));
+        assert_eq!(read("max_total_queued_bytes: 5000"), (None, Some(5000)));
+        assert_eq!(read("max_total_queued_bytes: 0"), (None, Some(usize::MAX)));
     }
 
     #[test]

@@ -137,6 +137,12 @@ resumes its session. An offline session's queue is not drained, so new
 messages for it are dropped once it is full (mosquitto's
 `max_queued_messages`, 1,000 by default). It holds QoS 1 and 2 messages only.
 
+What is queued also has limits in bytes, for each session and for all of them
+together, which follow the RAM of the device (`src/limits.rs`), as do the buffers
+of JetStream and of the journals. Offline sessions get three quarters of the sum
+at most, and a connected client can always have a few messages waiting, so that
+sessions left behind do not hold up the others.
+
 Streams are stored under `store_dir` in `src/store/`'s format: append-only
 segment files with a CRC per record, and recovery that truncates a write cut
 short by a crash. `examples/store_tool.rs` drives the store on its own for
@@ -258,9 +264,9 @@ command reads. It is meant for tests and debugging, as the files are never
 removed; the system tests use it in place of the plugin (see
 `.github/system-tests/tedge-broker`).
 
-MQTT packets can be as large as the protocol allows (256 MiB), as with
-mosquitto. A topic level that is exactly `*` or `>` is refused, as it would be a
-NATS wildcard.
+MQTT packets can be as large as an eighth of the RAM by default, and at most as
+the protocol allows (256 MiB), which is mosquitto's limit. A topic level that is
+exactly `*` or `>` is refused, as it would be a NATS wildcard.
 
 With `broker.stream.enable`, the TEDGE stream is created, or updated to the current limits, each time
 `tedge run all` starts the broker; with `broker.config_file` the file's owner
