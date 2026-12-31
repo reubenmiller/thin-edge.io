@@ -6,7 +6,7 @@ description: Features of mosquitto and nats-server that tedge-broker does not ha
 ---
 
 `tedge-broker` covers what %%te%% needs from an MQTT broker, and a large part of nats-server.
-It does not have the following.
+It does not have the following. [All features compared](https://github.com/thin-edge/tedge-broker/blob/main/COMPATIBILITY.md) are listed in the repository of the broker.
 
 ## Compared with mosquitto
 

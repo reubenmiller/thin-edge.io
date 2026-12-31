@@ -1,0 +1,47 @@
+[package]
+name = "tedge_broker_service"
+description = "tedge-broker as a thin-edge.io service: its settings in tedge.toml, health status and system user"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+camino = { workspace = true }
+clap = { workspace = true }
+mqtt_channel = { workspace = true }
+serde_json = { workspace = true }
+tedge_api = { workspace = true }
+tedge_broker = { workspace = true }
+tedge_config = { workspace = true }
+tedge_utils = { workspace = true, features = ["timestamp"] }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tedge_config = { workspace = true, features = ["test"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-rustls = { workspace = true }
+# A websocket client to test the listeners with
+tokio-tungstenite = { workspace = true }
+
+[lints]
+workspace = true

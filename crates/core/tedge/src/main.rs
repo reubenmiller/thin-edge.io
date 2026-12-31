@@ -30,21 +30,6 @@ static USE_COLOR: yansi::Condition = yansi::Condition::from(|| {
 #[global_allocator]
 static ALLOCATOR: Cap<alloc::System> = Cap::new(alloc::System, usize::MAX);
 
-/// Names a file to which the live heap size (bytes) is written every 10 s,
-/// for long-running tests (tests/broker-bench soak) that must tell a leak from
-/// memory the allocator keeps after it was freed
-const HEAP_STATS_FILE: &str = "TEDGE_HEAP_STATS_FILE";
-
-fn write_heap_stats() {
-    let Some(path) = std::env::var_os(HEAP_STATS_FILE) else {
-        return;
-    };
-    std::thread::spawn(move || loop {
-        let _ = std::fs::write(&path, ALLOCATOR.allocated().to_string());
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    });
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // On the heap: the future of `tedge` and every component together is tens of
@@ -54,7 +39,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn tedge_main() -> anyhow::Result<()> {
-    write_heap_stats();
     let opt = tracing::subscriber::with_default(unconfigured_logger(), || {
         clap_complete::CompleteEnv::with_factory(TEdgeCli::command).complete();
 
@@ -87,7 +71,9 @@ async fn tedge_main() -> anyhow::Result<()> {
             let _ = c8y_remote_access_plugin::run(opt).await;
             Ok(())
         }
-        TEdgeOptMulticall::Component(Component::TedgeBroker(opt)) => tedge_broker::run(opt).await,
+        TEdgeOptMulticall::Component(Component::TedgeBroker(opt)) => {
+            tedge_broker_service::run(opt).await
+        }
         TEdgeOptMulticall::Component(Component::TedgeWatchdog(opt)) => {
             tedge_watchdog::run(opt).await
         }

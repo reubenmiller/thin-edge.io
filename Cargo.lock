@@ -5511,6 +5511,7 @@ dependencies = [
  "tedge_actors",
  "tedge_api",
  "tedge_broker",
+ "tedge_broker_service",
  "tedge_config",
  "tedge_config_engine",
  "tedge_flows",
@@ -5872,41 +5873,58 @@ dependencies = [
 
 [[package]]
 name = "tedge_broker"
-version = "2.1.1"
+version = "0.1.0"
+source = "git+https://github.com/thin-edge/tedge-broker?rev=d917a56261d33e0665a7271e43480df491708ee8#d917a56261d33e0665a7271e43480df491708ee8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bcrypt",
  "bytes",
  "camino",
- "clap",
  "crc32fast",
  "fastrand",
- "futures-util",
  "httparse",
- "mqtt_channel",
  "nix",
  "portable-atomic",
- "pretty_assertions",
- "rcgen",
  "ring",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "x509-parser 0.18.1",
+]
+
+[[package]]
+name = "tedge_broker_service"
+version = "2.1.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "camino",
+ "clap",
+ "futures-util",
+ "mqtt_channel",
+ "nix",
+ "rcgen",
+ "rustls",
+ "serde_json",
  "tedge_api",
+ "tedge_broker",
  "tedge_config",
  "tedge_utils",
  "tempfile",
- "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.28.0",
  "tokio-util",
  "tracing",
- "x509-parser 0.18.1",
 ]
 
 [[package]]

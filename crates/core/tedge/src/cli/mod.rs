@@ -8,7 +8,7 @@ use completions::Shell;
 pub use connect::*;
 use tedge_agent::AgentOpt;
 use tedge_apt_plugin::AptCli;
-use tedge_broker::BrokerOpt;
+use tedge_broker_service::BrokerOpt;
 use tedge_config::cli::CommonArgs;
 use tedge_config::TEdgeConfig;
 use tedge_file_config_plugin::bin::FileConfigCli;

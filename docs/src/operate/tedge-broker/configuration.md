@@ -209,7 +209,7 @@ When you use a configuration file:
 - `max_payload` is 1 MiB unless set, as in nats-server, and also limits the size of MQTT packets (to `max_payload` plus 64 KiB).
   Set it to `268435455` to accept MQTT packets as large as mosquitto does.
 - The `TEDGE` stream is not created. Create the streams you need with [`tedge nats stream add`](nats.md#streams).
-- The external listener for child devices is not opened from `mqtt.external.*`: add it to the file.
+- The external listener for child devices is not opened from `mqtt.external.*`: [add it to the file](#file-listeners).
 
 The keys that are read are:
 
@@ -222,7 +222,7 @@ The keys that are read are:
 | `tls`, `authorization`, `no_auth_user` | TLS, users and permissions of the NATS listener, and of the MQTT listener unless its block has its own |
 | `accounts`, `system_account`, `operator`, `resolver`, `resolver_preload` | Accounts and operator mode (JWTs), as in nats-server |
 | `jetstream { store_dir, sync_interval, runtime_dir, domain }` | Storage directory; `sync_interval` is `always` or a duration such as `1m` (the default); `runtime_dir` is a directory in RAM for [messages not synced yet](persistence.md#flash-wear) (`/run/tedge-broker` by default for the service, `/run/tedge-run-broker` for `tedge run all`); `domain` for leaf nodes. Always set `store_dir`: `jetstream: enabled` alone stores in the temporary directory |
-| `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, max_total_queued_bytes, websocket }` | MQTT listener (port 1883 by default). The [limits](#memory) are as in `tedge.toml`, but `max_queued_messages` cannot be `0` |
+| `mqtt { listen, host, port, tls, authorization, max_keepalive, max_queued_messages, max_queued_bytes, max_total_queued_bytes, websocket, listeners }` | MQTT listener (port 1883 by default). The [limits](#memory) are as in `tedge.toml`, but `max_queued_messages` cannot be `0`. `listeners` has [more listeners](#file-listeners), such as the one for child devices |
 | `websocket { ... }` | NATS (and MQTT on `/mqtt`) over websockets, as in nats-server |
 | `leafnodes { remotes, reconnect }` | Connections to NATS hubs, as in nats-server. Set `deny_imports` and `server_name`: see [keeping devices apart](nats.md#leaf-isolation) |
 
@@ -294,11 +294,42 @@ mqtt {
 With `verify_and_map: true` instead of `verify: true`, the client certificate also selects the user:
 its e-mail and DNS subject alternative names, then its subject (such as `CN=child1`), are matched against the user names.
 
+### Example: a listener for child devices {#file-listeners}
+
+`listeners` in the `mqtt` block opens [more MQTT listeners](https://github.com/thin-edge/tedge-broker/blob/main/docs/configuration.md#mqtt).
+This one is for clients with a certificate signed by the CA, as with `mqtt.external.ca_path` in `tedge.toml`:
+
+```text title="file: /etc/tedge/tedge-broker.conf"
+mqtt {
+  listen: 127.0.0.1:1883
+  listeners: [
+    {
+      name: "child devices"
+      listen: 0.0.0.0:8883
+      wait: true
+      tls {
+        cert_file: "/etc/tedge/device-local-certs/server.pem"
+        key_file: "/etc/tedge/device-local-certs/server.key"
+        ca_file: "/etc/tedge/device-local-certs/ca.pem"
+        verify: true
+      }
+    }
+  ]
+}
+```
+
+- **Each listener has its own `tls` and `authorization`.** It does not take those of the `mqtt` block or of the file:
+  without them, anyone who can reach the port can connect.
+- **Set `verify: true` with `ca_file`.** Without it, clients are not asked for a certificate.
+- Without a `listen` address, `host` or `interface`, the listener has the address of the `mqtt` block, often `127.0.0.1`,
+  which child devices cannot reach.
+- With `wait: true`, the broker starts even if the address cannot be used yet, and opens the listener once it can.
+
 ### Operator mode: when JWTs expire {#jwt-expiry}
 
-In operator mode, a user can log in while both the JWT of the user and that of its account are valid.
-When either expires, the broker disconnects the user. An expired account does not affect the users of other accounts,
-but the broker does not start with an expired operator JWT.
+In operator mode, a user can log in while the JWTs of the user, of its account and of the operator are valid.
+When that of the user or the account expires, the broker disconnects the user. An expired account does not affect the users of other accounts.
+When that of the operator expires, connected clients stay connected, but nobody can log in, and the broker does not start again.
 
 This depends on the clock of the device. A device without a real-time clock can start with a date in 1970, until it gets the time from the network:
 

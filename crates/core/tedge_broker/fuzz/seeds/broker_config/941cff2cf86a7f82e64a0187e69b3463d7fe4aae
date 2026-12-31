@@ -1,4 +1,0 @@
-tls {
-  iile: "/etedge/ca.pem"
-  verify: {peRmissions: {pub)['y']} }
-}
