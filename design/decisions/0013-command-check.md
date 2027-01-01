@@ -23,6 +23,7 @@ The goal is the smallest solution which protects a device from such commands, wi
 The text of the command is checked right before it is run, by `tedge-shell-plugin`, which is part of the `tedge` binary.
 The patterns and the weights come from a model file, in a package of its own.
 No model, no check.
+The code can also be left out of a build for a very constrained device, with the Cargo feature `command-check`, which is on by default.
 
 See [the model](../../models/command-check/README.md) for how it works and how it is trained.
 

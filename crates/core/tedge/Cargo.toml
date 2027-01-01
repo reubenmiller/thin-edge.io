@@ -113,10 +113,12 @@ x509-parser = { workspace = true }
 
 
 [features]
-default = ["aws", "azure", "c8y"]
+default = ["aws", "azure", "c8y", "command-check"]
 aws = ["tedge-mapper/aws"]
 azure = ["tedge-mapper/azure"]
 c8y = ["tedge-mapper/c8y"]
+# Rejecting harmful shell commands, can be left out of the builds for very constrained devices
+command-check = ["tedge-shell-plugin/command-check"]
 mapper-config = [
     "dep:shell-words",
     "dep:tedge_mapper_config",

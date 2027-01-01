@@ -1,3 +1,4 @@
+#[cfg(feature = "command-check")]
 use crate::command_check::Model;
 use crate::execute_to_file;
 use crate::job::DeclaredResult;
@@ -246,22 +247,7 @@ pub async fn run(cli: ShellCli, config: TEdgeConfigView) -> anyhow::Result<()> {
             tokio::task::spawn_blocking(move || job.set_result(&declared)).await??;
             Ok(())
         }
-        ShellAction::Check { command } => {
-            let path = config.check_model;
-            let verdict = tokio::task::spawn_blocking(move || {
-                let model = Model::load(&path)?.with_context(|| {
-                    format!("Commands are not checked, as there is no model '{path}'")
-                })?;
-                anyhow::Ok(model.evaluate(&command))
-            })
-            .await??;
-            if verdict.rejected {
-                println!("rejected ({verdict})");
-                std::process::exit(1);
-            }
-            println!("accepted ({verdict})");
-            Ok(())
-        }
+        ShellAction::Check { command } => print_verdict(command, config.check_model).await,
     }
 }
 
@@ -303,9 +289,35 @@ fn run_command(
     .map_err(|err| format!("Failed to run the command using the shell '{shell}': {err}"))
 }
 
+/// Print whether a command would be rejected, exiting with an error code if so
+#[cfg(feature = "command-check")]
+async fn print_verdict(command: String, path: Utf8PathBuf) -> anyhow::Result<()> {
+    let verdict = tokio::task::spawn_blocking(move || {
+        let model = Model::load(&path)?
+            .with_context(|| format!("Commands are not checked, as there is no model '{path}'"))?;
+        anyhow::Ok(model.evaluate(&command))
+    })
+    .await??;
+    if verdict.rejected {
+        println!("rejected ({verdict})");
+        std::process::exit(1);
+    }
+    println!("accepted ({verdict})");
+    Ok(())
+}
+
+#[cfg(not(feature = "command-check"))]
+async fn print_verdict(_command: String, _path: Utf8PathBuf) -> anyhow::Result<()> {
+    anyhow::bail!("Commands are not checked, as {BUILT_WITHOUT_CHECK}")
+}
+
+#[cfg(not(feature = "command-check"))]
+const BUILT_WITHOUT_CHECK: &str = "this tedge binary was built without the command check";
+
 /// Check a command right before it is run, returning why it must not be run
 ///
 /// The model is read for each command, so updating it does not require any restart.
+#[cfg(feature = "command-check")]
 fn check_command(command: &str, mode: CommandCheckMode, model: &Utf8Path) -> Result<(), String> {
     if mode == CommandCheckMode::Off {
         return Ok(());
@@ -330,6 +342,15 @@ fn check_command(command: &str, mode: CommandCheckMode, model: &Utf8Path) -> Res
         CommandCheckMode::Reject => Err(reason),
         CommandCheckMode::Warn | CommandCheckMode::Off => Ok(()),
     }
+}
+
+/// Warn that the command is not checked although a model is installed, as this build cannot use it
+#[cfg(not(feature = "command-check"))]
+fn check_command(_command: &str, mode: CommandCheckMode, model: &Utf8Path) -> Result<(), String> {
+    if mode != CommandCheckMode::Off && model.exists() {
+        warn!("The command is run without being checked with '{model}', as {BUILT_WITHOUT_CHECK}");
+    }
+    Ok(())
 }
 
 /// Report the outcome of a command using the script output protocol, and exit accordingly

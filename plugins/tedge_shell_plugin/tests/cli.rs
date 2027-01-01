@@ -1,4 +1,6 @@
 use assert_cmd::Command;
+#[cfg(not(feature = "command-check"))]
+use predicates::boolean::PredicateBooleanExt;
 use predicates::str::contains;
 use tedge_test_utils::fs::TempTedgeDir;
 
@@ -303,6 +305,7 @@ fn a_background_command_is_given_its_id_without_tedge_config_warnings() {
 // Harmless even if it is run by mistake, as `:` ignores its arguments
 const HARMFUL_COMMAND: &str = ": rm -rf /";
 
+#[cfg(feature = "command-check")]
 #[test]
 fn a_harmful_command_is_rejected_without_being_run() {
     let config_dir = TempTedgeDir::new();
@@ -319,6 +322,7 @@ fn a_harmful_command_is_rejected_without_being_run() {
     assert!(!marker.exists());
 }
 
+#[cfg(feature = "command-check")]
 #[test]
 fn a_harmless_command_is_run_when_checked() {
     let config_dir = TempTedgeDir::new();
@@ -329,6 +333,7 @@ fn a_harmless_command_is_run_when_checked() {
         .stdout(contains(r#"{"result":"hello\n"}"#));
 }
 
+#[cfg(feature = "command-check")]
 #[rstest::rstest]
 #[case::warn("warn")]
 #[case::off("off")]
@@ -341,6 +346,7 @@ fn a_harmful_command_is_run_unless_set_to_be_rejected(#[case] mode: &str) {
         .stdout(contains("ran"));
 }
 
+#[cfg(feature = "command-check")]
 #[test]
 fn a_command_is_run_unchecked_without_a_model() {
     let config_dir = TempTedgeDir::new();
@@ -352,6 +358,7 @@ fn a_command_is_run_unchecked_without_a_model() {
         .stdout(contains("ran"));
 }
 
+#[cfg(feature = "command-check")]
 #[test]
 fn a_command_is_rejected_when_the_model_is_broken() {
     let config_dir = TempTedgeDir::new();
@@ -365,6 +372,7 @@ fn a_command_is_rejected_when_the_model_is_broken() {
         ));
 }
 
+#[cfg(feature = "command-check")]
 #[test]
 fn check_tells_whether_a_command_is_rejected() {
     let config_dir = TempTedgeDir::new();
@@ -380,6 +388,48 @@ fn check_tells_whether_a_command_is_rejected() {
         .assert()
         .code(1)
         .stdout(contains("rejected (score "));
+}
+
+#[cfg(not(feature = "command-check"))]
+#[test]
+fn a_build_without_the_check_warns_when_a_model_is_installed() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+
+    plugin(&config_dir)
+        .args(["execute", "--cmd-id", "c8y-mapper-1234"])
+        .args(["--command", HARMFUL_COMMAND])
+        .assert()
+        .success()
+        .stderr(contains("The command is run without being checked"));
+}
+
+#[cfg(not(feature = "command-check"))]
+#[test]
+fn a_build_without_the_check_does_not_warn_when_no_model_is_installed() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+    std::fs::remove_file(config_dir.path().join("model.bin")).unwrap();
+
+    plugin(&config_dir)
+        .args(["execute", "--cmd-id", "c8y-mapper-1234"])
+        .args(["--command", "echo hello"])
+        .assert()
+        .success()
+        .stderr(contains("without being checked").not());
+}
+
+#[cfg(not(feature = "command-check"))]
+#[test]
+fn a_build_without_the_check_cannot_tell_whether_a_command_is_rejected() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+
+    plugin(&config_dir)
+        .args(["check", "--command", "uptime"])
+        .assert()
+        .failure()
+        .stderr(contains("built without the command check"));
 }
 
 fn plugin(config_dir: &TempTedgeDir) -> Command {

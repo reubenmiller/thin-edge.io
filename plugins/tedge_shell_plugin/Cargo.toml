@@ -13,10 +13,10 @@ repository = { workspace = true }
 anyhow = { workspace = true }
 camino = { workspace = true }
 clap = { workspace = true }
-crc32fast = { workspace = true }
+crc32fast = { workspace = true, optional = true }
 humantime = { workspace = true }
 nix = { workspace = true, features = ["poll"] }
-regex-lite = { workspace = true }
+regex-lite = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tedge_config = { workspace = true }
@@ -30,6 +30,10 @@ assert_cmd = { workspace = true }
 predicates = { workspace = true }
 rstest = { workspace = true }
 tedge_test_utils = { workspace = true }
+
+[features]
+default = ["command-check"]
+command-check = ["dep:crc32fast", "dep:regex-lite"]
 
 [lints]
 workspace = true

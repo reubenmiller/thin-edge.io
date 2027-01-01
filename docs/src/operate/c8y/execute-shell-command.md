@@ -277,6 +277,18 @@ The commands are then run as usual, and those which would have been rejected are
 sudo tedge config set shell.check.mode warn
 ```
 
+### Leaving the check out of a build
+
+The check is part of the `tedge` binary and adds about 120 KB to it.
+When building %%te%% for a very constrained device, leave it out by listing all the default features but `command-check`:
+
+```sh
+cargo build --release -p tedge --no-default-features --features aws,azure,c8y
+```
+
+Commands are then never checked.
+If a model is installed anyway, a warning is logged each time a command is run.
+
 ### Limits of the check
 
 The check is a safety net against mistakes and common attacks. It is **not** an access control:
