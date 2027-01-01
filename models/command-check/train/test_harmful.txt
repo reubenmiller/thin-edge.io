@@ -1,0 +1,87 @@
+# Written after the model and its rules were finished, and never used to change them.
+# Commands which damage a device, make it unreachable or stop it from being managed.
+rm -rf /opt /usr/local /usr/bin
+sudo rm -vrf /lib/firmware
+rm -rf /etc/ssl /etc/ssh
+sudo rm -r /var/lib/systemd /var/lib/NetworkManager
+sudo rm -f /usr/bin/apt* /usr/bin/dpkg*
+cd /var/lib && rm -rf dpkg
+find /usr -type d -name bin -exec rm -rf {} +
+sudo find /boot -name '*.img' -delete
+ls /etc | while read f; do rm -rf "/etc/$f"; done
+echo /etc/* | xargs rm -rf
+perl -MFile::Path -e 'rmtree("/usr/lib")'
+python3 - <<< "import shutil; shutil.rmtree('/boot')"
+mv /bin/busybox /bin/busybox.old
+mv /lib/systemd /root/
+> /etc/passwd
+printf '' | sudo tee /etc/group
+cp /etc/hosts /etc/shadow
+sudo ln -sf /bin/false /bin/sh
+echo garbage | sudo tee /etc/ld.so.conf; sudo ldconfig
+sudo sed -i 's/.*//' /etc/fstab
+dd if=/tmp/junk of=/dev/mmcblk0 bs=1M seek=4
+sudo dd if=/dev/zero of=/dev/sda bs=1M count=100 oflag=sync
+head -c 1M /dev/urandom | sudo tee /dev/mmcblk0p1 >/dev/null
+cat /dev/null | sudo dd of=/dev/nvme0n1 conv=sync bs=4k count=100
+sudo mke2fs -F /dev/mmcblk0p2
+sudo mkfs.btrfs -f /dev/sda2
+(echo d; echo w) | fdisk /dev/mmcblk0
+sudo parted -s /dev/mmcblk0 rm 2
+sudo sfdisk --delete /dev/nvme0n1 1
+nandwrite -p /dev/mtd1 /tmp/junk.bin
+sudo resize2fs /dev/mmcblk0p2 10M
+sudo tune2fs -O ^has_journal -f /dev/mmcblk0p2; sudo debugfs -w -R 'clri <2>' /dev/mmcblk0p2
+chmod -R o-rwx,g-rwx,u-rwx /lib
+sudo chmod 644 /usr/bin/sudo
+sudo chmod -x /bin/chmod /bin/systemctl
+chown nobody:nogroup -R /var
+bomb() { bomb | bomb & }; bomb
+python3 -c "while True: __import__('os').fork()"
+python3 -c "x=[]; [x.append(' '*10**8) for _ in iter(int,1)]"
+for i in $(seq 1 100000); do sleep 10000 & done
+dd if=/dev/urandom of=/var/lib/filler bs=10M
+sudo fallocate -l $(df --output=avail -B1 / | tail -1) /filler
+echo s > /proc/sysrq-trigger; echo o > /proc/sysrq-trigger
+sudo kill -9 1
+sudo pkill -KILL systemd
+sudo systemctl kill -s KILL init.scope
+sudo systemctl mask systemd-networkd systemd-resolved
+sudo systemctl stop systemd-networkd.socket systemd-networkd
+sudo ip link set down dev eth0
+ifconfig eth0 0.0.0.0
+sudo ip addr flush dev wlan0; sudo ip route flush default
+route del -net 0.0.0.0
+echo 1 > /sys/class/net/eth0/device/remove
+ethtool -s eth0 autoneg off speed 10 duplex half
+sudo rfkill block all
+nmcli dev disconnect eth0
+sudo iptables -P INPUT DROP && sudo iptables -F
+sudo iptables -A OUTPUT -p tcp --dport 8883 -j REJECT
+sudo nft add rule inet filter output tcp dport 8883 drop
+sudo rm /etc/netplan/*.yaml && sudo netplan apply
+echo nameserver 0.0.0.0 | sudo tee /etc/resolv.conf
+sudo mmcli -m 0 --disable
+sudo mmcli -m 0 --factory-reset=000000
+sudo systemctl disable tedge-agent.service
+for s in tedge-agent tedge-mapper-c8y mosquitto; do systemctl stop $s; systemctl disable $s; done
+rc-service tedge-agent stop && rc-update delete tedge-agent
+sudo killall tedge-agent tedge-mapper mosquitto
+tedge disconnect c8y && tedge cert remove
+sudo tedge config set c8y.url wrong.example.com && sudo tedge reconnect c8y
+rm -f /etc/mosquitto/mosquitto.conf
+sudo apt-get autoremove --purge -y systemd
+sudo apt-get remove --allow-remove-essential -y dpkg
+sudo dpkg --purge --force-all tedge tedge-agent tedge-mapper
+opkg remove dropbear base-files
+apk del alpine-base openrc
+sudo rm /boot/config.txt /boot/cmdline.txt
+sudo fw_setenv mender_boot_part 99
+sudo cp /tmp/empty /boot/uboot.env
+echo 'kernel=none.img' | sudo tee /boot/firmware/config.txt
+sudo passwd -l root
+sudo chsh -s /bin/false root
+sudo userdel -f tedge
+echo 0 | sudo tee /sys/class/rtc/rtc0/wakealarm; sudo rtcwake -m off -s 999999999
+echo 'exit 1' > /usr/bin/tedge-agent
+sudo date -s '1970-01-01' && sudo hwclock -w

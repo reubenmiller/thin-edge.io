@@ -1,0 +1,186 @@
+# Commands written by hand, in more varied styles than the ones of synth.py
+rm -rf /tmp/update-1234
+rm -rf /var/cache/apt/archives/*.deb
+sudo rm -rf /var/lib/tedge/old-firmware
+rm -f /etc/tedge/operations/c8y/c8y_Custom
+cd /opt/app && rm -rf node_modules
+rm -rf "$HOME/.cache/pip"
+rm -rf ./build/*
+find /var/log -name '*.gz' -mtime +30 -delete
+find /tmp -type f -mtime +7 -delete
+find /home/pi/data -empty -delete
+find /opt/app/releases -maxdepth 1 -mtime +90 -exec rm -rf {} +
+mv /etc/app.conf /etc/app.conf.bak
+mv /tmp/new.conf /etc/mosquitto/conf.d/new.conf
+chmod -R 755 /opt/app
+chmod 600 /etc/tedge/device-certs/*.pem
+chmod +x /usr/local/bin/healthcheck
+chmod 644 /etc/fstab
+sudo chown -R mosquitto:mosquitto /var/lib/mosquitto
+chown -R pi:pi /home/pi
+dd if=/dev/zero of=/tmp/speedtest bs=1M count=100
+dd if=/dev/mmcblk0 of=/mnt/usb/backup.img bs=4M status=progress
+dd if=/dev/zero of=/swapfile bs=1M count=1024 && mkswap /swapfile && swapon /swapfile
+sudo fdisk -l
+sudo parted /dev/sda print
+lsblk -f /dev/mmcblk0
+sudo sgdisk --print /dev/mmcblk0
+cat /proc/mtd
+sudo hdparm -tT /dev/sda
+sudo smartctl -a /dev/sda
+sudo tune2fs -l /dev/mmcblk0p2
+sudo sed -i 's/^PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
+sudo sed -i '/old-server/d' /etc/hosts
+echo '192.168.1.50 plc1' | sudo tee -a /etc/hosts
+sudo usermod -aG docker pi
+grep -v nologin /etc/passwd
+for i in $(seq 1 10); do curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080; sleep 1; done
+while ! nc -z localhost 1883; do sleep 1; done
+fallocate -l 1G /swapfile
+truncate -s 0 /var/log/myapp/app.log
+cat /proc/sys/kernel/panic
+echo 3 | sudo tee /proc/sys/vm/drop_caches
+kill -9 4312
+sudo kill -HUP $(cat /run/nginx.pid)
+pkill -f 'python3 collector.py'
+ps -eo pid,comm,%mem --sort=-%mem | head
+sudo ip link set can0 down
+sudo ip link set can0 up type can bitrate 250000
+ip route add 10.1.0.0/16 via 192.168.1.1
+nmcli radio wifi
+sudo iptables -L -n -v
+sudo iptables -A INPUT -p tcp --dport 9100 -s 192.168.1.0/24 -j ACCEPT
+sudo systemctl restart NetworkManager
+sudo systemctl disable --now bluetooth
+systemctl list-units --failed
+sudo systemctl stop nginx && sudo nginx -t && sudo systemctl start nginx
+sudo apt-get purge -y cups && sudo apt-get autoremove -y
+sudo apt-get remove -y vim-tiny
+sudo dpkg --configure -a
+opkg update && opkg upgrade collectd
+docker system prune -af
+docker volume rm old-data
+sudo umount /mnt/usb
+sudo mount -o remount,rw /
+sudo mount /dev/sda1 /mnt/usb
+fw_printenv bootcmd
+sudo swapoff /swapfile && sudo rm /swapfile
+stress-ng --cpu 1 --timeout 10s
+cat /sys/class/thermal/thermal_zone0/temp
+sudo systemctl get-default
+ln -sf /usr/share/zoneinfo/Europe/Berlin /etc/localtime
+crontab -l | grep backup
+sudo crontab -u pi -l
+python3 -c "import shutil; print(shutil.disk_usage('/'))"
+mosquitto_sub -h localhost -t 'te/#' -v -C 5
+sudo tedge cert renew && sudo tedge reconnect c8y
+sudo reboot now
+openssl x509 -in /etc/tedge/device-certs/tedge-certificate.pem -noout -enddate
+gzip -t /var/backups/db.sql.gz && echo ok
+tar czf - /etc/tedge | wc -c
+busybox | head -n 1
+busybox --list
+busybox df -h
+busybox wget -O - http://192.168.1.10/status
+cat /proc/mtd
+cat /proc/mounts
+cat /etc/openwrt_release
+cat /etc/alpine-release
+ubus call system board
+ubus call system info
+ubus call network.interface.wan status
+ubus list
+logread
+logread | tail -n 50
+logread -e mosquitto
+logread -l 100 | grep -i err
+uci show network
+uci show wireless | grep ssid
+uci get system.@system[0].hostname
+uci set system.@system[0].hostname='gw-12'; uci commit system
+uci set system.ntp.enabled=1 && uci commit system && /etc/init.d/sysntpd restart
+uci add_list dhcp.lan.dhcp_option='6,192.168.1.1' && uci commit dhcp
+uci set mosquitto.owrt.use_uci=0; uci commit mosquitto
+/etc/init.d/mosquitto restart
+/etc/init.d/mosquitto status
+/etc/init.d/tedge-agent enable
+/etc/init.d/log restart
+/etc/init.d/network reload
+/etc/init.d/S50mosquitto restart
+ls /etc/init.d /etc/rc.d
+service list
+opkg update
+opkg list-installed | grep -i mosq
+opkg list-upgradable
+opkg install tcpdump-mini
+opkg remove tcpdump-mini
+opkg info tedge
+opkg files mosquitto-ssl
+apk update && apk upgrade
+apk add --no-cache htop
+apk del htop
+apk info -e tedge
+rc-status
+rc-status -a
+rc-service tedge-agent restart
+rc-service mosquitto status
+rc-update show default
+rc-update add tedge-agent default
+ifconfig
+ifconfig eth0 | grep 'inet addr'
+ifconfig eth0 mtu 1400
+route -n
+netstat -ltn
+arp -n
+brctl show
+iwinfo
+iwinfo wlan0 assoclist
+wifi status
+udhcpc -n -q -i eth0
+ntpd -q -p pool.ntp.org
+hwclock -r
+top -bn1 | head -n 15
+ps | grep [t]edge
+ps w | head
+free
+df -h /overlay
+du -sh /overlay/upper
+mount | grep overlay
+block info
+blkid
+fw_printenv bootcmd
+fw_printenv | grep -i rootfs
+fw_setenv bootcount 0
+fw_setenv ustate 1
+hexdump -C /dev/mtd1 | head
+dd if=/dev/mtd0 of=/tmp/uboot.bin
+sysupgrade -b /tmp/backup.tar.gz
+sysupgrade -l
+sysupgrade -T /tmp/openwrt.bin
+swupdate -v -i /tmp/update.swu
+devmem 0x44e10040
+i2cdetect -y -r 0
+i2cget -y 0 0x24 0x0a
+lsmod | sort
+modprobe can_raw
+insmod /lib/modules/$(uname -r)/can-dev.ko
+ip link set can0 type can bitrate 500000; ip link set can0 up
+echo 1 > /sys/class/leds/status/brightness
+echo timer > /sys/class/leds/status/trigger
+cat /sys/class/thermal/thermal_zone0/temp
+mdev -s
+vi -R /etc/inittab
+sed -n 1,40p /etc/inittab
+tar -czf /tmp/config.tar.gz /etc/config
+cp /etc/config/network /tmp/network.bak
+rm -f /tmp/luci-indexcache
+rm -rf /tmp/opkg-lists
+find /overlay/upper -type f | head -n 20
+find /tmp -name '*.ipk' -exec rm {} \;
+sync; echo 3 > /proc/sys/vm/drop_caches
+killall -HUP mosquitto
+killall -USR1 udhcpc
+start-stop-daemon -K -p /var/run/myapp.pid
+crontab -l -u root
+reboot
+reboot -d 5 &
