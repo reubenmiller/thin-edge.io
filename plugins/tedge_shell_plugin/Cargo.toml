@@ -13,8 +13,10 @@ repository = { workspace = true }
 anyhow = { workspace = true }
 camino = { workspace = true }
 clap = { workspace = true }
+crc32fast = { workspace = true }
 humantime = { workspace = true }
 nix = { workspace = true, features = ["poll"] }
+regex-lite = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tedge_config = { workspace = true }

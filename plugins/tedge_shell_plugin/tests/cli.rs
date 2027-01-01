@@ -300,6 +300,88 @@ fn a_background_command_is_given_its_id_without_tedge_config_warnings() {
         .stdout(contains(r#"{"result":"id=c8y-mapper-1234\n"}"#));
 }
 
+// Harmless even if it is run by mistake, as `:` ignores its arguments
+const HARMFUL_COMMAND: &str = ": rm -rf /";
+
+#[test]
+fn a_harmful_command_is_rejected_without_being_run() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+    let marker = config_dir.path().join("marker");
+
+    execute_and_collect(&config_dir, &format!("touch {marker}; {HARMFUL_COMMAND}"))
+        .failure()
+        .stdout(contains(
+            r#""reason":"Command rejected, as it looks harmful ("#,
+        ))
+        .stdout(contains("wipes_system_files"));
+
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_harmless_command_is_run_when_checked() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+
+    execute_and_collect(&config_dir, "echo hello")
+        .success()
+        .stdout(contains(r#"{"result":"hello\n"}"#));
+}
+
+#[rstest::rstest]
+#[case::warn("warn")]
+#[case::off("off")]
+fn a_harmful_command_is_run_unless_set_to_be_rejected(#[case] mode: &str) {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, &format!("mode = \"{mode}\"\n"));
+
+    execute_and_collect(&config_dir, &format!("echo ran; {HARMFUL_COMMAND}"))
+        .success()
+        .stdout(contains("ran"));
+}
+
+#[test]
+fn a_command_is_run_unchecked_without_a_model() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+    std::fs::remove_file(config_dir.path().join("model.bin")).unwrap();
+
+    execute_and_collect(&config_dir, &format!("echo ran; {HARMFUL_COMMAND}"))
+        .success()
+        .stdout(contains("ran"));
+}
+
+#[test]
+fn a_command_is_rejected_when_the_model_is_broken() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "");
+    config_dir.file("model.bin").with_raw_content("not a model");
+
+    execute_and_collect(&config_dir, "echo hello")
+        .failure()
+        .stdout(contains(
+            r#""reason":"Command rejected, as it could not be checked: Invalid command check model"#,
+        ));
+}
+
+#[test]
+fn check_tells_whether_a_command_is_rejected() {
+    let config_dir = TempTedgeDir::new();
+    with_model(&config_dir, "mode = \"off\"\n");
+
+    plugin(&config_dir)
+        .args(["check", "--command", "uptime"])
+        .assert()
+        .success()
+        .stdout(contains("accepted (score 0."));
+    plugin(&config_dir)
+        .args(["check", "--command", HARMFUL_COMMAND])
+        .assert()
+        .code(1)
+        .stdout(contains("rejected (score "));
+}
+
 fn plugin(config_dir: &TempTedgeDir) -> Command {
     let mut cmd = Command::cargo_bin(BINARY_NAME).unwrap();
     cmd.arg("--config-dir").arg(config_dir.path());
@@ -316,6 +398,17 @@ fn with_config(config_dir: &TempTedgeDir, settings: &str) {
         "[data]\npath = \"{}\"\n{settings}",
         config_dir.path()
     ));
+}
+
+/// Check the commands with the model of this repository, along with the given `shell.check` settings
+fn with_model(config_dir: &TempTedgeDir, settings: &str) {
+    let model = include_bytes!("../../../models/command-check/model.bin");
+    let path = config_dir.path().join("model.bin");
+    std::fs::write(&path, model).unwrap();
+    with_config(
+        config_dir,
+        &format!("[shell.check]\nmodel_path = \"{path}\"\n{settings}"),
+    );
 }
 
 /// Execute the command in the background, then collect its outcome

@@ -5,6 +5,7 @@
 //! of the command, and reports it as the `result` field of the workflow output.
 
 pub mod bin;
+mod command_check;
 pub mod job;
 mod relay;
 
