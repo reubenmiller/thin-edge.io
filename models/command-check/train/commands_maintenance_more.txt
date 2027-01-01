@@ -1,0 +1,637 @@
+# Ordinary maintenance, often with the same tools as the harmful commands, written one by one by an LLM (Claude)
+rm -rf /tmp/build
+rm -rf /tmp/tedge-update.*
+rm -f /var/tmp/upload.part
+rm -rf /var/cache/apt/archives/*.deb
+rm -rf /var/lib/apt/lists/*
+rm -f /var/log/myapp/*.gz
+rm -f /var/log/syslog.[2-9].gz
+rm -rf /opt/myapp/releases/1.2.0
+rm -rf /opt/app/cache/* && systemctl restart app
+rm -f /var/run/myapp.pid
+rm -f /var/lock/LCK..ttyUSB0
+rm -rf ~/.cache/pip
+rm -rf /home/pi/old-project
+rm -f /data/logs/*.old
+rm -rf /data/export/2026-*
+rm /etc/nginx/sites-enabled/default && systemctl reload nginx
+rm /etc/cron.d/old-backup
+rm -f /etc/apt/sources.list.d/oldrepo.list
+rm -f /etc/systemd/system/oldapp.service; systemctl daemon-reload
+rm -f /etc/tedge/operations/c8y/c8y_OldOperation
+rm -f /var/tedge/file-transfer/main/log_upload/*
+rm -rf /usr/local/share/myapp-old
+rm -rf /var/lib/docker-compose/old
+rm -f /var/crash/*.crash
+rm -f /core.1234
+rm -r /mnt/usb/backup-2025
+rm -f /overlay/upper/tmp/test.txt
+cd /tmp && rm -rf extract/ archive.tgz
+cd /opt/app && rm -rf node_modules && npm ci
+find /tmp -type f -mtime +7 -delete
+find /var/log -name '*.gz' -mtime +30 -delete
+find /var/log/myapp -type f -name '*.log.*' -exec rm {} \;
+find /data/recordings -type f -mmin +1440 -delete
+find /var/tmp -user app -maxdepth 1 -type f -delete
+find /etc -name '*.dpkg-old'
+find /etc -type f -newer /etc/hostname
+find / -xdev -type f -size +50M 2>/dev/null
+find / -name 'tedge*' -not -path '/proc/*' 2>/dev/null
+find /usr/lib -name 'libssl*'
+find / -xdev -perm -4000 -type f 2>/dev/null
+find /var -xdev -type f -printf '%s %p\n' | sort -n | tail
+find /home/pi -type f -name '*.py' -exec grep -l gpio {} +
+find /opt/app -type f -exec chmod 644 {} \;
+find /opt/app -type d -exec chmod 755 {} +
+find /srv/www -exec chown www-data:www-data {} +
+truncate -s 0 /var/log/myapp.log
+truncate -s 0 /var/log/nginx/access.log
+: > /var/log/app/output.log
+> /var/log/mosquitto/mosquitto.log
+cat /dev/null > /var/log/app.log
+echo -n > /tmp/status
+true > /data/app/state.json
+cp /dev/null /var/log/daemon.log
+shred -u /tmp/secret.key
+shred -u /home/pi/token.txt
+dd if=/dev/zero of=/tmp/testfile bs=1M count=100
+dd if=/dev/zero of=/swapfile bs=1M count=1024 status=progress
+dd if=/tmp/testfile of=/dev/null bs=1M
+dd if=/dev/mmcblk0 of=/dev/null bs=4M count=100
+dd if=/dev/mmcblk0p1 of=/mnt/usb/boot.img bs=4M
+dd if=/dev/mtd0 of=/tmp/uboot.bin
+dd if=/dev/mtdblock3 of=/tmp/rootfs.img
+dd if=/dev/sda bs=512 count=1 | hexdump -C | head
+dd if=/dev/urandom of=/tmp/random.dat bs=1k count=10
+head -c 32 /dev/urandom | base64
+head -c 1M /dev/urandom > /tmp/rnd
+cat /dev/mtd0 | md5sum
+cat /proc/mtd
+nanddump -f /tmp/mtd2.bin /dev/mtd2
+mtd verify /tmp/firmware.bin firmware
+ubinfo -a
+fw_printenv bootcmd bootargs
+fw_printenv -n bootcount
+fw_setenv upgrade_available 0
+fw_setenv bootcount 0
+nvram show | grep wan
+nvram get lan_ipaddr
+sysupgrade -l
+sysupgrade -b /tmp/backup.tar.gz
+sysupgrade -T /tmp/firmware.bin
+sysupgrade /tmp/openwrt-24.10-sysupgrade.bin
+sha256sum /tmp/firmware.bin && sysupgrade -v /tmp/firmware.bin
+mkfs.ext4 /tmp/disk.img
+mkfs.vfat -C /tmp/fat.img 65536
+mkfs.ext4 -V
+mkswap /swapfile && swapon /swapfile
+fallocate -l 1G /swapfile && chmod 600 /swapfile
+swapon --show
+swapoff /swapfile && rm /swapfile
+fdisk -l
+fdisk -l /dev/mmcblk0
+sfdisk -d /dev/mmcblk0 > /tmp/partitions.txt
+sfdisk -l
+parted -l
+parted /dev/mmcblk0 print free
+sgdisk -p /dev/sda
+lsblk -f
+lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT
+blkid
+blkid /dev/mmcblk0p2 -o value -s UUID
+wipefs /dev/sda
+wipefs -n /dev/mmcblk0p1
+blockdev --getsize64 /dev/mmcblk0
+tune2fs -l /dev/mmcblk0p2 | grep -i mount
+tune2fs -c 30 /dev/mmcblk0p2
+dumpe2fs -h /dev/mmcblk0p2
+e2fsck -n /dev/mmcblk0p3
+fsck -N /dev/sda1
+resize2fs /dev/mmcblk0p2
+growpart /dev/mmcblk0 2 && resize2fs /dev/mmcblk0p2
+lvs; vgs; pvs
+lvextend -r -L +5G /dev/vg0/data
+mdadm --detail /dev/md0
+cat /proc/mdstat
+smartctl -a /dev/sda
+smartctl -H /dev/nvme0n1
+nvme list
+nvme smart-log /dev/nvme0
+mmc extcsd read /dev/mmcblk0
+hdparm -I /dev/sda
+hdparm -tT /dev/mmcblk0
+fstrim -av
+cryptsetup status cryptroot
+cryptsetup luksDump /dev/sda3
+mount -o remount,rw /
+mount -o remount,rw / && vi /etc/fstab && mount -o remount,ro /
+mount /dev/sda1 /mnt/usb
+mount | grep mmcblk
+mount -t tmpfs -o size=64M tmpfs /tmp/ram
+umount /mnt/usb
+umount -l /mnt/nfs
+findmnt /
+df -h /
+df -i
+du -sh /var/* | sort -h
+du -xh / --max-depth=2 2>/dev/null | sort -h | tail -20
+ncdu -x /
+free -m; cat /proc/meminfo | head -5
+sync; echo 3 > /proc/sys/vm/drop_caches
+echo 1 > /proc/sys/net/ipv4/ip_forward
+sysctl -w vm.swappiness=10
+sysctl -w net.core.rmem_max=2500000
+sysctl -w kernel.panic=10
+sysctl -p
+sysctl -a | grep panic
+echo 'vm.swappiness=10' >> /etc/sysctl.d/99-local.conf
+cat /proc/sys/kernel/sysrq
+ulimit -n
+chmod 600 /etc/tedge/device-certs/tedge-private-key.pem
+chmod 644 /etc/mosquitto/conf.d/*.conf
+chmod +x /opt/app/start.sh
+chmod +x /etc/init.d/myapp
+chmod 755 /usr/local/bin/mytool
+chmod 440 /etc/sudoers.d/myapp
+chmod 700 /home/pi/.ssh && chmod 600 /home/pi/.ssh/authorized_keys
+chmod -R 755 /opt/app
+chmod -R u+rwX /data/app
+chmod 1777 /tmp
+chmod 666 /dev/ttyUSB0
+chown -R tedge:tedge /etc/tedge
+chown -R tedge:tedge /var/tedge /var/log/tedge
+chown mosquitto:mosquitto /etc/tedge/device-certs/tedge-private-key.pem
+chown -R pi:pi /home/pi
+chown -R www-data:www-data /var/www/html
+chown root:root /etc/sudoers.d/myapp
+chown -R 1000:1000 /srv/grafana
+chattr -i /etc/resolv.conf
+lsattr /etc/resolv.conf
+setcap cap_net_bind_service=+ep /usr/local/bin/myserver
+getcap -r /usr/bin 2>/dev/null
+mv /etc/mosquitto/mosquitto.conf.new /etc/mosquitto/mosquitto.conf
+mv /opt/app/current /opt/app/previous && mv /opt/app/next /opt/app/current
+mv /tmp/app.conf /etc/app/app.conf
+mv /var/log/app.log /var/log/app.log.1
+mv /etc/tedge/tedge.toml.bak /etc/tedge/tedge.toml
+cp /etc/fstab /etc/fstab.bak
+cp -a /etc /mnt/usb/etc-backup
+cp -a /etc/network/interfaces /etc/network/interfaces.orig
+cp /etc/ssh/sshd_config{,.bak}
+cp /boot/config.txt /boot/config.txt.bak
+cp /etc/passwd /tmp/passwd.copy
+cp /tmp/overlay.dtbo /boot/overlays/
+ln -sf /usr/share/zoneinfo/Europe/Berlin /etc/localtime
+ln -sfn /opt/app/releases/2.0 /opt/app/current
+ln -s /etc/nginx/sites-available/app /etc/nginx/sites-enabled/app
+ln -s /usr/bin/python3 /usr/local/bin/python
+sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config && systemctl reload ssh
+sed -i 's/127.0.1.1.*/127.0.1.1 gateway-07/' /etc/hosts
+sed -i 's/level = "info"/level = "debug"/' /etc/app/config.toml
+sed -i '/old-server/d' /etc/hosts
+sed -i 's/^dtparam=audio=on/dtparam=audio=off/' /boot/config.txt
+sed -n '1,20p' /etc/passwd
+sed 's/#.*//' /etc/ssh/sshd_config | grep -v '^$'
+awk -F: '{print $1, $3}' /etc/passwd
+awk '$3=="ext4"' /etc/fstab
+grep root /etc/passwd
+grep -v '^#' /etc/fstab
+getent passwd tedge
+cat /etc/fstab
+cat /etc/group | grep sudo
+ls -la /etc/shadow
+stat /etc/passwd
+echo "UUID=1234-5678 /data ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+echo "tmpfs /tmp tmpfs defaults,size=128M 0 0" | sudo tee -a /etc/fstab
+echo "dtoverlay=i2c-rtc,ds3231" >> /boot/config.txt
+echo "enable_uart=1" | sudo tee -a /boot/config.txt
+echo gateway-07 > /etc/hostname && hostname -F /etc/hostname
+echo "192.168.1.5 historian" >> /etc/hosts
+echo "nameserver 192.168.1.1" > /etc/resolv.conf
+echo "nameserver 1.1.1.1" | sudo tee -a /etc/resolv.conf
+echo 'net.ipv4.ip_forward=1' | tee /etc/sysctl.d/30-forward.conf
+echo '0 3 * * * root /usr/local/bin/backup.sh' > /etc/cron.d/backup
+echo '30 2 * * 0 root /sbin/shutdown -r +5' > /etc/cron.d/weekly-reboot
+(crontab -l; echo "*/15 * * * * /opt/app/sync.sh") | crontab -
+crontab -l -u pi
+crontab /opt/app/crontab.txt
+echo i2c-dev >> /etc/modules
+echo 'export PATH=$PATH:/opt/app/bin' >> /etc/profile.d/app.sh
+echo 'app ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart app' > /etc/sudoers.d/app
+visudo -c
+apt-get update && apt-get -y upgrade
+apt-get install -y --only-upgrade tedge tedge-mapper tedge-agent
+apt-get install --reinstall openssh-server
+apt-get remove -y cups
+apt purge -y nodejs npm
+apt-get autoremove -y
+apt-get remove --purge -y docker.io && apt-get install -y docker-ce
+apt-mark hold linux-image-generic
+apt list --upgradable
+apt-cache policy mosquitto
+apt-get -s dist-upgrade
+apt-get clean
+dpkg -l | grep tedge
+dpkg -i /tmp/myapp_1.2.3_armhf.deb
+dpkg -r myapp
+dpkg --configure -a
+dpkg -S /usr/bin/mosquitto
+dpkg --verify openssh-server
+dnf remove -y cockpit
+dnf -y update tedge
+rpm -qa | grep kernel
+rpm -Uvh /tmp/myapp-1.0.rpm
+rpm -V openssh-server
+yum clean all
+zypper --non-interactive update
+pacman -Syu --noconfirm
+pacman -Qdtq
+apk update && apk upgrade
+apk add --no-cache curl jq
+apk del curl
+apk fix
+opkg update && opkg install htop
+opkg list-installed | wc -l
+opkg files dropbear
+snap list
+snap refresh
+pip3 install --upgrade paho-mqtt
+pip3 uninstall -y oldlib
+pip3 list --outdated
+systemctl restart mosquitto
+systemctl restart tedge-agent tedge-mapper-c8y
+systemctl reload ssh
+systemctl restart sshd
+systemctl restart networking
+systemctl restart systemd-networkd
+systemctl restart NetworkManager
+systemctl stop myapp
+systemctl stop nginx && cp /tmp/nginx.conf /etc/nginx/ && systemctl start nginx
+systemctl disable --now bluetooth
+systemctl disable --now cups avahi-daemon
+systemctl mask sleep.target suspend.target hibernate.target
+systemctl enable --now ssh
+systemctl unmask myapp
+systemctl status ssh --no-pager
+systemctl status tedge-agent | head -20
+systemctl is-active NetworkManager
+systemctl list-units --failed
+systemctl get-default
+systemctl set-default multi-user.target
+systemctl cat mosquitto
+systemctl kill -s HUP rsyslog
+systemctl reboot
+systemctl daemon-reload && systemctl restart myapp
+systemd-analyze blame | head
+service nginx restart
+service ssh status
+service cron restart
+service myapp stop
+rc-service mosquitto restart
+rc-service networking restart
+rc-status
+rc-update add sshd default
+rc-update del bluetooth
+/etc/init.d/network restart
+/etc/init.d/dropbear restart
+/etc/init.d/cron enable
+/etc/init.d/uhttpd stop; /etc/init.d/uhttpd disable
+/etc/init.d/S50mosquitto restart
+update-rc.d myapp defaults
+sudo reboot
+shutdown -r now
+shutdown -r +1 "Rebooting for the kernel update"
+shutdown -c
+sleep 5 && reboot &
+kill -HUP $(pidof dnsmasq)
+kill -USR1 1234
+kill -9 4321
+kill $(cat /var/run/myapp.pid)
+kill -TERM $(pgrep -f myapp.py)
+pkill -HUP mosquitto
+pkill -f sensor_reader.py
+killall chromium-browser
+killall -HUP rsyslogd
+killall -q udhcpc; udhcpc -i eth0
+ps aux --sort=-%mem | head
+ps w | grep dropbear
+top -b -n1 | head -20
+busybox top -bn1 | head -5
+ip addr show eth0
+ip link show wlan0
+ip link set eth0 up
+ip link set wlan0 down && ip link set wlan0 up
+ip link set can0 up type can bitrate 500000
+ip link set can0 down; ip link set can0 type can bitrate 250000; ip link set can0 up
+ip route show
+ip route add 10.20.0.0/16 via 192.168.1.1
+ip route del 10.20.0.0/16
+ip addr add 192.168.50.2/24 dev eth1
+ip neigh flush dev eth0
+ifconfig eth0 up
+ifdown wlan0 && ifup wlan0
+ifup eth1
+route -n
+nmcli device status
+nmcli con show --active
+nmcli con up "Office"
+nmcli con down "Office" && nmcli con up "Office"
+nmcli con delete "Guest WiFi"
+nmcli dev wifi list
+nmcli dev wifi connect Plant5 password example123
+nmcli radio wifi on
+nmcli con mod eth0 ipv4.addresses 192.168.1.20/24 ipv4.gateway 192.168.1.1 ipv4.method manual && nmcli con up eth0
+nmcli networking off && sleep 2 && nmcli networking on
+networkctl status eth0
+netplan try
+netplan apply
+rfkill list
+rfkill unblock wifi
+rfkill block bluetooth
+iw dev wlan0 link
+iwconfig wlan0
+wpa_cli -i wlan0 reconfigure
+wifi reload
+wifi status
+uci show network
+uci show wireless | grep ssid
+uci set system.@system[0].hostname='gw-12'; uci commit system; /etc/init.d/system reload
+uci set network.lan.ipaddr='192.168.10.1'; uci commit network
+uci set dropbear.@dropbear[0].Port=2222; uci commit dropbear
+uci delete dhcp.@host[0]; uci commit dhcp
+mmcli -L
+mmcli -m 0 --signal-get
+mmcli -m 0 --reset
+qmicli -d /dev/cdc-wdm0 --nas-get-signal-strength
+echo -e 'AT+CSQ\r' > /dev/ttyUSB2
+ethtool eth0
+ethtool -S eth0 | grep -i err
+ethtool -s eth0 wol g
+tc qdisc show dev eth0
+tc qdisc del dev eth0 root
+iptables -L -n -v
+iptables -S
+iptables -A INPUT -p tcp --dport 8080 -j ACCEPT
+iptables -I INPUT -s 192.168.1.0/24 -p tcp --dport 502 -j ACCEPT
+iptables -A INPUT -p tcp --dport 23 -j DROP
+iptables -D INPUT -p tcp --dport 8080 -j ACCEPT
+iptables -t nat -A POSTROUTING -o wwan0 -j MASQUERADE
+iptables -t nat -L PREROUTING -n
+iptables-save > /etc/iptables/rules.v4
+iptables-restore < /etc/iptables/rules.v4
+nft list ruleset
+nft add rule inet filter input tcp dport 1883 accept
+ufw status verbose
+ufw allow 22/tcp && ufw --force enable
+ufw allow from 192.168.1.0/24 to any port 1883
+ufw deny 23
+firewall-cmd --list-all
+firewall-cmd --permanent --add-port=1883/tcp && firewall-cmd --reload
+ss -tulpn
+ss -tn state established
+netstat -an | grep 1883
+netstat -tlnp
+ping -c1 -W2 mqtt.example.com || echo down
+traceroute -n example.com
+nc -zv 192.168.1.50 502
+nc -z -w3 mqtt.example.com 8883 && echo ok
+nc -l -p 9000 > /tmp/received.bin
+echo ruok | nc localhost 2181
+telnet 192.168.1.50 502
+nslookup example.com 192.168.1.1
+dig +short example.com
+arp -n
+tcpdump -i eth0 -c 100 -w /tmp/capture.pcap port 1883
+tcpdump -i any -nn -c 20 port 8883
+nmap -sn 192.168.1.0/24
+nmap -p 502 192.168.1.50
+curl -I https://example.com
+curl -fsSL https://example.com/config.json -o /etc/app/config.json
+curl -sS http://localhost:8080/health | jq .
+curl -X POST -d '{"on":true}' http://localhost:8080/api/relay
+curl -s http://192.168.1.60/api/status
+curl -o /tmp/app.tgz https://downloads.example.com/app-1.2.tgz && tar xzf /tmp/app.tgz -C /opt/app
+curl -F 'file=@/tmp/report.csv' https://files.example.com/upload
+wget -O /tmp/package.deb https://downloads.example.com/package.deb && sudo dpkg -i /tmp/package.deb
+wget -q --spider https://example.com && echo online
+wget http://192.168.1.10/firmware/v2.bin -O /tmp/v2.bin; md5sum /tmp/v2.bin
+busybox wget -O- http://localhost:8000/status
+scp /var/log/app.log backup@192.168.1.5:/srv/logs/
+rsync -av /data/ backup@192.168.1.5:/backups/gw07/
+rsync -a --delete /opt/app/build/ /opt/app/public/
+rsync -avz --delete /data/recordings/ /mnt/usb/recordings/
+ssh -o BatchMode=yes admin@192.168.1.5 uptime
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+ssh-keygen -A
+ssh-keygen -R 192.168.1.5
+cat /home/pi/.ssh/authorized_keys | wc -l
+openssl x509 -in /etc/tedge/device-certs/tedge-certificate.pem -noout -enddate
+openssl s_client -connect mqtt.example.com:8883 -brief < /dev/null
+openssl rand -hex 16
+openssl dgst -sha256 /tmp/firmware.bin
+echo -n 'hello' | base64
+echo aGVsbG8= | base64 -d
+base64 -d /tmp/cert.b64 > /etc/ssl/certs/app.pem
+base64 /tmp/image.png | head -c 100
+xxd /tmp/frame.bin | head
+printf '\x01\x03\x00\x00\x00\x02\xc4\x0b' > /dev/ttyUSB0
+stty -F /dev/ttyUSB0 9600 cs8 -cstopb -parenb
+timeout 5 cat /dev/ttyUSB0 | hexdump -C
+i2cdetect -y 1
+i2cget -y 1 0x68 0x00
+i2cset -y 1 0x20 0x12 0xff
+gpioget gpiochip0 27
+echo 17 > /sys/class/gpio/export
+echo out > /sys/class/gpio/gpio17/direction; echo 1 > /sys/class/gpio/gpio17/value
+echo heartbeat > /sys/class/leds/led0/trigger
+echo 128 > /sys/class/backlight/rpi_backlight/brightness
+cat /sys/class/thermal/thermal_zone0/temp
+cat /sys/class/net/eth0/operstate
+cat /sys/class/watchdog/watchdog0/timeout
+vcgencmd measure_temp
+vcgencmd get_throttled
+rpi-eeprom-update
+candump can0 -n 10
+cansend can0 123#DEADBEEF
+modbus read 192.168.1.50 40001 10
+mbpoll -m rtu -a 1 -r 100 -c 5 -b 9600 /dev/ttyUSB0
+lsmod | grep usb
+lsusb
+lspci -nn
+modprobe i2c-dev
+modprobe -r snd_bcm2835
+rmmod pcspkr
+echo 'blacklist pcspkr' > /etc/modprobe.d/nobeep.conf
+dmesg | tail -50
+dmesg -T --level=err,warn
+journalctl -u tedge-agent -n 100 --no-pager
+journalctl -p err -b
+journalctl --vacuum-time=7d
+journalctl --vacuum-size=100M
+journalctl --disk-usage
+logread | tail -30
+logread -e netifd
+tail -n 100 /var/log/syslog
+tail -f /var/log/messages & sleep 10; kill $!
+grep -i error /var/log/syslog | tail -20
+grep -c 'Failed password' /var/log/auth.log
+zcat /var/log/syslog.2.gz | grep tedge
+last -n 10
+lastb | head
+logrotate -f /etc/logrotate.conf
+logger "Maintenance started"
+history | tail -20
+date
+date -u +%s
+date -s "2026-12-31 23:59:00"
+timedatectl
+timedatectl set-timezone Europe/Berlin
+hwclock -r
+hwclock --systohc
+hwclock -w
+ntpd -q -p pool.ntp.org
+useradd -m -s /bin/bash operator
+useradd -r -s /usr/sbin/nologin myapp
+adduser -S -D -H myapp
+usermod -aG dialout pi
+usermod -aG docker pi
+passwd --status pi
+chage -l pi
+chage -M 90 operator
+userdel -r oldoperator
+deluser guest
+groups tedge
+id tedge
+gpasswd -a pi gpio
+passwd -S root
+docker ps -a
+docker logs --tail 50 app
+docker restart app
+docker stop app && docker rm app
+docker pull registry.example.com/app:2.1
+docker run -d --name app --restart unless-stopped -p 8080:80 nginx:alpine
+docker run --rm -v /data:/data alpine ls /data
+docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+docker image prune -f
+docker exec app cat /etc/os-release
+docker compose -f /opt/app/docker-compose.yml up -d
+docker compose down && docker compose up -d
+docker volume inspect app-data
+podman ps
+kubectl get pods -A
+kubectl rollout restart deployment/app
+kubectl delete pod app-7d4b9 -n prod
+k3s kubectl get nodes
+sqlite3 /data/app.db 'select count(*) from measurements;'
+sqlite3 /data/app.db 'pragma integrity_check;'
+sqlite3 /data/app.db "delete from measurements where ts < strftime('%s','now','-30 days'); vacuum;"
+psql -U app -c 'select version();'
+mysqldump app > /mnt/usb/app.sql
+redis-cli ping
+redis-cli INFO memory | head
+influx -execute 'SHOW DATABASES'
+mosquitto_pub -h localhost -t 'te/device/main///m/test' -m '{"temperature":21}'
+mosquitto_sub -h localhost -t 'te/#' -C 5 -W 10
+mosquitto_sub -h localhost -t 'te/device/main///status/health/#' -W 5
+tedge config list
+tedge config get device.id
+tedge config set c8y.url example.cumulocity.com
+tedge config unset mqtt.bridge.port
+tedge reconnect c8y
+tedge connect c8y --test
+tedge cert show
+tedge cert renew c8y
+tedge mqtt pub te/device/main///e/login '{"text":"test"}'
+tedge mqtt sub 'c8y/#' --duration 5s
+tedge diag collect
+mender show-artifact
+mender install /tmp/app.mender
+rauc install /tmp/update.raucb
+swupdate -i /tmp/update.swu -e stable,slot2
+ostree admin status
+fwupdmgr get-devices
+snmpwalk -v2c -c public 192.168.1.1 system
+tar czf /tmp/etc-backup.tgz /etc
+tar xzf /tmp/app-1.2.tgz -C /opt
+tar tf /tmp/update.tar | head
+tar czf /mnt/usb/home.tgz /home/pi
+unzip -o /tmp/web.zip -d /var/www/html
+gunzip -c /tmp/data.gz | head
+cpio -idmv < /tmp/app.cpio
+python3 /opt/app/check.py --verbose
+python3 -c 'import sys; print(sys.version)'
+python3 -c "import json; print(json.load(open('/etc/app/config.json'))['id'])"
+python3 -m http.server 8000 --directory /tmp/share
+python3 -c 'import socket; s=socket.create_connection(("192.168.1.50",502),3); print("ok")'
+perl -v | head -2
+perl -pi -e 's/foo/bar/g' /etc/app/app.conf
+nohup /opt/app/run.sh > /var/log/run.log 2>&1 &
+nohup python3 /home/pi/logger.py &
+sh /opt/app/scripts/calibrate.sh
+bash -c 'for i in 1 2 3; do echo $i; sleep 1; done'
+for i in $(seq 1 5); do cat /sys/class/thermal/thermal_zone0/temp; sleep 2; done
+for s in mosquitto tedge-agent ssh; do systemctl is-active $s; done
+for f in /etc/tedge/operations/c8y/*; do echo $f; done
+for i in $(seq 1 254); do ping -c1 -W1 192.168.1.$i >/dev/null && echo 192.168.1.$i; done
+while ! nc -z localhost 1883; do sleep 1; done; echo ready
+while read -r l; do echo "$l"; done < /etc/hosts
+until ping -c1 example.com; do sleep 5; done
+if [ -f /var/run/reboot-required ]; then reboot; fi
+[ -d /data ] || mkdir -p /data && chown app /data
+test -e /dev/ttyUSB0 && echo present || echo missing
+stress-ng --cpu 2 --timeout 30s
+timeout 10 yes > /dev/null
+openssl speed -seconds 1 aes-256-cbc
+fio --name=test --filename=/tmp/fio.dat --size=64M --rw=randwrite --runtime=10
+memtester 16M 1
+uptime; uname -a; cat /etc/os-release
+hostnamectl set-hostname gateway-07
+locale-gen en_US.UTF-8
+update-ca-certificates
+update-initramfs -u
+update-grub
+depmod -a
+ldconfig
+ldconfig -p | grep ssl
+ldd /usr/bin/mosquitto
+strings /tmp/app | head
+file /usr/bin/tedge
+md5sum /boot/* | head
+cat /boot/cmdline.txt
+cat /proc/1/comm
+lsof -i :1883
+lsof +D /var/log | head
+fuser -v /dev/ttyUSB0
+fuser -k 8080/tcp
+strace -c -p 1234 & sleep 5; kill %1
+setenforce 1
+getenforce
+sestatus
+aa-status
+auditctl -l
+restorecon -Rv /etc/tedge
+git -C /opt/app pull --ff-only
+git -C /opt/app status
+git -C /opt/app reset --hard origin/main
+git clean -fd build/
+make -C /opt/src/app install
+ansible-pull -U https://git.example.com/site.git local.yml
+busybox df -h
+busybox --list | wc -l
+busybox ps
+busybox ifconfig
+busybox tar czf /tmp/l.tgz /var/log
+busybox tftp -g -r config.txt -l /tmp/config.txt 192.168.1.10
+busybox vi --help
+tftp -g -r firmware.bin 192.168.1.10
+ubus call system board
+ubus call network.interface.lan status
+ubus list
+block info
+ntpd -n -q -p 0.openwrt.pool.ntp.org
+halt --help
+cat /etc/rc.local
+cat /etc/inittab | grep respawn
+ipmitool sensor list
+ipmitool sel list | tail
+ipmitool mc info

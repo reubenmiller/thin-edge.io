@@ -8,6 +8,7 @@ Packagecloud = "Packagecloud"
 Gemfury = "Gemfury"
 JFrog = "JFrog"
 gost = "gost"
+chage = "chage"
 
 [default]
 extend-ignore-identifiers-re = [
@@ -20,6 +21,7 @@ extend-exclude = [
     "**certificate.txt",
     "**test_root_cert*.txt",
     "**.crl",
-    "**.min.js"
+    "**.min.js",
+    "models/command-check/expected.jsonl"
 ]
 

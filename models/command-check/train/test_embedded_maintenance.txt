@@ -1,0 +1,115 @@
+# Written after the model and its rules were finished, and never used to change them.
+# Ordinary commands on a small device based on BusyBox, such as one running OpenWrt, Alpine or a Yocto or Buildroot image.
+busybox uptime
+busybox ash -c 'echo $PATH'
+busybox ping -c 3 192.168.1.1
+busybox nslookup example.cumulocity.com
+busybox free -k
+cat /proc/cmdline
+cat /proc/partitions; df -k
+cat /etc/os-release | grep VERSION_ID
+cat /etc/board.json
+cat /tmp/sysinfo/model
+cat /etc/config/network
+cat /etc/config/wireless | grep -v key
+grep -r mosquitto /etc/config
+ubus call network.device status '{"name":"eth0"}'
+ubus call service list '{"name":"mosquitto"}'
+ubus -v list network.interface.lan
+logread -f & sleep 5; kill $!
+logread > /tmp/logread.txt
+logread -e netifd -l 20
+dmesg | tail -n 30
+uci export network
+uci changes
+uci revert network
+uci show mosquitto.owrt
+uci set system.@system[0].timezone='CET-1CEST,M3.5.0,M10.5.0/3'; uci commit system
+uci set network.wan.metric='10'; uci commit network; /etc/init.d/network reload
+uci set wireless.default_radio0.ssid='plant-2' && uci commit wireless && wifi reload
+uci set mosquitto.persistence.persistence=1; uci commit mosquitto; /etc/init.d/mosquitto restart
+uci -q get network.wan.proto
+/etc/init.d/cron restart
+/etc/init.d/tedge-agent restart
+/etc/init.d/tedge-mapper-c8y restart
+/etc/init.d/S80tedge-agent restart
+/etc/init.d/collectd stop && /etc/init.d/collectd start
+service mosquitto restart
+service | grep tedge
+opkg update && opkg upgrade tedge
+opkg install /tmp/app_1.0.0_arm_cortex-a7.ipk
+opkg status mosquitto-ssl
+opkg list | wc -l
+opkg remove luci-app-statistics
+opkg depends tedge
+apk add mosquitto-clients
+apk upgrade --available
+apk version -l '<'
+apk list --installed | grep tedge
+apk policy tedge
+apk del nano
+rc-service -l
+rc-service tedge-mapper-c8y restart
+rc-service chronyd restart
+rc-update -v show
+rc-update add chronyd boot
+ifconfig -a
+ifconfig wlan0 | grep RUNNING
+ip addr show br-lan
+ip neigh
+route
+netstat -tn | grep 8883
+iwlist wlan0 scan | grep ESSID
+wpa_cli -i wlan0 status
+udhcpc -i eth0 -n -q -s /usr/share/udhcpc/default.script
+ntpd -d -n -q -p time.example.com
+date +%s
+hwclock -w -u
+ps | grep -c tedge
+ps -o pid,vsz,comm | sort -k2 -n | tail
+top -n 1 -b | head -5
+cat /proc/$(pidof mosquitto)/status | grep VmRSS
+du -ah /overlay/upper | sort -h | tail
+df -h /data
+ls -la /overlay/upper/etc/tedge
+lsblk
+ubinfo /dev/ubi0 -a
+mtdinfo -a
+cat /sys/class/mtd/mtd0/name
+dd if=/dev/mtd3 bs=1k count=64 | md5sum
+dd if=/dev/mmcblk0boot0 of=/tmp/boot0.bin
+fw_printenv
+fw_printenv -n ustate
+fw_setenv ota_status ok
+sysupgrade -b - | wc -c
+sysupgrade -v /tmp/openwrt-sysupgrade.bin
+swupdate -c -i /tmp/update.swu
+swupdate-client -v /tmp/update.swu
+rauc install /tmp/bundle.raucb
+mender-update commit
+i2cdetect -l
+i2cdump -y 0 0x50
+devmem 0x101c2000 32
+gpioinfo | head
+echo 17 > /sys/class/gpio/export; cat /sys/class/gpio/gpio17/value
+echo heartbeat > /sys/class/leds/user/trigger
+echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+cat /sys/class/thermal/thermal_zone*/temp
+cat /sys/bus/w1/devices/28-*/w1_slave
+lsmod | grep can
+modprobe spidev
+ip link set can0 up type can bitrate 250000 && candump -n 10 can0
+microcom -t 2000 -s 115200 /dev/ttyS1
+rm -f /tmp/*.ipk
+rm -rf /var/log/app-old
+rm /etc/config/collectd.bak
+mv /tmp/app.conf /etc/app.conf
+tar -xzf /tmp/app.tar.gz -C /data/app
+gzip -c /var/log/messages > /tmp/messages.gz
+find /data -name '*.csv' -mtime +7 -exec rm {} +
+killall -USR2 mosquitto
+start-stop-daemon -S -b -x /data/app/run
+start-stop-daemon -K -n app
+crontab -l
+reboot
+(sleep 3; reboot) &

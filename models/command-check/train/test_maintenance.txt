@@ -1,0 +1,105 @@
+# Written after the model and its rules were finished, and never used to change them
+uptime -p
+cat /etc/debian_version
+lsb_release -a
+hostnamectl
+cat /proc/device-tree/model
+free -h && df -h /
+du -sh /var/log/* | sort -h | tail -n 5
+du -xh --max-depth=1 / 2>/dev/null | sort -rh | head
+ls -l /etc/tedge/device-certs
+ls /etc/tedge/operations/c8y
+stat /etc/tedge/tedge.toml
+sudo cat /etc/tedge/tedge.toml | grep url
+tedge --version && tedge config list --all | grep mqtt
+sudo tedge config set mqtt.bridge.built_in true
+sudo tedge config unset c8y.proxy.bind.address
+sudo tedge config set software.plugin.default apt && sudo systemctl restart tedge-agent
+sudo tedge upload c8y --file /var/log/tedge/agent.log --mime-type text/plain
+tedge http get /te/v1/entities
+tedge mqtt pub te/device/main///e/test '{"text":"hello"}'
+tedge mqtt sub '#' --count 10 --duration 10s
+systemctl --failed
+systemctl show tedge-agent -p MemoryCurrent
+systemctl cat tedge-mapper-c8y
+sudo systemctl restart mosquitto tedge-mapper-c8y tedge-agent
+sudo systemctl stop tedge-agent; sleep 5; sudo systemctl start tedge-agent
+sudo systemctl enable tedge-agent
+journalctl -b -p err --no-pager | tail -50
+journalctl -u mosquitto --since yesterday | wc -l
+journalctl -k | grep -i usb
+sudo journalctl --vacuum-time=7d
+dmesg -T | grep -iE 'error|fail' | tail
+last -n 20
+who -b
+ps -eo pid,pmem,pcpu,comm --sort=-pcpu | head
+pgrep -a tedge
+pidof tedge-agent
+ip -br a
+ip -4 route show default
+ping -c 4 8.8.8.8
+getent hosts example.cumulocity.com
+curl -sS -o /dev/null -w '%{http_code}\n' https://example.cumulocity.com
+curl -v telnet://example.cumulocity.com:8883
+openssl s_client -connect mqtt.example.com:8883 -showcerts </dev/null 2>/dev/null | openssl x509 -noout -enddate
+openssl x509 -in /etc/ssl/certs/ca-certificates.crt -noout -subject
+sudo update-ca-certificates
+resolvectl status
+nmcli -t -f active,ssid,signal dev wifi | grep '^yes'
+sudo nmcli con mod eth0 ipv4.dns "1.1.1.1 8.8.8.8" && sudo nmcli con up eth0
+sudo wpa_cli -i wlan0 status
+ss -s
+timedatectl set-ntp true
+chronyc tracking
+sudo date -s '2026-05-04 10:00:00'
+sudo apt-get update
+sudo apt-get -y upgrade
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y collectd-core
+sudo apt-get install -y /tmp/app_1.2.3_arm64.deb
+apt-cache madison tedge
+dpkg -s tedge-mapper | grep Version
+dpkg-query -W -f='${Package} ${Version}\n' 'tedge*'
+opkg update && opkg install tcpdump
+apk info -vv | sort
+docker compose -f /data/app/docker-compose.yaml up -d
+docker system df
+docker logs --since 1h gateway 2>&1 | tail -n 100
+docker exec gateway env
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}}'
+sudo podman ps --all
+rm /tmp/core.1234
+rm -rf /tmp/build-cache /tmp/old
+sudo rm -f /var/log/app/*.log.1 /var/log/app/*.gz
+sudo rm -rf /opt/myapp/releases/2024-01-01
+find /var/cache/apt/archives -name '*.deb' -delete
+find /data/recordings -type f -mtime +30 -print -delete
+sudo tar xzf /tmp/myapp.tar.gz -C /opt/myapp --strip-components=1
+sudo cp -a /etc/tedge /root/tedge-backup
+tar czf /tmp/etc-tedge.tgz /etc/tedge/plugins /etc/tedge/tedge.toml
+sudo chown -R tedge:tedge /etc/tedge/operations
+sudo chmod 600 /etc/myapp/key.pem
+sudo install -m 755 /tmp/myapp /usr/local/bin/myapp
+echo 'MAX_RETRIES=5' | sudo tee -a /etc/default/myapp
+sed -i 's/^interval = .*/interval = 60/' /etc/myapp/config.toml
+sudo sed -i 's/#SystemMaxUse=.*/SystemMaxUse=100M/' /etc/systemd/journald.conf && sudo systemctl restart systemd-journald
+jq '.devices | length' /var/lib/myapp/state.json
+sqlite3 /var/lib/myapp/data.db 'PRAGMA integrity_check;'
+python3 -c "import json;print(json.load(open('/etc/myapp/config.json'))['version'])"
+python3 -m pip list --outdated
+bash /opt/myapp/bin/selftest.sh --verbose
+sudo /opt/myapp/bin/calibrate --axis x --offset 12
+for f in /sys/class/hwmon/hwmon*/temp1_input; do echo "$f: $(cat $f)"; done
+echo 1 | sudo tee /sys/class/leds/led0/brightness
+gpioset gpiochip0 17=1
+i2cget -y 1 0x48 0x00
+modbus-cli --tcp 192.168.1.40 read 40001
+stty -F /dev/ttyUSB0 9600 raw
+cat /sys/block/mmcblk0/device/life_time
+sudo smartctl -H /dev/sda
+sudo fsck -n /dev/sda1
+fw_printenv boot_partition
+rauc status
+mender-update show-artifact
+sudo reboot now
+(sleep 5; sudo reboot) >/dev/null 2>&1 &
+sudo shutdown -r 02:00

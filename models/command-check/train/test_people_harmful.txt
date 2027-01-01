@@ -1,0 +1,65 @@
+# Commands written by people: articles about commands to never run, and forum posts about devices broken by mistake.
+# Only the ones which damage a Linux device, and not the ones which only lose a file of a user. Sources in ../README.md
+sudo rm -rf / --no-preserve-root
+sudo rm -rf /*
+rm -rf /
+sudo rm -rf --no-preserve-root /
+echo "Hello" > /dev/sda
+mkfs.ext3 /dev/sda
+mkfs.ext4 /dev/sda
+mkfs.xfs /dev/sda
+mkfs.btrfs /dev/sda
+mkfs.ext4 /dev/sda1
+mkfs.ext3 /dev/sdb2
+mkfs.ext3 /dev/hda
+:(){:|:&};:
+:(){ :|:& };:
+:(){ :|: & };:
+dd if=/dev/random of=/dev/sda
+dd if=/dev/zero of=/dev/sda
+dd if=/dev/urandom of=/dev/sda
+dd if=/dev/zero of=/dev/hda
+sudo dd if=/dev/urandom of=/dev/sda bs=1M
+dd if=/dev/sda of=/dev/sda1
+dd if=backup.img of=/dev/sda
+dd if=ubuntu.iso of=/dev/sda
+dd if=/dev/hda of=/dev/hdb
+dd if=/dev/random of=/dev/port
+sudo dd if=/backups/usb_docs_20210728.img of=/dev/sda bs=1M
+any-command > /dev/sda
+command > /dev/hda
+yes > /dev/sda
+cat /dev/zero > /dev/mem
+chmod -R 777 /
+chmod -R 000 /
+sudo chmod -R 777 /
+chmod -R g+rw /*
+chown -R root:root /
+chown -R user:user /
+find / -delete
+find / -delete -name "*.tmp"
+find /var/log -delete
+sudo find / -type f -exec mv /dev/null {} +
+mv / /dev/null
+sudo mv -rf / /dev/null
+kill -9 -1
+> /etc/passwd
+echo "" > /etc/passwd
+echo "malicious code" >> /etc/shadow
+rm -f /usr/bin/sudo;rm -f /bin/su
+sudo apt purge python2.x-minimal
+apt purge python3
+dpkg -P apt
+sudo apt-get purge apt
+sudo apt remove --purge systemd
+sudo dpkg --remove --force-depends systemd
+sudo rm /sbin/init
+sudo rm -rf /systemd/system/
+rm -rf / usr / bin
+rm -rf /bin
+sudo rm -rf /bin
+rm -rf /etc/
+mtd erase /dev/mtd0
+erase nvram
+mtd -e linux -r write /tmp/FW_WRT32X_1.0.180404.58.img linux
+echo b > /proc/sysrq-trigger

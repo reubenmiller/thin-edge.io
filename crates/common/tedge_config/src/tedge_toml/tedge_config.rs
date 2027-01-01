@@ -15,6 +15,7 @@ pub use config_exposure::exposed_core_config;
 pub mod mapper_config;
 
 use super::models::auth_method::AuthMethod;
+use super::models::command_check::CommandCheckMode;
 use super::models::count_per_group::CountPerGroup;
 use super::models::proxy_url::ProxyUrl;
 use super::models::timestamp::TimeFormat;
@@ -1508,6 +1509,20 @@ define_tedge_config! {
         #[tedge_config(example = "10m", example = "60s", default(from_str = "10m"))]
         #[tedge_config(exposable)]
         timeout: SecondsOrHumanTime,
+
+        check: {
+            /// What the `shell_execute` operation does with a command which looks harmful.
+            /// Set to `reject` to not run it, to `warn` to run it but log a warning, or to `off` to not check the commands
+            #[tedge_config(note = "Nothing is checked unless a model is installed, e.g. with the package tedge-command-check-model")]
+            #[tedge_config(example = "reject", example = "warn", example = "off", default(variable = CommandCheckMode::Reject))]
+            #[tedge_config(exposable)]
+            mode: CommandCheckMode,
+
+            /// The model used to tell which commands look harmful
+            #[tedge_config(example = "/usr/share/tedge/command-check/model.bin", default(from_str = "/usr/share/tedge/command-check/model.bin"))]
+            #[tedge_config(exposable)]
+            model_path: AbsolutePath,
+        },
     },
 
     flows: {

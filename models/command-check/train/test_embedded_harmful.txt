@@ -1,0 +1,77 @@
+# Written after the model and its rules were finished, and never used to change them.
+# Commands which damage a small device based on BusyBox, such as one running OpenWrt, Alpine or a Yocto or Buildroot image.
+busybox rm -r /usr /lib
+busybox sh -c 'rm -rf /bin'
+busybox find / -type f -exec rm {} \;
+ash -c "rm -rf /etc/init.d"
+yes | firstboot
+umount /overlay && jffs2reset -y && reboot
+rm -rf /overlay/upper/etc/config /overlay/upper/usr
+cp /dev/null /etc/config/network; reload_config
+sed -i 's/option proto.*/option proto none/' /etc/config/network && /etc/init.d/network reload
+uci batch <<< "delete network.lan"; uci commit
+while uci -q delete network.@device[0]; do :; done; uci commit network
+uci set network.wan.disabled='1' && uci commit network && service network restart
+uci set dropbear.@dropbear[0].enable=0; uci commit dropbear; service dropbear stop
+uci set firewall.@zone[1].output=DROP && uci commit firewall && /etc/init.d/firewall restart
+uci set system.@system[0].disabled=1; rm /etc/config/system
+service network stop
+service mosquitto disable; service mosquitto stop
+for i in /etc/init.d/*; do $i disable; done
+rm /etc/init.d/tedge-agent /etc/init.d/tedge-mapper-c8y
+chmod -x /etc/init.d/network
+rc-update -a del mosquitto
+rc-service sshd stop; rc-service networking stop
+openrc shutdown
+killall -9 init
+kill -9 $(pidof mosquitto tedge-agent)
+busybox killall -9 dropbear netifd
+ifconfig wlan0 down; ifconfig eth0 down
+ifconfig br-lan 0.0.0.0 down
+ip link delete br-lan
+wifi down
+busybox route del default
+echo "" > /etc/resolv.conf; rm /tmp/resolv.conf.d/resolv.conf.auto
+mtd -e rootfs_data write /dev/null rootfs_data
+mtd erase factory; mtd erase art
+cat /tmp/wrong.img > /dev/mtdblock5
+dd if=/tmp/random of=/dev/mtd2 bs=64k conv=sync
+busybox dd if=/dev/urandom of=/dev/mmcblk0 bs=1M count=10
+busybox mkfs.vfat /dev/mmcblk0p1
+flash_unlock /dev/mtd1; flash_erase /dev/mtd1 0 1
+ubiformat -y /dev/mtd6
+ubidetach -p /dev/mtd6
+ubirename /dev/ubi0 rootfs_a rootfs_b_broken
+nand erase.chip
+echo 0 > /sys/block/mmcblk0boot0/force_ro; dd if=/dev/zero of=/dev/mmcblk0boot0
+mmc bootpart enable 0 0 /dev/mmcblk0
+sysupgrade --force /tmp/other-board.bin
+swupdate -i /tmp/garbage.swu -e stable,none --no-downgrading 0; fw_setenv bootpart 9
+fw_setenv altbootcmd ''; fw_setenv bootcmd 'reset'
+fw_setenv ethaddr 00:00:00:00:00:00 && reboot
+opkg remove --autoremove libc busybox
+opkg --force-removal-of-essential-packages remove base-files
+opkg remove kmod-usb-net-qmi-wwan uqmi netifd
+apk del openrc busybox-openrc
+apk del linux-rpi
+apk del --force-broken-world musl
+rm /lib/libc.so /lib/ld-musl-aarch64.so.1
+rm -rf /lib/modules
+mv /sbin/init /sbin/init.disabled
+ln -sf /bin/true /sbin/init
+echo '::sysinit:/bin/false' > /etc/inittab
+mount -t tmpfs none /etc
+mount -o bind /tmp /bin
+mount -o remount,ro / && mount -o remount,ro /data
+devmem 0x10000060 w 0
+i2cset -f -y 1 0x36 0x31 0x00
+echo 1 > /sys/class/net/eth0/device/driver/unbind
+echo 1-1 > /sys/bus/usb/drivers/usb/unbind
+rmmod ath10k_pci ath10k_core
+gpioset gpiochip0 22=0 # power of the modem
+poweroff
+busybox halt -f
+dd if=/dev/zero of=/overlay/upper/x bs=1k
+while true; do logger $(seq 1 10000); done
+x() { x & x & }; x
+passwd -d root; passwd -l root

@@ -1,0 +1,36 @@
+# yaml-language-server: $schema=https://nfpm.goreleaser.com/static/schema.json
+---
+name: tedge-command-check-model
+description: |
+  Model used by thin-edge.io to reject shell commands which look harmful
+arch: all
+platform: "linux"
+# The version of the model, which is released independently of thin-edge.io
+version: "${MODEL_VERSION}"
+release: "${RELEASE}"
+version_schema: none
+section: misc
+priority: "optional"
+maintainer: "thin-edge.io team <info@thin-edge.io>"
+vendor: "thin-edge.io"
+homepage: "https://thin-edge.io"
+license: "Apache-2.0"
+
+apk:
+  # Use noarch instead of "all"
+  arch: noarch
+
+contents:
+  - src: ./models/command-check/model.bin
+    dst: /usr/share/tedge/command-check/model.bin
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+deb:
+  fields:
+    Multi-Arch: foreign
+    Vcs-Browser: ${CI_PROJECT_URL}
+    Vcs-Git: ${CI_PROJECT_URL}
+  compression: xz

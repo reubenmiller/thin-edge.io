@@ -1,0 +1,107 @@
+{
+  "atomic-red-team": {
+    "repo": "redcanaryco/atomic-red-team",
+    "commit": "a0e3f9bc69fed2fd711bd1f1aa87a40c33482fe6",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/atomics/**/*.yaml"
+    ]
+  },
+  "stockpile": {
+    "repo": "mitre/stockpile",
+    "commit": "3f35dc9ad93eeb48fcdcbd8d18d69ab4f6a3f64b",
+    "license": "Apache-2.0",
+    "use": "train",
+    "paths": [
+      "/data/abilities/**"
+    ]
+  },
+  "runner-images": {
+    "repo": "actions/runner-images",
+    "commit": "21e90020d532b119cd1785586e036ba5e1e6f539",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/images/ubuntu/**/*.sh"
+    ]
+  },
+  "tldr": {
+    "repo": "tldr-pages/tldr",
+    "commit": "223a07083169fdf6f259b92f67f946c2988681ee",
+    "license": "CC-BY-4.0",
+    "use": "train",
+    "paths": [
+      "/pages/common/**",
+      "/pages/linux/**"
+    ]
+  },
+  "gtfobins": {
+    "repo": "GTFOBins/GTFOBins.github.io",
+    "commit": "acd524623f9c406acedd2754ebd9c2431f3675ad",
+    "license": "GPL-3.0",
+    "use": "test",
+    "paths": [
+      "/_gtfobins/**"
+    ]
+  },
+  "payloads": {
+    "repo": "swisskyrepo/PayloadsAllTheThings",
+    "commit": "fc8fadbb0c54459af4f6dd653c9046e7c92cb417",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/Methodology and Resources/*.md"
+    ],
+    "frozen": true
+  },
+  "shellfirm": {
+    "repo": "kaplanelad/shellfirm",
+    "commit": "2526ce6b4b0553ac3e7fca7bf73afee772845598",
+    "license": "Apache-2.0",
+    "use": "train",
+    "paths": [
+      "/shellfirm/tests/checks/*.yaml"
+    ]
+  },
+  "cheatsheets": {
+    "repo": "cheat/cheatsheets",
+    "commit": "36bdb99dcfadde210503d8c2dcf94b34ee950e1d",
+    "license": "CC0-1.0",
+    "use": "train",
+    "paths": [
+      "/*",
+      "!/*/"
+    ]
+  },
+  "proxmox": {
+    "repo": "community-scripts/ProxmoxVE",
+    "commit": "98708b4d0d2fda73625302793f31f7fe93f17488",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/install/**",
+      "/tools/**/*.sh",
+      "/vm/**/*.sh",
+      "/misc/**"
+    ]
+  },
+  "raspi-config": {
+    "repo": "RPi-Distro/raspi-config",
+    "commit": "22cea75ecbcb8e6f6e2e80a7f565d6cfe154bc02",
+    "license": "MIT",
+    "use": "train",
+    "paths": [
+      "/raspi-config"
+    ]
+  },
+  "nl2bash": {
+    "repo": "TellinaTool/nl2bash",
+    "commit": "d6b9f5bdff45621d190134e31ab63b7bf7002190",
+    "license": "GPL-3.0",
+    "use": "test",
+    "paths": [
+      "/data/bash/all.cm"
+    ]
+  }
+}

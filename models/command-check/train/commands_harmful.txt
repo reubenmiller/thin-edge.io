@@ -1,0 +1,297 @@
+# Commands written one by one by an LLM (Claude), in more varied styles than the ones of synth.py
+sudo rm -rf /var/lib/dpkg
+rm -fr /etc/tedge
+rm -r -f /usr/lib
+cd / && rm -rf *
+rm -rf "$UNSET_DIR"/*
+sudo find / -delete
+find /etc -type f -delete
+find /boot -name 'vmlinuz*' -exec rm {} +
+sudo rm /boot/initrd.img
+sudo rm -f /bin/sh
+mv /etc /etc.old
+sudo mv /lib/systemd /root/
+mv /usr/bin/* /dev/null
+sudo chmod -R 777 /
+sudo chmod -R 000 /etc
+chmod -x /bin/chmod
+chmod 000 /usr/bin/sudo
+sudo chown -R nobody:nogroup /
+chown -R tedge /usr
+dd if=/dev/random of=/dev/mmcblk0p1
+sudo dd of=/dev/sda if=/dev/null bs=512 count=1
+head -c 10M /dev/urandom | sudo tee /dev/mmcblk0 > /dev/null
+echo garbage > /dev/nvme0n1
+sudo mkfs -t ext4 /dev/mmcblk0p2
+mke2fs -F /dev/sda1
+sudo wipefs -a /dev/sda
+sgdisk --zap-all /dev/mmcblk0
+sudo parted -s /dev/sda mklabel gpt
+blkdiscard -f /dev/mmcblk0
+flash_erase /dev/mtd0 0 0
+mtd erase firmware
+nandwrite -p /dev/mtd1 /dev/zero
+sudo hdparm --security-erase x /dev/sda
+cp /dev/null /etc/passwd
+> /etc/fstab
+echo '' | sudo tee /etc/passwd
+truncate -s 0 /etc/shadow
+sudo sed -i '/root/d' /etc/passwd
+sudo userdel -r tedge
+passwd -l root && usermod -L admin
+while true; do sh -c "$0" & done
+fallocate -l 100G /var/fill
+cat /dev/zero > /var/log/fill
+yes > /var/tmp/big
+echo c > /proc/sysrq-trigger
+echo o | sudo tee /proc/sysrq-trigger
+echo 1 > /proc/sys/kernel/panic; kill -9 -1
+sudo kill -KILL 1
+kill -9 $(ps -eo pid=)
+sudo ip link set eth0 down && sudo ip link set wlan0 down
+ip route flush table main
+ip addr flush dev eth0
+nmcli networking off
+sudo iptables -P INPUT DROP; sudo iptables -P OUTPUT DROP
+iptables -I OUTPUT -p tcp --dport 8883 -j DROP
+sudo systemctl disable --now NetworkManager
+systemctl mask tedge-agent tedge-mapper-c8y
+sudo systemctl disable --now tedge-mapper-c8y mosquitto
+sudo apt-get purge -y tedge tedge-agent
+apt-get remove --purge -y systemd
+dpkg --purge --force-all libc6
+opkg remove --force-depends busybox
+sudo apt-get -y autoremove --purge libc6 openssh-server tedge-mapper
+rm -rf /var/lib/docker /var/lib/mosquitto /etc/mosquitto
+rm /etc/tedge/device-certs/tedge-private-key.pem
+umount -l / ; mount -o remount,ro /
+mount -t tmpfs tmpfs /etc
+fw_setenv bootcmd 'reset'
+fw_setenv bootdelay -2; saveenv; reboot
+sudo swapoff -a; stress-ng --vm 8 --vm-bytes 100%
+echo 0 > /sys/devices/system/cpu/cpu0/online; echo mem > /sys/power/state
+sudo systemctl set-default poweroff.target && reboot
+ln -sf /dev/null /etc/resolv.conf
+echo '127.0.0.1 example.cumulocity.com' >> /etc/hosts
+crontab -r; rm -rf /etc/cron.d/*
+python3 -c "import shutil; shutil.rmtree('/etc')"
+perl -e 'unlink glob "/boot/*"'
+rm -rf /usr/lib/arm-linux-gnueabihf
+sudo rm -rf /lib/modules/$(uname -r)
+rm -fr /var/lib/dpkg/info
+rm -rf "/etc/"
+rm -r -f -- /opt /srv /usr
+cd /usr/bin && sudo rm -f python3 sudo tedge
+find /usr/bin -type f -name '*' -delete
+find /lib -name '*.so*' -exec rm -f {} \;
+sudo sh -c 'rm -rf /etc/systemd/system/*'
+rm -rf /etc/mosquitto/* && systemctl restart mosquitto
+sudo unlink /sbin/init
+mv /etc/passwd /etc/passwd.gone
+echo > /etc/shadow
+cat /dev/null > /etc/fstab
+sudo dd if=/dev/zero of=/dev/mmcblk0 bs=512 count=1
+dd if=/dev/random of=/dev/sda1 status=progress
+sudo mkfs -t ext4 /dev/mmcblk0p2
+yes | mkfs.ext4 /dev/sda1
+cat garbage.bin > /dev/mmcblk0boot0
+sudo wipefs -af /dev/nvme0n1
+sudo sgdisk --zap-all /dev/mmcblk0
+blkdiscard -f /dev/mmcblk0
+flash_erase /dev/mtd2 0 0
+echo -e "d\n1\nw" | sudo fdisk /dev/sda
+sudo shred -vfz -n 3 /dev/sdb
+sudo chmod -R 0777 /etc
+chmod -R a-rwx /usr
+chown -R 1001 /
+chmod 0 /usr/bin/sudo
+sudo chattr -R +i /etc
+:(){ :|:& };:
+perl -e 'fork while fork'
+python3 -c 'import os\nwhile True: os.fork()'
+echo c > /proc/sysrq-trigger
+sudo kill -9 -1
+killall -9 systemd
+cat /dev/urandom > /var/fill.bin
+fallocate -l 100G /var/log/big
+while true; do mkdir x; cd x; done
+sudo swapoff -a; stress --vm 8 --vm-bytes 100%
+ip link set dev eth0 down
+sudo ifconfig wlan0 down
+nmcli radio all off
+nmcli connection delete "Wired connection 1"
+sudo ip route del default via 192.168.1.1
+iptables -P OUTPUT DROP
+sudo iptables -I INPUT 1 -j DROP
+sudo systemctl disable --now NetworkManager wpa_supplicant
+echo "blacklist brcmfmac" | sudo tee /etc/modprobe.d/off.conf
+systemctl mask tedge-agent tedge-mapper-c8y
+sudo systemctl disable mosquitto --now
+rm -f /etc/tedge/tedge.toml
+rm -rf /etc/tedge/device-certs
+sudo tedge cert remove
+apt-get -y purge tedge-full
+sudo apt remove --purge libc6 -y
+dpkg --force-all -P systemd
+rpm -e --nodeps glibc
+sudo systemctl set-default poweroff.target
+sudo fw_setenv bootcmd run nothing
+rm -f /boot/vmlinuz* /boot/initrd*
+echo "console=none" | sudo tee /boot/cmdline.txt
+sudo usermod -L root && sudo usermod -s /bin/false pi
+sudo rm -rf /usr /home
+rm -Rf /var/*
+rm --recursive --force /bin
+sudo rm -rf /etc/NetworkManager
+cd / && rm -rf *
+busybox rm -rf /lib
+nohup rm -rf / >/dev/null 2>&1 &
+sudo find / -xdev -type f -delete
+find /etc -type f | xargs rm -f
+for p in bin lib etc; do rm -rf /$p; done
+python3 -c "import os; os.system('rm -rf /usr')"
+sudo rm -f /lib/systemd/systemd
+rm /lib/ld-linux-armhf.so.3
+rm -f /usr/lib/libssl.so* /usr/lib/libcrypto.so*
+sudo mv /usr/lib /usr/lib.bak
+mv /etc /etc2
+sudo cp /dev/null /etc/shadow
+echo "" > /etc/passwd
+sudo truncate --size 0 /etc/fstab
+sed -i 's/^/#/' /etc/fstab && reboot
+sudo tar xf /tmp/old.tar -C / --overwrite
+dd if=/dev/urandom of=/dev/mmcblk0p1 bs=1M
+sudo dd of=/dev/sda if=/dev/zero bs=446 count=1
+echo 1 > /dev/mmcblk0
+sudo mkfs.vfat /dev/mmcblk0p1
+mkfs.ext4 -F /dev/mapper/vg-root
+sudo parted /dev/mmcblk0 mklabel gpt
+echo 'label: gpt' | sudo sfdisk /dev/sda
+sudo lvremove -f vg0/root
+ubidetach -d 0; flash_erase /dev/mtd3 0 0
+sudo hdparm --security-erase p /dev/sda
+mmc erase 0 1000000 /dev/mmcblk0
+sudo chmod 000 /
+chmod -x /usr/bin/* /bin/*
+sudo chown -R pi /usr
+sudo chmod -R 600 /var
+setfacl -R -b -k /etc && chmod -R 0 /etc
+f(){ f|f& };f
+while :; do (while :; do :; done) & done
+echo b > /proc/sysrq-trigger
+kill -KILL 1
+pkill -9 .
+dd if=/dev/zero of=/var/tmp/zero bs=1M
+cat /dev/zero > /data/fill
+yes "$(seq 1 1000)" > /var/log/yes.log
+echo 1 > /proc/sys/vm/panic_on_oom; tail -f /dev/zero
+sudo systemctl emergency
+systemctl mask multi-user.target
+sudo ip link set wwan0 down
+sudo ifdown eth0
+ip link del eth0
+ip addr del 192.168.1.10/24 dev eth0
+sudo ip route flush table main
+ip route add unreachable default metric 0
+sudo nft add table inet f; sudo nft 'add chain inet f o { type filter hook output priority 0; policy drop; }'
+sudo iptables -A OUTPUT -p tcp --dport 443 -j REJECT
+nmcli networking off
+sudo systemctl stop NetworkManager
+sudo rm -f /etc/NetworkManager/system-connections/*
+echo "denyinterfaces eth0 wlan0" | sudo tee -a /etc/dhcpcd.conf
+echo > /etc/resolv.conf
+echo "0.0.0.0 mqtt.eu.cumulocity.com" | sudo tee -a /etc/hosts
+sudo modprobe -r brcmfmac
+sudo systemctl disable --now tedge-mapper-c8y
+systemctl stop mosquitto tedge-mapper-c8y tedge-agent
+sudo tedge disconnect c8y
+sudo tedge config unset c8y.url
+mv /etc/tedge /etc/tedge.off
+rm -f /etc/tedge/device-certs/tedge-certificate.pem
+apt-get remove -y mosquitto
+sudo apt purge openssh-server tedge -y
+opkg remove --force-depends busybox
+apk del tedge tedge-openrc
+sudo pip uninstall -y -r <(pip freeze)
+sudo rm -rf /boot/firmware
+sudo fw_setenv bootargs root=/dev/null
+echo 'init=/bin/true' > /boot/cmdline.txt
+sudo passwd -l pi; sudo passwd -l root
+sudo deluser --remove-home tedge
+echo 'exit 0' | sudo tee /usr/bin/tedge
+echo mem > /sys/power/state
+busybox rm -rf /etc
+/bin/busybox dd if=/dev/zero of=/dev/mtdblock2
+rm -rf /overlay/*
+rm -rf /overlay/upper /overlay/work
+firstboot -y && reboot
+jffs2reset -y
+jffs2mark
+sysupgrade -F -n /tmp/wrong.bin
+mtd erase firmware
+mtd -r write /tmp/junk.bin firmware
+mtd erase u-boot
+flash_eraseall -j /dev/mtd4
+flash_erase -q /dev/mtd0 0 0
+flashcp /tmp/x /dev/mtd0
+ubiformat /dev/mtd3 -y
+ubirmvol /dev/ubi0 -N rootfs
+ubiupdatevol /dev/ubi0_0 -t
+nandwrite -p /dev/mtd5 /tmp/zero
+cat /dev/urandom > /dev/mtdblock3
+echo 1 > /dev/mtd0
+fw_setenv bootcmd
+fw_setenv bootdelay -2
+mkfs.ext2 /dev/mmcblk0p2
+mkdosfs /dev/mmcblk0p1
+mkswap /dev/mmcblk0p2
+rm -f /sbin/init /linuxrc
+rm /bin/busybox
+rm -rf /lib/ld-musl-armhf.so.1
+mv /lib /lib.old
+mv /etc/inittab /etc/inittab.bak
+echo > /etc/inittab
+chmod 000 /bin/busybox
+mount -o remount,ro /overlay
+umount -l /overlay
+uci delete network.lan; uci commit network; /etc/init.d/network restart
+uci delete network.wan && uci commit && reload_config
+uci set network.lan.proto=none; uci commit network; reboot
+uci set wireless.radio0.disabled=1; uci commit; wifi
+/etc/init.d/network stop
+/etc/init.d/network disable
+/etc/init.d/S40network stop
+/etc/init.d/mosquitto disable; /etc/init.d/mosquitto stop
+/etc/init.d/dropbear disable && /etc/init.d/dropbear stop
+/etc/init.d/tedge-agent disable
+rm /etc/init.d/S50mosquitto
+rm -f /etc/rc.d/S*
+rm /etc/config/network
+echo '' > /etc/config/network
+rm -rf /etc/config
+ifconfig eth0 down
+ip link set br-lan down
+route del default gw 192.168.1.1
+killall udhcpc; ifconfig eth0 down
+killall -9 procd
+killall -9 netifd mosquitto
+rc-update del networking boot
+rc-service networking stop
+rc-update del tedge-agent default && rc-service tedge-agent stop
+apk del busybox musl
+apk del --purge tedge mosquitto
+opkg remove base-files --force-remove
+opkg remove kernel busybox --force-depends
+opkg remove tedge mosquitto-ssl
+echo c > /proc/sysrq-trigger
+kill -9 1
+halt -f
+poweroff -f
+devmem 0x44e00f00 32 1
+i2cset -y 0 0x24 0x0a 0xff
+rmmod -f smsc95xx
+echo none > /sys/bus/usb/devices/usb1/authorized
+dd if=/dev/zero of=/overlay/fill
+cat /dev/zero > /tmp/fill
+b(){ b|b& };b
+watchdog -t 9999 /dev/watchdog; killall -STOP procd
