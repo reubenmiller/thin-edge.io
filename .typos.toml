@@ -8,6 +8,7 @@ Packagecloud = "Packagecloud"
 Gemfury = "Gemfury"
 JFrog = "JFrog"
 gost = "gost"
+chage = "chage"
 
 [default]
 extend-ignore-identifiers-re = [
