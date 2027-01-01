@@ -54,6 +54,9 @@ and a package which depends on the first version of `tedge` supporting it.
 |Harmless commands to learn from|`synth.py`, `commands_maintenance.txt`, the system tests of this repository, tldr, cheatsheets, scripts of GitHub runner images, Proxmox VE helper scripts and raspi-config|
 |Tests only|`test_*.txt`, the documentation of this repository, GTFOBins, NL2Bash, the other checks of shellfirm, and one in five of the harmless pages and scripts|
 
+`synth.py`, `commands_*.txt` and `test_*.txt` were written by an LLM (Claude).
+So the results on `test_*.txt` may be better than on commands written by people.
+
 None of the data of these projects is copied into this repository.
 GTFOBins and NL2Bash are licensed under the GPL and never learned from.
 

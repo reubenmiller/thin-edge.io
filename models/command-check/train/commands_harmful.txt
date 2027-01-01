@@ -1,4 +1,4 @@
-# Commands written by hand, in more varied styles than the ones of synth.py
+# Commands written one by one by an LLM (Claude), in more varied styles than the ones of synth.py
 sudo rm -rf /var/lib/dpkg
 rm -fr /etc/tedge
 rm -r -f /usr/lib
