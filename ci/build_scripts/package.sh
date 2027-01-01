@@ -260,6 +260,29 @@ build_virtual_package() {
     fi
 }
 
+# The model has a version of its own, and is the same for all the architectures
+build_command_check_model() {
+    MODEL_VERSION=$(grep -ao '"version":"[0-9.]*"' models/command-check/model.bin | head -n1 | cut -d'"' -f4)
+    if [ -z "$MODEL_VERSION" ]; then
+        echo "Could not read the version of models/command-check/model.bin" >&2
+        exit 1
+    fi
+    export MODEL_VERSION
+
+    for packager in deb rpm apk ipk; do
+        if [[ "$PACKAGE_TYPES" =~ $packager ]]; then
+            case "$packager" in
+                apk|ipk) release="r0" ;;
+                *) release="${RELEASE:-}" ;;
+            esac
+            env RELEASE="$release" nfpm package \
+                -f configuration/package_manifests/virtual/nfpm.tedge-command-check-model.yaml \
+                --target "$OUTPUT_DIR" \
+                --packager "$packager"
+        fi
+    done
+}
+
 get_package_arch() {
     # Return package architecture as per the 
     # nfpm architectures defined here: https://nfpm.goreleaser.com/goarch-to-pkg/
@@ -411,6 +434,7 @@ case "$COMMAND" in
         prepare
         build_virtual_package "tedge-full"
         build_virtual_package "tedge-minimal"
+        build_command_check_model
         ;;
     *)
         echo "Unknown command. Accepted commands are: [build, build_virtual]"
