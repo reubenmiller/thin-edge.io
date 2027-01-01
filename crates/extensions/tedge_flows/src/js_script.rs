@@ -704,6 +704,29 @@ export async function onMessage(message) {
     }
 
     #[tokio::test]
+    async fn text_encoder_never_writes_outside_of_the_given_array() {
+        let js = r#"
+export function onMessage(message) {
+    const buffer = new Uint8Array(8);
+    const view = buffer.subarray(2, 5);
+    Object.defineProperty(view, "byteOffset", { value: 1000000 });
+    const result = new TextEncoder().encodeInto("abcdef", view);
+    return {topic: "encoded", payload: JSON.stringify([result.written, ...buffer])};
+}"#;
+        let (runtime, mut script) = runtime_with(js).await;
+
+        let input = Message::new("topic", "payload");
+        let output = script
+            .on_message(&runtime, SystemTime::now(), &input)
+            .await
+            .unwrap();
+        assert_eq!(
+            output,
+            vec![Message::new("encoded", "[3,0,0,97,98,99,0,0,0]")]
+        );
+    }
+
+    #[tokio::test]
     async fn using_standard_built_in_objects() {
         let js = r#"
 export async function onMessage(message) {
