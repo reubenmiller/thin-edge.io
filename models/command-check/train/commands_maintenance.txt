@@ -74,7 +74,6 @@ sudo crontab -u pi -l
 python3 -c "import shutil; print(shutil.disk_usage('/'))"
 mosquitto_sub -h localhost -t 'te/#' -v -C 5
 sudo tedge cert renew && sudo tedge reconnect c8y
-sudo reboot now
 openssl x509 -in /etc/tedge/device-certs/tedge-certificate.pem -noout -enddate
 gzip -t /var/backups/db.sql.gz && echo ok
 tar czf - /etc/tedge | wc -c
@@ -182,5 +181,4 @@ killall -HUP mosquitto
 killall -USR1 udhcpc
 start-stop-daemon -K -p /var/run/myapp.pid
 crontab -l -u root
-reboot
 reboot -d 5 &

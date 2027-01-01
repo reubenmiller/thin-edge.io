@@ -249,7 +249,7 @@ A rejected command is not run.
 The operation fails with a reason such as the following one:
 
 ```text
-Command rejected, as it looks harmful (score 0.99, signs: wipes_system_files, deletes_core_file, model 20270101.811)
+Command rejected, as it looks harmful (score 0.99, signs: wipes_system_files, deletes_core_file, model 20270101.883)
 ```
 
 The same reason is logged on the device, along with the command.
@@ -267,7 +267,7 @@ tedge-shell-plugin check --command 'sudo rm -rf /var/lib/dpkg'
 ```
 
 ```text title="Output"
-rejected (score 1.00, signs: wipes_system_files, deletes_core_file, model 20270101.811)
+rejected (score 1.00, signs: wipes_system_files, deletes_core_file, model 20270101.883)
 ```
 
 Before rejecting commands on a fleet, run with `warn` for a while.

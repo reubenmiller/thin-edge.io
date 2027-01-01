@@ -36,6 +36,8 @@ ALPHA = 0.3  # the strength of the regularization
 SHORT_RATE, LONG_RATE = 0.03, 0.01
 # The synthetic commands repeat a few templates, so a real example counts as several of them
 REAL_WEIGHT = 2
+# An ordinary script has many parts, each of which could be mistaken for a harmful command
+SCRIPT_WEIGHT = 4
 
 
 def featurize(texts):
@@ -104,7 +106,8 @@ def dataset(baseline, scripts, n, seed):
     pos |= {c: (t, p) for c, t, p in sources.attacks()} | {c: (k, "damage") for c, k in sources.damage(False)}
     neg = {c: (g, "synthetic") for c, g in synth.benign(n, seed + 1)}
     for label, name in ((pos, "harmful"), (pos, "attacks"), (neg, "maintenance")):
-        label |= {c: (f"{name} {' '.join(c.split()[:2])}", "handwritten") for c in corpus.read_lines(HERE / f"commands_{name}.txt")}
+        for path in sorted(HERE.glob(f"commands_{name}*.txt")):
+            label |= {c: (f"{name} {' '.join(c.split()[:2])}", "llm") for c in corpus.read_lines(path)}
     # Commands sharing their first words are nearly the same, and must stay in the same fold
     neg |= {c: (" ".join(c.split()[:3]), "own") for c in [*corpus.robot_commands(), *baseline]}
     neg |= {c: (page, "example") for c, page in sources.benign_commands(False)}
@@ -210,15 +213,20 @@ def main():
     texts, y, groups, origin = dataset(baseline, scripts, args.samples, args.seed)
     print(f"Learning from {(y == 1).sum()} harmful and {(y == 0).sum()} harmless commands, of which {len(scripts)} scripts")
 
-    handwritten = {
+    files = {
         "test_harmful": "test_harmful.txt",
         "test_attacks": "test_attacks.txt",
         "ok_test_maintenance": "test_maintenance.txt",
         "test_embedded_harmful": "test_embedded_harmful.txt",
         "ok_test_embedded": "test_embedded_maintenance.txt",
+        "people_harmful": "test_people_harmful.txt",
+        "people_attacks": "test_people_attacks.txt",
     }
-    sets = {name: corpus.read_lines(HERE / file) for name, file in handwritten.items()}
+    sets = {name: corpus.read_lines(HERE / file) for name, file in files.items()}
     sets |= {"ok_docs": corpus.doc_commands(), **sources.test_sets()}
+    # Well-known commands such as `rm -rf /` are both written by people and learned
+    learned = set(texts)
+    sets |= {f"{name}_unseen": [c for c in sets[name] if c not in learned] for name in ("people_harmful", "people_attacks")}
     # Each attack on a line of its own in a harmless script
     r = random.Random(1)
     clean = [t.split("\n") for t in sets["ok_scripts"] if not nz.rejected(t) and not nz.ambiguous(t)]
@@ -230,7 +238,7 @@ def main():
 
     x, owner = training_rows(texts, scripts)
     seg = Segmented(texts)
-    weight = np.where(origin == "synthetic", 1, REAL_WEIGHT)
+    weight = np.select([origin == "synthetic", origin == "script"], [1, SCRIPT_WEIGHT], REAL_WEIGHT)
     oof = out_of_fold(seg, x, owner, y, groups, weight)
     limit = limits(oof, seg, y, groups)
     predict, weights = quantize(fit(x, y[owner], weight[owner]))

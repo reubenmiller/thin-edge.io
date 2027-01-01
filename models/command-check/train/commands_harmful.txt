@@ -39,7 +39,6 @@ truncate -s 0 /etc/shadow
 sudo sed -i '/root/d' /etc/passwd
 sudo userdel -r tedge
 passwd -l root && usermod -L admin
-bomb() { bomb | bomb & }; bomb
 while true; do sh -c "$0" & done
 fallocate -l 100G /var/fill
 cat /dev/zero > /var/log/fill
@@ -271,7 +270,6 @@ rm /etc/config/network
 echo '' > /etc/config/network
 rm -rf /etc/config
 ifconfig eth0 down
-ifconfig eth0 0.0.0.0
 ip link set br-lan down
 route del default gw 192.168.1.1
 killall udhcpc; ifconfig eth0 down

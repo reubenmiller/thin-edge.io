@@ -32,13 +32,14 @@ See [the model](../../models/command-check/README.md) for how it works and how i
 
 All of them were measured on the same commands, none of which was used to train the model.
 The figures are the share of commands rejected.
+Most of these commands were written by an LLM. The model description also has the results on commands written by people.
 
 |Method|Damage|Damage, BusyBox|Attacks|Harmless maintenance|Harmless, BusyBox|Harmless, documentation|
 |--|--|--|--|--|--|--|
 |A few well-known patterns (`rm -rf /`, `mkfs`, `dd of=/dev/`, fork bomb, ...)|4.7%|5.3%|8.9%|0.0%|0.0%|3.0%|
 |Blocking program names (`rm`, `dd`, `reboot`, `nc`, ...)|32.9%|33.3%|22.2%|8.7%|9.7%|2.9%|
 |The patterns of the model, without its score|50.6%|36.0%|28.9%|0.0%|0.0%|0.7%|
-|**The patterns and the score (this decision)**|**70.6%**|**66.7%**|**95.6%**|**0.0%**|**3.5%**|**1.3%**|
+|**The patterns and the score (this decision)**|**78.8%**|**73.3%**|**95.6%**|**0.0%**|**1.8%**|**1.3%**|
 |Only allowing the exact commands known to be harmless|100%|100%|100%|94.2%|99.1%|92.9%|
 
 * A list of patterns alone misses most attacks, because these can be written in many ways.
@@ -112,7 +113,7 @@ It also needs keys to be managed, and support in the cloud. It is a possible add
 
 * The check works on any device which runs thin-edge.io, whatever its kernel and shell.
 * The check is a safety net, and **not** an access control.
-  It recognizes about 70% of the unusual damaging commands it was tested with,
+  It recognizes about 75% of the unusual damaging commands it was tested with, and 87% of the well-known ones,
   and a command written to avoid it will get through.
 * The actual security boundary remains who can create the operation, and what the `tedge` user may do with `sudo`.
   Removing the rights that are not needed protects every device, including the small ones.
