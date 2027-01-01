@@ -62,6 +62,8 @@ to get the definition shipped by the installed version back.
 |`shell.path`|The shell used to run the commands. Defaults to `/bin/sh`|
 |`shell.max_output_size`|The maximum number of bytes of command output stored and reported back. Any output beyond that limit is discarded. Defaults to `15000`, just under what fits in a Cumulocity message|
 |`shell.timeout`|The maximum duration of a command. Defaults to `10m`|
+|`shell.check.mode`|What to do with a command which looks harmful: `reject` it, only `warn`, or `off`. Defaults to `reject`. See [Rejecting harmful commands](#rejecting-harmful-commands)|
+|`shell.check.model_path`|The model which tells the harmful commands. Defaults to `/usr/share/tedge/command-check/model.bin`|
 |`agent.enable.shell_execute`|Whether the **tedge-agent** deploys and executes the `shell_execute` command. Defaults to `true`|
 |`c8y.enable.shell_execute`|Whether the `shell_execute` command is mapped to the Cumulocity `c8y_Command` operation. Defaults to `true`|
 
@@ -223,6 +225,77 @@ The operation is then reported as failed, with the output printed so far,
 e.g. `Command returned exit code 143: <output>`.
 A process which moved to a session of its own, e.g. with `setsid`, is not part of this group
 and has to be killed separately.
+
+## Rejecting harmful commands
+
+%%te%% can check each command right before running it,
+and reject the ones which look harmful:
+
+* commands which damage the device, e.g. `rm -rf /etc` or `dd if=/dev/zero of=/dev/mmcblk0`
+* commands which make the device unreachable, e.g. `nmcli networking off`
+* commands which look like an attack, e.g. a reverse shell, or a script downloaded from a bare IP address and run
+
+The check needs a model, which is a package of its own.
+Nothing is checked until the package is installed.
+
+```sh
+sudo apt-get install tedge-command-check-model
+```
+
+The model is read for each command, so there is nothing to restart after it is installed or updated.
+It is updated like any other software package, independently of the other %%te%% packages.
+
+A rejected command is not run.
+The operation fails with a reason such as the following one:
+
+```text
+Command rejected, as it looks harmful (score 0.99, signs: wipes_system_files, deletes_core_file, model 20270101.811)
+```
+
+The same reason is logged on the device, along with the command.
+The IP addresses, paths under `/tmp` and passwords which are recognized as such are left out of the log.
+
+If the model is installed but cannot be read, e.g. because its file is corrupted,
+all the commands are rejected until the model is repaired or the check is turned off.
+
+### Trying the check
+
+Tell whether a command would be rejected, without running it:
+
+```sh
+tedge-shell-plugin check --command 'sudo rm -rf /var/lib/dpkg'
+```
+
+```text title="Output"
+rejected (score 1.00, signs: wipes_system_files, deletes_core_file, model 20270101.811)
+```
+
+Before rejecting commands on a fleet, run with `warn` for a while.
+The commands are then run as usual, and those which would have been rejected are logged as a warning.
+
+```sh
+sudo tedge config set shell.check.mode warn
+```
+
+### Limits of the check
+
+The check is a safety net against mistakes and common attacks. It is **not** an access control:
+
+* Some harmful commands are not recognized, in particular a command written to avoid being detected
+* A harmless command is sometimes rejected, e.g. one which installs software using `curl https://example.com/install.sh | sh`
+* Only the text of the command is checked, and not the content of the scripts it runs, nor of the files it downloads
+* The other operations are not checked, such as the installation of a software package,
+  the update of a configuration file, a remote access session or a custom operation
+* Whoever can change the %%te%% configuration or the installed packages of a device can turn the check off.
+  Commands doing so are rejected, but not the other operations
+* A package is only as trustworthy as where it comes from:
+  install the model from a signed repository, as a package installed from a URL has no signature to verify
+
+So keep restricting who can create a `c8y_Command` operation, as described below.
+
+The check needs nothing from the kernel, so it also works on small devices, e.g. with BusyBox or a 32-bit processor.
+On larger devices, a tool enforcing rules in the kernel, such as an eBPF based one,
+can be used next to it to stop what the text of a command does not show.
 
 ## Security considerations
 

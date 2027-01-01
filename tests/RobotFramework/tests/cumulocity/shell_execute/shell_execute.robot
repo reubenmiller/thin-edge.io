@@ -254,8 +254,39 @@ Setting a result does not hide the failure of a command which is not interrupted
     ...    text=tedge-shell-plugin set-result --outcome successful && echo restart failed >&2 && exit 1
     Operation Should Be FAILED    ${operation}    failure_reason=.*Command returned exit code 1: restart failed.*
 
+Rejects a harmful command once the command check model is installed
+    # Harmless even when it is run, as `:` ignores its arguments
+    VAR    ${command}=    echo ran; : rm -rf /
+    ${operation}=    Cumulocity.Execute Shell Command    ${command}
+    Operation Should Be SUCCESSFUL    ${operation}
+
+    Install Command Check Model
+    ${operation}=    Cumulocity.Execute Shell Command    ${command}
+    Operation Should Be FAILED    ${operation}    failure_reason=.*Command rejected, as it looks harmful.*
+    ${operation}=    Cumulocity.Execute Shell Command    uptime
+    Operation Should Be SUCCESSFUL    ${operation}
+
+Only warns about a harmful command when configured to do so
+    Install Command Check Model
+    Execute Command    tedge config set shell.check.mode warn
+    ${operation}=    Cumulocity.Execute Shell Command    echo ran; : rm -rf /
+    Operation Should Be SUCCESSFUL    ${operation}
+    Should Be Equal    ${operation.to_json()["c8y_Command"]["result"]}    ran\n
+
+Rejects all the commands when the command check model is corrupted
+    Execute Command    mkdir -p /usr/share/tedge/command-check
+    Execute Command    echo corrupted > /usr/share/tedge/command-check/model.bin
+    ${operation}=    Cumulocity.Execute Shell Command    uptime
+    Operation Should Be FAILED    ${operation}    failure_reason=.*Invalid command check model.*
+
 
 *** Keywords ***
+Install Command Check Model
+    [Documentation]    Same content as the package tedge-command-check-model
+    Transfer To Device
+    ...    ${CURDIR}/../../../../../models/command-check/model.bin
+    ...    /usr/share/tedge/command-check/
+
 Custom Setup
     ${DEVICE_SN}=    Setup
     Set Test Variable    $DEVICE_SN
